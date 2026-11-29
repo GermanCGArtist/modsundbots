@@ -2972,4 +2972,124 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_splice_preserves_flashback_050_pov_changes_action() {
+        let dir = std::env::temp_dir().join(format!("mub_fb050_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let build_050_stream = |snap: &[(i32, Vec<u8>)], tick: &[(i32, Vec<u8>)]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&FLASHBACK_MAGIC.to_be_bytes());
+            write_varint(&mut out, 3); // action_count
+            write_mc_string(&mut out, "flashback:action/dummy"); // id 0
+            write_mc_string(&mut out, ACTION_LEVEL_CHUNK_CACHED); // id 1
+            write_mc_string(&mut out, "flashback:action/pov_changes"); // id 2 (new in 0.50.0)
+
+            let mut snap_buf = Vec::new();
+            for (id, payload) in snap {
+                write_varint(&mut snap_buf, *id);
+                snap_buf.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+                snap_buf.extend_from_slice(payload);
+            }
+            out.extend_from_slice(&(snap_buf.len() as i32).to_be_bytes());
+            out.extend_from_slice(&snap_buf);
+
+            for (id, payload) in tick {
+                write_varint(&mut out, *id);
+                out.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+                out.extend_from_slice(payload);
+            }
+            out
+        };
+
+        let pov_snap_payload_1 = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01];
+        let pov_tick_payload_1 = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x02];
+        let pov_snap_payload_2 = vec![0x11, 0x22, 0x33, 0x44];
+        let pov_tick_payload_2 = vec![0x55, 0x66, 0x77, 0x88, 0x99];
+
+        let zip1 = dir.join("clip1_050.zip");
+        write_synthetic_clip_zip(
+            &zip1,
+            4770,
+            vec![(
+                "c0.flashback".into(),
+                100,
+                false,
+                build_050_stream(
+                    &[(1, varint_bytes(0)), (2, pov_snap_payload_1.clone())],
+                    &[(2, pov_tick_payload_1.clone()), (1, varint_bytes(1))],
+                ),
+            )],
+            &[make_cache_packet("SHARED_050"), make_cache_packet("UNIQUE_A")],
+            BTreeMap::new(),
+            None,
+        );
+
+        let zip2 = dir.join("clip2_050.zip");
+        write_synthetic_clip_zip(
+            &zip2,
+            4770,
+            vec![(
+                "c0.flashback".into(),
+                120,
+                false,
+                build_050_stream(
+                    &[(1, varint_bytes(0)), (2, pov_snap_payload_2.clone())],
+                    &[(1, varint_bytes(1)), (2, pov_tick_payload_2.clone())],
+                ),
+            )],
+            &[make_cache_packet("SHARED_050"), make_cache_packet("UNIQUE_B")],
+            BTreeMap::new(),
+            None,
+        );
+
+        let out_zip = dir.join("spliced_050.zip");
+        let res = splice_replays(
+            &[(zip1, None), (zip2, None)],
+            &out_zip,
+            &SpliceOptions {
+                output_name: "Flashback 0.50.0 POV Test".into(),
+                deduplicate_chunks: true,
+                insert_handoff_markers: false,
+                drop_clip_ids: Vec::new(),
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.clip_count, 2);
+        assert_eq!(res.total_chunk_packets, 4);
+        assert_eq!(res.unique_chunk_packets, 3); // SHARED_050 deduplicated
+
+        let mut archive = ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
+
+        let mut c0_bytes = Vec::new();
+        archive.by_name("c0.flashback").unwrap().read_to_end(&mut c0_bytes).unwrap();
+        let (m0, a0, _, p0) = parse_flashback_stream(&c0_bytes);
+        assert_eq!(m0, FLASHBACK_MAGIC);
+        assert_eq!(a0[2], "flashback:action/pov_changes");
+        assert_eq!(p0[1], (2, pov_snap_payload_1, true));
+        assert_eq!(p0[2], (2, pov_tick_payload_1, false));
+
+        let mut c1_bytes = Vec::new();
+        archive.by_name("c1.flashback").unwrap().read_to_end(&mut c1_bytes).unwrap();
+        let (m1, a1, _, p1) = parse_flashback_stream(&c1_bytes);
+        assert_eq!(m1, FLASHBACK_MAGIC);
+        assert_eq!(a1[2], "flashback:action/pov_changes");
+        // Snapshot chunk cache packet in clip 2 was SHARED_050 -> remapped to global index 0
+        let mut ptr = 0;
+        assert_eq!(p1[0].0, 1);
+        assert_eq!(read_varint(&p1[0].1, &mut ptr).unwrap(), 0);
+        // POV changes preserved verbatim
+        assert_eq!(p1[1], (2, pov_snap_payload_2, true));
+        // Tick chunk cache packet in clip 2 was UNIQUE_B -> remapped to global index 2
+        ptr = 0;
+        assert_eq!(p1[2].0, 1);
+        assert_eq!(read_varint(&p1[2].1, &mut ptr).unwrap(), 2);
+        assert_eq!(p1[3], (2, pov_tick_payload_2, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
