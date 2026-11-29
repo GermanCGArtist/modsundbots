@@ -34,6 +34,43 @@ pub struct UpdateCheckResult {
 pub struct InstalledUpdateResult {
     pub new_version: String,
     pub updated_binaries: Vec<PathBuf>,
+    pub relaunch_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinaryRole {
+    Gui,
+    Cli,
+}
+
+fn classify_binary_role(name: &str) -> BinaryRole {
+    let mut stem = name.trim().to_ascii_lowercase();
+    loop {
+        if let Some(stripped) = stem.strip_suffix(".old").or_else(|| stem.strip_suffix(".new")) {
+            stem = stripped.to_string();
+        } else {
+            break;
+        }
+    }
+    if let Some(stripped) = stem.strip_suffix(".exe") {
+        stem = stripped.to_string();
+    }
+    if stem == "mub" || stem.starts_with("mub ") || stem.starts_with("mub-") || stem.starts_with("mub_") {
+        BinaryRole::Cli
+    } else {
+        BinaryRole::Gui
+    }
+}
+
+fn paths_same_filename(a: &Path, b: &Path) -> bool {
+    let (Some(na), Some(nb)) = (a.file_name().and_then(|s| s.to_str()), b.file_name().and_then(|s| s.to_str())) else {
+        return false;
+    };
+    if cfg!(windows) {
+        na.eq_ignore_ascii_case(nb)
+    } else {
+        na == nb
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,7 +126,7 @@ fn preferred_asset_names(running_bin_name: &str) -> Vec<&'static str> {
     let arch = std::env::consts::ARCH;
     match (os, arch) {
         ("windows", "x86_64") => {
-            if running_bin_name.eq_ignore_ascii_case("mub.exe") {
+            if classify_binary_role(running_bin_name) == BinaryRole::Cli {
                 vec!["modsundbots-windows-x86_64.zip", "mub.exe", "modsundbots.exe"]
             } else {
                 vec!["modsundbots-windows-x86_64.zip", "modsundbots.exe"]
@@ -229,14 +266,6 @@ pub async fn download_and_install_update(
 
     let current_exe = std::env::current_exe()
         .map_err(|e| MubError::Launch(format!("Cannot locate current executable: {e}")))?;
-    let exe_dir = current_exe
-        .parent()
-        .ok_or_else(|| MubError::Launch("Current executable has no parent directory".into()))?;
-    let current_name = current_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| MubError::Launch("Invalid executable filename".into()))?
-        .to_string();
 
     let extracted = extract_binaries_from_asset(asset_name, &bytes)?;
     if extracted.is_empty() {
@@ -245,25 +274,54 @@ pub async fn download_and_install_update(
         )));
     }
 
+    install_extracted_binaries(&current_exe, &check.latest_version, asset_name, extracted)
+}
+
+fn install_extracted_binaries(
+    current_exe: &Path,
+    new_version: &str,
+    asset_name: &str,
+    extracted: Vec<(String, Vec<u8>)>,
+) -> Result<InstalledUpdateResult> {
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| MubError::Launch("Current executable has no parent directory".into()))?;
+    let current_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| MubError::Launch("Invalid executable filename".into()))?;
+    let running_role = classify_binary_role(current_name);
+
+    let mut replaced_current = false;
     let mut updated_binaries = Vec::new();
+
     for (bin_name, bin_bytes) in extracted {
-        let target_path = exe_dir.join(&bin_name);
-        let is_current = bin_name.eq_ignore_ascii_case(&current_name);
-        if is_current || target_path.exists() {
-            replace_binary_atomically(&target_path, &bin_bytes)?;
-            updated_binaries.push(target_path);
+        let entry_role = classify_binary_role(&bin_name);
+        let canonical_path = exe_dir.join(&bin_name);
+        if entry_role == running_role {
+            replace_binary_atomically(current_exe, &bin_bytes)?;
+            updated_binaries.push(current_exe.to_path_buf());
+            replaced_current = true;
+            if !paths_same_filename(current_exe, &canonical_path) && canonical_path.exists() {
+                replace_binary_atomically(&canonical_path, &bin_bytes)?;
+                updated_binaries.push(canonical_path);
+            }
+        } else if canonical_path.exists() && !paths_same_filename(current_exe, &canonical_path) {
+            replace_binary_atomically(&canonical_path, &bin_bytes)?;
+            updated_binaries.push(canonical_path);
         }
     }
 
-    if updated_binaries.is_empty() {
+    if !replaced_current {
         return Err(MubError::Launch(format!(
-            "Archive '{asset_name}' did not contain '{current_name}'"
+            "Archive '{asset_name}' did not contain a matching binary for '{current_name}'"
         )));
     }
 
     Ok(InstalledUpdateResult {
-        new_version: check.latest_version.clone(),
+        new_version: new_version.to_string(),
         updated_binaries,
+        relaunch_path: current_exe.to_path_buf(),
     })
 }
 
@@ -334,12 +392,17 @@ fn extract_binaries_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<(St
 }
 
 fn replace_binary_atomically(target: &Path, new_bytes: &[u8]) -> Result<()> {
-    let new_path = PathBuf::from(format!("{}.new", target.display()));
-    let old_path = PathBuf::from(format!("{}.old", target.display()));
-
-    if old_path.exists() {
-        let _ = fs::remove_file(&old_path);
+    let pid = std::process::id();
+    let new_path = PathBuf::from(format!("{}.{}.new", target.display(), pid));
+    let default_old = PathBuf::from(format!("{}.old", target.display()));
+    if default_old.exists() {
+        let _ = fs::remove_file(&default_old);
     }
+    let old_path = if default_old.exists() {
+        PathBuf::from(format!("{}.{}.old", target.display(), pid))
+    } else {
+        default_old
+    };
 
     {
         let mut file = File::create(&new_path)?;
@@ -385,27 +448,97 @@ pub fn cleanup_old_update_files() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
+    cleanup_old_update_files_for(&current);
+}
+
+fn is_update_leftover_for_prefix(file_name_lower: &str, prefix_lower: &str) -> bool {
+    let Some(rest) = file_name_lower.strip_prefix(prefix_lower) else {
+        return false;
+    };
+    if rest == ".old" || rest == ".new" {
+        return true;
+    }
+    // Also match PID-suffixed staging files like `<name>.<pid>.old` or `<name>.<pid>.new`
+    if let Some(mid) = rest.strip_suffix(".old").or_else(|| rest.strip_suffix(".new"))
+        && let Some(digits) = mid.strip_prefix('.')
+    {
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn cleanup_old_update_files_for(current: &Path) {
     let Some(dir) = current.parent() else {
         return;
     };
-    for name in ["modsundbots", "modsundbots.exe", "mub", "mub.exe"] {
-        for ext in [".old", ".new"] {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.exists() {
-                let _ = fs::remove_file(&candidate);
-            }
+    let mut prefixes = vec![
+        "modsundbots".to_string(),
+        "modsundbots.exe".to_string(),
+        "mub".to_string(),
+        "mub.exe".to_string(),
+    ];
+    if let Some(cur_name) = current.file_name().and_then(|n| n.to_str()) {
+        let lower = cur_name.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches(".old").trim_end_matches(".new").to_string();
+        if !trimmed.is_empty() && !prefixes.contains(&trimmed) {
+            prefixes.push(trimmed);
         }
     }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if prefixes.iter().any(|p| is_update_leftover_for_prefix(&lower, p)) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Spawns a fresh instance of `exe` (used after installing an update).
+pub fn spawn_updated_relaunch_at(exe: &Path) -> Result<()> {
+    std::process::Command::new(exe)
+        .spawn()
+        .map_err(|e| MubError::Launch(format!("Failed to relaunch updated app: {e}")))?;
+    Ok(())
 }
 
 /// Spawns a fresh instance of the current executable (used after installing an update).
 pub fn spawn_updated_relaunch() -> Result<()> {
     let exe = std::env::current_exe()
         .map_err(|e| MubError::Launch(format!("Cannot locate executable to relaunch: {e}")))?;
-    std::process::Command::new(exe)
-        .spawn()
-        .map_err(|e| MubError::Launch(format!("Failed to relaunch updated app: {e}")))?;
-    Ok(())
+    let resolved = strip_old_staging_suffix(&exe);
+    spawn_updated_relaunch_at(&resolved)
+}
+
+fn strip_old_staging_suffix(exe: &Path) -> PathBuf {
+    let Some(fname) = exe.file_name().and_then(|n| n.to_str()) else {
+        return exe.to_path_buf();
+    };
+    if let Some(base) = fname.strip_suffix(".old") {
+        let candidate = exe.with_file_name(base);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if let Some((orig, pid_part)) = base.rsplit_once('.')
+            && !pid_part.is_empty()
+            && pid_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            let candidate2 = exe.with_file_name(orig);
+            if candidate2.is_file() {
+                return candidate2;
+            }
+        }
+    }
+    exe.to_path_buf()
 }
 
 #[cfg(test)]
@@ -422,5 +555,72 @@ mod tests {
         assert!(!is_newer_version("0.3.0", "v0.3.0"));
         assert!(!is_newer_version("0.3.1", "v0.3.0"));
         assert!(!is_newer_version("0.3.0", "v0.3.0-rc.1"));
+    }
+
+    #[test]
+    fn classify_binary_role_handles_browser_renamed_exes() {
+        assert_eq!(classify_binary_role("modsundbots.exe"), BinaryRole::Gui);
+        assert_eq!(classify_binary_role("modsundbots (3).exe"), BinaryRole::Gui);
+        assert_eq!(classify_binary_role("ModsUndBots (1).exe.old"), BinaryRole::Gui);
+        assert_eq!(classify_binary_role("mub.exe"), BinaryRole::Cli);
+        assert_eq!(classify_binary_role("mub (2).exe"), BinaryRole::Cli);
+        assert_eq!(classify_binary_role("mub"), BinaryRole::Cli);
+    }
+
+    #[test]
+    fn install_replaces_renamed_running_exe_and_siblings() {
+        let dir = std::env::temp_dir().join(format!("mub-upd-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case A: running `modsundbots (3).exe` alongside existing canonical `modsundbots.exe` and `mub.exe`
+        let running = dir.join("modsundbots (3).exe");
+        let canonical_gui = dir.join("modsundbots.exe");
+        let canonical_cli = dir.join("mub.exe");
+        fs::write(&running, b"OLD_GUI_3").unwrap();
+        fs::write(&canonical_gui, b"OLD_GUI_CANON").unwrap();
+        fs::write(&canonical_cli, b"OLD_CLI").unwrap();
+
+        let extracted = vec![
+            ("modsundbots.exe".to_string(), b"NEW_GUI_052".to_vec()),
+            ("mub.exe".to_string(), b"NEW_CLI_052".to_vec()),
+        ];
+
+        let res = install_extracted_binaries(
+            &running,
+            "0.5.2",
+            "modsundbots-windows-x86_64.zip",
+            extracted.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(res.relaunch_path, running);
+        assert_eq!(fs::read(&running).unwrap(), b"NEW_GUI_052");
+        assert_eq!(fs::read(&canonical_gui).unwrap(), b"NEW_GUI_052");
+        assert_eq!(fs::read(&canonical_cli).unwrap(), b"NEW_CLI_052");
+
+        // Leftover `.old` cleanup even for renamed binary
+        let leftover = dir.join("modsundbots (3).exe.12345.old");
+        fs::write(&leftover, b"STALE").unwrap();
+        cleanup_old_update_files_for(&running);
+        assert!(!leftover.exists());
+
+        // Case B: renamed exe alone in directory (no canonical `modsundbots.exe`)
+        let dir2 = std::env::temp_dir().join(format!("mub-upd2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir2).unwrap();
+        let running2 = dir2.join("modsundbots (1).exe");
+        fs::write(&running2, b"OLD_ALONE").unwrap();
+        let res2 = install_extracted_binaries(
+            &running2,
+            "0.5.2",
+            "modsundbots-windows-x86_64.zip",
+            extracted,
+        )
+        .unwrap();
+        assert_eq!(res2.relaunch_path, running2);
+        assert_eq!(fs::read(&running2).unwrap(), b"NEW_GUI_052");
+        assert!(!dir2.join("modsundbots.exe").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

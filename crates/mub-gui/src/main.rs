@@ -32,7 +32,7 @@ use mub_core::{
     import_curseforge_pack, import_mrpack, list_installed_content, load_replay_index,
     open_in_file_manager, record_replay_export, recover_orphaned_recording,
     resolve_replay_target_dir, save_replay_index, scan_replay_workspace, send_replay_to_target,
-    spawn_updated_relaunch, splice_session,
+    spawn_updated_relaunch_at, splice_session,
 };
 use replays_view::{ReplaysAction, ReplaysViewState};
 use theme::{ButtonTone, NavIcon, Palette, ThemePreset};
@@ -5667,10 +5667,10 @@ impl MubApp {
                     }
                 }
 
-                if self.app_update_installed.is_some()
+                if let Some(installed) = &self.app_update_installed
                     && theme::term_button(ui, palette, "RESTART NOW", ButtonTone::Focus).clicked()
                 {
-                    match spawn_updated_relaunch() {
+                    match spawn_updated_relaunch_at(&installed.relaunch_path) {
                         Ok(()) => std::process::exit(0),
                         Err(e) => {
                             self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}"));

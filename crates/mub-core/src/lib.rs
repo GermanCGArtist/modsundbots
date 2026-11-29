@@ -69,7 +69,7 @@ pub use replay::{
 pub use updater::{
     CURRENT_VERSION as APP_VERSION, InstalledUpdateResult, UpdateCheckResult, check_for_updates,
     cleanup_old_update_files, download_and_install_update, is_newer_version,
-    spawn_updated_relaunch,
+    spawn_updated_relaunch, spawn_updated_relaunch_at,
 };
 
 #[cfg(test)]
