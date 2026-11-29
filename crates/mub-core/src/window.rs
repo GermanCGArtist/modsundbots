@@ -161,11 +161,14 @@ mod imp {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetClientRect, GetPropW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW,
-        SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-        SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetPropW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        ClipCursor, EnumWindows, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetPropW,
+        GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowVisible, PostMessageW,
+        RemovePropW, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
+        SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        ShowWindowAsync, WA_INACTIVE, WM_ACTIVATE, WM_KILLFOCUS, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     const PW_CLIENTONLY: u32 = 1;
@@ -250,21 +253,34 @@ mod imp {
                 SetPropW(w, p_pos.as_ptr(), pos as *mut c_void);
                 SetPropW(w, p_ex.as_ptr(), (ex + 1) as *mut c_void);
                 SetPropW(w, p_parked.as_ptr(), std::ptr::without_provenance_mut(1));
-                // Out of Alt-Tab: tool window, not app window.
-                let new_ex = (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+                // Out of Alt-Tab and non-activating: tool window + noactivate, not app window.
+                let new_ex = (ex | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize)
+                    & !(WS_EX_APPWINDOW as isize);
                 SetWindowLongPtrW(w, GWL_EXSTYLE, new_ex);
-                // Far right of the whole virtual desktop, so no monitor ever shows it.
+                // Far right of the whole virtual desktop, so no monitor ever shows it, and drop to bottom of Z-order.
                 let x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 4000;
                 let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                SetWindowPos(
+                let moved = SetWindowPos(
                     w,
-                    std::ptr::null_mut(),
+                    HWND_BOTTOM,
                     x,
                     y,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                ) != 0
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                ) != 0;
+                if GetForegroundWindow() == w {
+                    let _ = ClipCursor(std::ptr::null());
+                    let shell = GetShellWindow();
+                    if !shell.is_null() {
+                        SetForegroundWindow(shell);
+                    }
+                }
+                // Tell SDL3 this window is inactive so Window.isFocused() / MouseHandler drop grab even if
+                // it was created without activation (SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0).
+                PostMessageW(w, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+                PostMessageW(w, WM_KILLFOCUS, 0, 0);
+                moved
             } else {
                 let pos = GetPropW(w, p_pos.as_ptr()) as isize as u64;
                 let ex = GetPropW(w, p_ex.as_ptr()) as isize;
@@ -273,7 +289,11 @@ mod imp {
                     SetWindowLongPtrW(w, GWL_EXSTYLE, ex - 1);
                 } else {
                     let cur = GetWindowLongPtrW(w, GWL_EXSTYLE);
-                    SetWindowLongPtrW(w, GWL_EXSTYLE, cur & !(WS_EX_TOOLWINDOW as isize));
+                    SetWindowLongPtrW(
+                        w,
+                        GWL_EXSTYLE,
+                        cur & !(WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize),
+                    );
                 }
                 RemovePropW(w, p_pos.as_ptr());
                 RemovePropW(w, p_ex.as_ptr());

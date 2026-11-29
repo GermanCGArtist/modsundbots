@@ -226,6 +226,16 @@ impl InstanceManager {
         cmd.arg("-Dminecraft.launcher.version=0.2.0");
         cmd.arg(format!("-Dmodsundbots.profileId={}", profile.id));
         cmd.arg(format!(
+            "-Dmodsundbots.profileKind={}",
+            match profile.kind {
+                crate::profile::ProfileKind::Bot => "bot",
+                crate::profile::ProfileKind::Player => "player",
+            }
+        ));
+        for arg in hidden_window_jvm_args(profile) {
+            cmd.arg(arg);
+        }
+        cmd.arg(format!(
             "-Dmodsundbots.replaysDir={}",
             paths.replays_dir().display()
         ));
@@ -298,7 +308,9 @@ impl InstanceManager {
             // Hidden bots should drop their frame rate when nobody plays them (vanilla AFK limiter:
             // 30 fps after 1 min, 10 fps after 10 min without real input). AFK is the default; only
             // repair a profile that was switched to "minimized".
-            ensure_option(&game_dir.join("options.txt"), "inactivityFpsLimit", "\"afk\"");
+            let opts_file = game_dir.join("options.txt");
+            ensure_option(&opts_file, "inactivityFpsLimit", "\"afk\"");
+            ensure_option(&opts_file, "pauseOnLostFocus", "false");
             // The window shows for a moment before it is parked: never let it take the focus.
             cmd.env("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", "0");
             cmd.env("SDL_WINDOW_ACTIVATE_WHEN_RAISED", "0");
@@ -541,8 +553,15 @@ impl InstanceManager {
                 Default::default()
             };
             loop {
-                let fast = started.elapsed() < Duration::from_secs(180);
-                tokio::time::sleep(Duration::from_millis(if fast { 100 } else { 1500 })).await;
+                let elapsed = started.elapsed();
+                let poll_ms = if elapsed < Duration::from_secs(30) {
+                    50
+                } else if elapsed < Duration::from_secs(180) {
+                    150
+                } else {
+                    1500
+                };
+                tokio::time::sleep(Duration::from_millis(poll_ms)).await;
                 let want_hidden = {
                     let map = inner.read().await;
                     match map.get(&profile_id) {
@@ -850,6 +869,17 @@ fn mc_supports_quick_play(mc_version: &str) -> bool {
     major >= 2 || minor >= 20
 }
 
+fn hidden_window_jvm_args(profile: &Profile) -> Vec<&'static str> {
+    if profile.hides_window() {
+        vec![
+            "-Dmodsundbots.hiddenWindow=true",
+            "-Dmodsundbots.noMouseGrab=true",
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod window_option_tests {
     use super::*;
@@ -887,5 +917,26 @@ mod window_option_tests {
         v.as_object_mut().unwrap().remove("hide_window");
         let back: Profile = serde_json::from_value(v).unwrap();
         assert_eq!(back.hide_window, None);
+    }
+
+    #[test]
+    fn hidden_window_emits_no_mouse_grab_and_disables_pause_on_lost_focus() {
+        let bot = Profile::new("b", crate::profile::ProfileKind::Bot, "26.3", ModLoader::Vanilla);
+        let player = Profile::new("p", crate::profile::ProfileKind::Player, "26.3", ModLoader::Vanilla);
+        assert_eq!(
+            hidden_window_jvm_args(&bot),
+            vec!["-Dmodsundbots.hiddenWindow=true", "-Dmodsundbots.noMouseGrab=true"]
+        );
+        assert!(hidden_window_jvm_args(&player).is_empty());
+
+        let dir = std::env::temp_dir().join(format!("mub-pause-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("options.txt");
+        std::fs::write(&f, "version:4000\npauseOnLostFocus:true\n").unwrap();
+        ensure_option(&f, "pauseOnLostFocus", "false");
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("pauseOnLostFocus:false\n"));
+        assert!(!text.contains("pauseOnLostFocus:true"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
