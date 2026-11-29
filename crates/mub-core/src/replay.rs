@@ -2032,7 +2032,18 @@ fn union_json_value(dst: &mut serde_json::Value, src: &serde_json::Value) {
 // Helpers: icon extraction, target transfer, raw cleanup, Modrinth detection
 // ---------------------------------------------------------------------------
 
+pub fn clip_preview_path(zip_path: &Path) -> PathBuf {
+    zip_path.with_extension("preview.png")
+}
+
 pub fn extract_clip_icon(zip_path: &Path) -> Option<Vec<u8>> {
+    let preview = clip_preview_path(zip_path);
+    if preview.is_file()
+        && let Ok(bytes) = std::fs::read(&preview)
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
+    }
     let file = File::open(zip_path).ok()?;
     let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
     let mut entry = archive.by_name("icon.png").ok()?;
@@ -2086,7 +2097,8 @@ pub fn archive_raw_session(paths: &AppPaths, session: &ReplaySession) -> Result<
     std::fs::create_dir_all(&archive_dir)?;
 
     for clip in &session.clips {
-        for src in [&clip.zip_path, &clip.sidecar_path] {
+        let preview = clip_preview_path(&clip.zip_path);
+        for src in [&clip.zip_path, &clip.sidecar_path, &preview] {
             if src.is_file()
                 && let Some(fname) = src.file_name()
             {
@@ -2116,7 +2128,8 @@ pub fn delete_raw_session(session: &ReplaySession) -> Result<u64> {
 
     let mut freed_bytes: u64 = 0;
     for clip in &session.clips {
-        for path in [&clip.zip_path, &clip.sidecar_path] {
+        let preview = clip_preview_path(&clip.zip_path);
+        for path in [&clip.zip_path, &clip.sidecar_path, &preview] {
             if path.is_file() {
                 if let Ok(meta) = std::fs::metadata(path) {
                     freed_bytes += meta.len();
@@ -3089,6 +3102,74 @@ mod tests {
         assert_eq!(p1[2].0, 1);
         assert_eq!(read_varint(&p1[2].1, &mut ptr).unwrap(), 2);
         assert_eq!(p1[3], (2, pov_tick_payload_2, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_clip_icon_prefers_preview_png_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("mub_prev_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let zip_path = dir.join("seg_0001_main_Bot1.zip");
+        write_synthetic_clip_zip(
+            &zip_path,
+            4770,
+            vec![("c0.flashback".into(), 50, false, build_flashback_stream(&[], &[]))],
+            &[],
+            BTreeMap::new(),
+            Some(b"ZIP_ICON_64"),
+        );
+
+        // Without sidecar .preview.png, falls back to icon.png inside zip
+        assert_eq!(
+            extract_clip_icon(&zip_path).as_deref(),
+            Some(b"ZIP_ICON_64".as_slice())
+        );
+
+        // With sidecar .preview.png, prefers the crisp sidecar image
+        let preview_path = clip_preview_path(&zip_path);
+        assert_eq!(preview_path, dir.join("seg_0001_main_Bot1.preview.png"));
+        std::fs::write(&preview_path, b"CRISP_PREVIEW_PNG").unwrap();
+        assert_eq!(
+            extract_clip_icon(&zip_path).as_deref(),
+            Some(b"CRISP_PREVIEW_PNG".as_slice())
+        );
+
+        // Deleting raw session cleans up .preview.png alongside .zip and .manhattan-clip.json
+        let sidecar_path = dir.join("seg_0001_main_Bot1.manhattan-clip.json");
+        std::fs::write(&sidecar_path, "{}").unwrap();
+        let sess = ReplaySession {
+            session_id: "sess_p".into(),
+            job_id: "job_p".into(),
+            project_name: "Test".into(),
+            dimension: "minecraft:overworld".into(),
+            mc_version: "26.3".into(),
+            status: ReplaySessionStatus::Ready,
+            clips: vec![ReplayClip {
+                clip_id: "c1".into(),
+                zip_path: zip_path.clone(),
+                sidecar_path: sidecar_path.clone(),
+                sidecar: ClipSidecar::default(),
+                file_size_bytes: 100,
+                zip_exists: true,
+                is_recovered: false,
+            }],
+            in_progress: vec![],
+            gaps: vec![],
+            total_duration_ms: 2500,
+            total_ticks: 50,
+            total_raw_bytes: 100,
+            bots: vec!["Bot1".into()],
+            start_utc_ms: 0,
+            end_utc_ms: 2500,
+            spliced_records: vec![],
+            raw_dirs: vec![dir.clone()],
+        };
+        delete_raw_session(&sess).unwrap();
+        assert!(!zip_path.exists());
+        assert!(!sidecar_path.exists());
+        assert!(!preview_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

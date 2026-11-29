@@ -14,7 +14,7 @@ use eframe::egui::{
 use mub_core::{
     LauncherSettings, OrphanedTempRecording, ProfileKind, ProfileStore, ReplayClip, ReplaySession,
     ReplaySessionStatus, ReplayWorkspaceScan, SpliceOptions, SpliceProgress, SplicedReplayRecord,
-    extract_clip_icon,
+    clip_preview_path, extract_clip_icon,
 };
 
 use crate::theme::{self, ButtonTone, Palette};
@@ -131,6 +131,11 @@ impl IconLoader {
         };
         for (path, icon) in items {
             let tex = icon.map(|ic| {
+                let tex_opts = if ic.size[0] <= 64 && ic.size[1] <= 64 {
+                    TextureOptions::NEAREST
+                } else {
+                    TextureOptions::LINEAR
+                };
                 let img = ColorImage {
                     size: ic.size,
                     pixels: ic.pixels,
@@ -138,7 +143,7 @@ impl IconLoader {
                 ctx.load_texture(
                     format!("replay_icon_{}", path.display()),
                     img,
-                    TextureOptions::LINEAR,
+                    tex_opts,
                 )
             });
             cache.insert(path, tex);
@@ -222,6 +227,17 @@ impl ReplaysViewState {
     pub fn apply_scan(&mut self, scan: ReplayWorkspaceScan, default_target: Option<&str>) {
         self.scanning = false;
         self.scan = scan;
+
+        // Drop failed lookups or 64x64 zip icons when a crisp sidecar .preview.png now exists on disk.
+        self.icon_textures.retain(|zip_path, cached| {
+            let Some(tex) = cached else {
+                return false;
+            };
+            if tex.size()[0] <= 64 && clip_preview_path(zip_path).is_file() {
+                return false;
+            }
+            true
+        });
 
         for s in &self.scan.sessions {
             let entry = self
@@ -375,14 +391,16 @@ impl ReplaysViewState {
         let avail_h = ui.available_height().max(320.0);
 
         ui.horizontal_top(|ui| {
+            let pane_inner_w = (left_w - 16.0).max(200.0);
+            let pane_inner_h = (avail_h - 16.0).max(200.0);
             // LEFT PANE
             ui.allocate_ui_with_layout(
                 Vec2::new(left_w, avail_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     theme::term_box(ui, palette.panel, palette.border, Margin::same(8), |ui| {
-                        ui.set_min_height((avail_h - 16.0).max(200.0));
-                        self.ui_left_pane(ui, palette, &targets, &mut actions);
+                        ui.set_width(pane_inner_w);
+                        self.ui_left_pane(ui, palette, &targets, pane_inner_h, &mut actions);
                     });
                 },
             );
@@ -421,13 +439,16 @@ impl ReplaysViewState {
         ui: &mut egui::Ui,
         palette: &Palette,
         targets: &[TargetChoice],
+        pane_inner_h: f32,
         actions: &mut Vec<ReplaysAction>,
     ) {
+        let top_y = ui.cursor().top();
         ui.horizontal(|ui| {
+            let proj_lbl = format!("PROJECTS ({})", self.scan.sessions.len());
             if theme::term_tab(
                 ui,
                 palette,
-                "SESSIONS",
+                &proj_lbl,
                 self.left_tab == ReplaysLeftTab::Sessions,
             )
             .clicked()
@@ -444,7 +465,7 @@ impl ReplaysViewState {
             {
                 self.left_tab = ReplaysLeftTab::Spliced;
             }
-            let rec_lbl = format!("REC({})", self.scan.orphaned_temps.len());
+            let rec_lbl = format!("RECOVER({})", self.scan.orphaned_temps.len());
             if theme::term_tab(
                 ui,
                 palette,
@@ -515,8 +536,12 @@ impl ReplaysViewState {
                     .cloned()
                     .collect();
 
+                let used_h = (ui.cursor().top() - top_y).max(0.0);
+                let list_h = (pane_inner_h - used_h).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("replays_sessions_list")
+                    .max_height(list_h)
+                    .min_scrolled_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if sessions.is_empty() {
@@ -630,8 +655,12 @@ impl ReplaysViewState {
             }
             ReplaysLeftTab::Spliced => {
                 let records = self.scan.spliced_records.clone();
+                let used_h = (ui.cursor().top() - top_y).max(0.0);
+                let list_h = (pane_inner_h - used_h).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("replays_spliced_list")
+                    .max_height(list_h)
+                    .min_scrolled_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if records.is_empty() {
@@ -768,8 +797,12 @@ impl ReplaysViewState {
             }
             ReplaysLeftTab::Recover => {
                 let orphans = self.scan.orphaned_temps.clone();
+                let used_h = (ui.cursor().top() - top_y).max(0.0);
+                let list_h = (pane_inner_h - used_h).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("replays_recover_list")
+                    .max_height(list_h)
+                    .min_scrolled_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if orphans.is_empty() {
@@ -1065,7 +1098,7 @@ impl ReplaysViewState {
                         ui.add_space(4.0);
 
                         if let Some(clip) = &active_clip {
-                            if clip.zip_exists {
+                            if clip.zip_exists && !self.icon_textures.contains_key(&clip.zip_path) {
                                 self.icon_loader.request(&clip.zip_path, ui.ctx());
                             }
                             let preview_w = ui.available_width();
@@ -1076,32 +1109,44 @@ impl ReplaysViewState {
                             );
                             let p = ui.painter();
                             p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
-                            if let Some(Some(tex)) = self.icon_textures.get(&clip.zip_path) {
-                                let img_sz = tex.size_vec2();
-                                let scale = (rect.width() / img_sz.x.max(1.0))
-                                    .min(rect.height() / img_sz.y.max(1.0));
-                                let draw_sz = img_sz * scale;
-                                let draw_rect =
-                                    Rect::from_center_size(rect.center(), draw_sz);
-                                p.image(
-                                    tex.id(),
-                                    draw_rect,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                let msg = if !clip.zip_exists {
-                                    "Clip archive missing on disk"
-                                } else {
-                                    "No icon.png embedded in clip"
-                                };
-                                p.text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    msg,
-                                    FontId::monospace(11.0),
-                                    palette.ink_muted,
-                                );
+                            match self.icon_textures.get(&clip.zip_path) {
+                                Some(Some(tex)) => {
+                                    let img_sz = tex.size_vec2();
+                                    let scale = (rect.width() / img_sz.x.max(1.0))
+                                        .min(rect.height() / img_sz.y.max(1.0));
+                                    let draw_sz = img_sz * scale;
+                                    let draw_rect =
+                                        Rect::from_center_size(rect.center(), draw_sz);
+                                    p.image(
+                                        tex.id(),
+                                        draw_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                None if clip.zip_exists => {
+                                    p.text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Loading clip preview...",
+                                        FontId::monospace(11.0),
+                                        palette.ink_dim,
+                                    );
+                                }
+                                _ => {
+                                    let msg = if !clip.zip_exists {
+                                        "Clip archive missing on disk"
+                                    } else {
+                                        "No preview available for this clip"
+                                    };
+                                    p.text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        msg,
+                                        FontId::monospace(11.0),
+                                        palette.ink_muted,
+                                    );
+                                }
                             }
                             p.rect_stroke(
                                 rect,

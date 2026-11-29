@@ -951,7 +951,10 @@ pub fn term_search_bar(
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
                     egui::RichText::new(prompt)
@@ -1003,7 +1006,8 @@ pub fn term_search_bar(
                         cleared = true;
                     }
                 }
-            });
+                },
+            );
         });
 
     let resp = edit_resp.expect("search text edit rendered");
