@@ -118,6 +118,26 @@ impl AppPaths {
         self.shared_dir().join("cache").join("icons")
     }
 
+    pub fn replays_dir(&self) -> PathBuf {
+        self.root.join("replays")
+    }
+
+    pub fn replays_raw_dir(&self) -> PathBuf {
+        self.replays_dir().join("raw")
+    }
+
+    pub fn replays_spliced_dir(&self) -> PathBuf {
+        self.replays_dir().join("spliced")
+    }
+
+    pub fn replays_archive_dir(&self) -> PathBuf {
+        self.replays_dir().join("archive")
+    }
+
+    pub fn replays_index_file(&self) -> PathBuf {
+        self.replays_dir().join("index.json")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [
             &self.root,
@@ -127,6 +147,9 @@ impl AppPaths {
             &self.versions_dir(),
             &self.instances_dir(),
             &self.icon_cache_dir(),
+            &self.replays_dir(),
+            &self.replays_raw_dir(),
+            &self.replays_spliced_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }

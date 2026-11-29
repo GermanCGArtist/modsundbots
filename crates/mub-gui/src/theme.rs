@@ -93,6 +93,7 @@ pub enum NavIcon {
     Accounts,
     Console,
     Wall,
+    Replays,
     Config,
 }
 
@@ -1476,6 +1477,16 @@ fn paint_pixel_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Col
                     px(gx, gy, 2, 2);
                 }
             }
+        }
+        NavIcon::Replays => {
+            // Filmstrip frame with left/right sprocket columns and center record square
+            px(1, 2, 8, 1);
+            px(1, 7, 8, 1);
+            px(1, 2, 1, 6);
+            px(8, 2, 1, 6);
+            px(3, 2, 1, 6);
+            px(6, 2, 1, 6);
+            px(4, 4, 2, 2);
         }
         NavIcon::Config => {
             px(1, 2, 8, 1);

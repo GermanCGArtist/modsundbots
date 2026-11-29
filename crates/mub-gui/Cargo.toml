@@ -14,6 +14,7 @@ anyhow.workspace = true
 eframe.workspace = true
 egui.workspace = true
 tokio.workspace = true
+chrono.workspace = true
 reqwest.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tracing.workspace = true

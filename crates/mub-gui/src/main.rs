@@ -3,12 +3,14 @@
 mod instance_view;
 mod markdown;
 mod mods_view;
+mod replays_view;
 mod theme;
 mod wall_view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Margin, Order, RichText, Stroke};
@@ -20,13 +22,19 @@ use mods_view::{ModsAction, ModsViewState};
 use mub_core::mojang::VersionEntry;
 use mub_core::{
     APP_VERSION, Account, AccountRole, AccountStore, AppPaths, BotCollection, BotCollectionStore,
-    CatalogClient, ContentKind, CurseForgeClient, DeviceCodeResponse, InstalledUpdateResult,
-    InstanceManager, InstanceState, InstanceStatus, JavaInstallation, LauncherSettings,
-    LoaderVersionInfo, ModLoader, ModpackImportResult, MsaAuthClient, Profile, ProfileKind,
-    ProfileStore, UpdateCheckResult, VersionManager, check_for_updates, cleanup_old_update_files,
-    detect_java_installations, download_and_install_update, import_curseforge_pack, import_mrpack,
-    list_installed_content, open_in_file_manager, spawn_updated_relaunch,
+    CatalogClient, ContentKind, CurseForgeClient, DeviceCodeResponse, ExternalReplayTarget,
+    InstalledUpdateResult, InstanceManager, InstanceState, InstanceStatus, JavaInstallation,
+    LauncherSettings, LoaderVersionInfo, ModLoader, ModpackImportResult, MsaAuthClient, Profile,
+    ProfileKind, ProfileStore, ReplaySessionStatus, ReplayWorkspaceScan, SpliceOptions,
+    SpliceProgress, SpliceResult, SplicedReplayRecord, UpdateCheckResult, VersionManager,
+    archive_raw_session, check_for_updates, cleanup_old_update_files, delete_raw_session,
+    detect_java_installations, detect_modrinth_replay_targets, download_and_install_update,
+    import_curseforge_pack, import_mrpack, list_installed_content, load_replay_index,
+    open_in_file_manager, record_replay_export, recover_orphaned_recording,
+    resolve_replay_target_dir, save_replay_index, scan_replay_workspace, send_replay_to_target,
+    spawn_updated_relaunch, splice_session,
 };
+use replays_view::{ReplaysAction, ReplaysViewState};
 use theme::{ButtonTone, NavIcon, Palette, ThemePreset};
 use wall_view::{WallAction, WallState};
 use tokio::sync::mpsc;
@@ -527,6 +535,7 @@ enum ActiveView {
     Accounts,
     Console,
     Wall,
+    Replays,
     Config,
 }
 
@@ -560,6 +569,10 @@ enum BgEvent {
     },
     AppUpdateInstalled(Result<InstalledUpdateResult, String>),
     JavasDetected(Vec<JavaInstallation>),
+    ReplaysScanned(Result<ReplayWorkspaceScan, String>),
+    ReplaySpliceProgress(SpliceProgress),
+    ReplaySpliceFinished(Result<(SpliceResult, SplicedReplayRecord, Option<PathBuf>), String>),
+    ReplayRecovered(Result<String, String>),
     TaskProgress(Option<(f32, String)>),
     Toast(ToastTone, String),
 }
@@ -652,6 +665,11 @@ struct MubApp {
 
     // Bot Wall (live thumbnails of running instances)
     wall: WallState,
+
+    // Flashback Replays Manager & Splicer
+    replays: ReplaysViewState,
+    last_replay_scan: Instant,
+    auto_spliced_sessions: HashSet<String>,
 
     // Console state
     console_profile_id: Option<String>,
@@ -765,6 +783,20 @@ impl MubApp {
             ctx_upd.request_repaint();
         });
 
+        // Initial background replay scan
+        let paths_rep = paths.clone();
+        let profs_rep = profiles.profiles.clone();
+        let tx_rep = tx.clone();
+        let ctx_rep = cc.egui_ctx.clone();
+        rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || scan_replay_workspace(&paths_rep, &profs_rep))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx_rep.send(BgEvent::ReplaysScanned(res));
+            ctx_rep.request_repaint();
+        });
+
         Self {
             rt,
             paths,
@@ -791,6 +823,7 @@ impl MubApp {
             active_view: match std::env::var("MUB_START_VIEW").as_deref() {
                 Ok("wall") => ActiveView::Wall,
                 Ok("console") => ActiveView::Console,
+                Ok("replays") => ActiveView::Replays,
                 _ => ActiveView::Instances,
             },
             target_profile_id: first_profile_id.clone(),
@@ -833,6 +866,9 @@ impl MubApp {
             live_auth_code_input: String::new(),
             confirm_delete_account: None,
             wall: WallState::new(&cc.egui_ctx),
+            replays: ReplaysViewState::new(),
+            last_replay_scan: Instant::now(),
+            auto_spliced_sessions: HashSet::new(),
             console_profile_id: first_profile_id,
             console_filter: LogLevelFilter::All,
             console_search: String::new(),
@@ -899,7 +935,7 @@ impl MubApp {
         self.active_view = ActiveView::InstanceDetail;
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         self.version_cache.drain();
 
         while let Ok(ev) = self.rx.try_recv() {
@@ -1080,6 +1116,104 @@ impl MubApp {
                 BgEvent::JavasDetected(list) => {
                     self.detecting_javas = false;
                     self.detected_javas = list;
+                }
+                BgEvent::ReplaysScanned(res) => {
+                    self.replays.scanning = false;
+                    match res {
+                        Ok(scan) => {
+                            self.replays
+                                .apply_scan(scan, self.settings.replay_default_target.as_deref());
+                            if self.settings.replay_auto_splice && !self.replays.splicing {
+                                let ready_sess = self
+                                    .replays
+                                    .scan
+                                    .sessions
+                                    .iter()
+                                    .find(|s| {
+                                        s.status == ReplaySessionStatus::Ready
+                                            && !s.clips.is_empty()
+                                            && !self.auto_spliced_sessions.contains(&s.session_id)
+                                    })
+                                    .cloned();
+                                if let Some(sess) = ready_sess {
+                                    self.auto_spliced_sessions.insert(sess.session_id.clone());
+                                    let out_name = if sess.project_name.is_empty() {
+                                        sess.session_id.clone()
+                                    } else {
+                                        format!(
+                                            "{}_{}",
+                                            sess.project_name.replace(' ', "_"),
+                                            sess.session_id
+                                        )
+                                    };
+                                    let opts = SpliceOptions {
+                                        output_name: out_name,
+                                        deduplicate_chunks: true,
+                                        insert_handoff_markers: true,
+                                        drop_clip_ids: Vec::new(),
+                                    };
+                                    self.start_replay_splice(
+                                        ctx,
+                                        sess,
+                                        opts,
+                                        self.settings.replay_default_target.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.push_toast(
+                                ToastTone::Warn,
+                                format!("Replay scan failed: {e}"),
+                            );
+                        }
+                    }
+                }
+                BgEvent::ReplaySpliceProgress(prog) => {
+                    self.replays.splice_progress = Some(prog);
+                }
+                BgEvent::ReplaySpliceFinished(res) => {
+                    self.replays.splicing = false;
+                    self.replays.splice_progress = None;
+                    self.replays.splice_cancel = None;
+                    match res {
+                        Ok((sr, _rec, sent_dest)) => {
+                            let saved_note = if sr.total_chunk_packets > 0
+                                && sr.unique_chunk_packets < sr.total_chunk_packets
+                            {
+                                let pct = ((sr.total_chunk_packets - sr.unique_chunk_packets) * 100)
+                                    / sr.total_chunk_packets;
+                                format!(" (-{pct}% chunk dedup)")
+                            } else {
+                                String::new()
+                            };
+                            let dest_note = sent_dest
+                                .map(|p| format!(" -> {}", p.display()))
+                                .unwrap_or_default();
+                            self.push_toast(
+                                ToastTone::Mr,
+                                format!(
+                                    "Spliced '{}' ({} clips{}){dest_note}",
+                                    sr.output_name, sr.clip_count, saved_note
+                                ),
+                            );
+                            self.trigger_replay_scan(ctx);
+                        }
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Splice failed: {e}"));
+                        }
+                    }
+                }
+                BgEvent::ReplayRecovered(res) => {
+                    match res {
+                        Ok(msg) => {
+                            self.push_toast(ToastTone::Mr, msg);
+                            self.trigger_replay_scan(ctx);
+                        }
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Recovery failed: {e}"));
+                        }
+                    }
                 }
                 BgEvent::TaskProgress(prog) => {
                     self.task_progress = prog;
@@ -1633,6 +1767,7 @@ impl MubApp {
                 format!("~/console/{name}")
             }
             ActiveView::Wall => "~/wall".to_string(),
+            ActiveView::Replays => "~/replays".to_string(),
             ActiveView::Config => "~/config".to_string(),
         }
     }
@@ -1686,8 +1821,14 @@ impl MubApp {
 
 impl eframe::App for MubApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.drain_events(ctx);
         self.sync_external_stores_if_changed();
+        if (self.active_view == ActiveView::Replays || self.settings.replay_auto_splice)
+            && !self.replays.scanning
+            && self.last_replay_scan.elapsed() >= Duration::from_secs(10)
+        {
+            self.trigger_replay_scan(ctx);
+        }
         self.prune_expired_toasts(ctx);
         self.handle_dropped_files(ctx);
 
@@ -1951,6 +2092,19 @@ impl eframe::App for MubApp {
                     } else {
                         None
                     };
+                    let live_rec_n = self.replays.live_recording_count();
+                    let orphan_rec_n = self.replays.orphan_count();
+                    let ready_rec_n = self.replays.ready_unspliced_count();
+                    let (replays_badge, replays_badge_col): (Option<String>, Color32) =
+                        if live_rec_n > 0 {
+                            (Some(format!("REC {live_rec_n}")), palette.danger)
+                        } else if orphan_rec_n > 0 {
+                            (Some(format!("!{orphan_rec_n}")), palette.warn)
+                        } else if ready_rec_n > 0 {
+                            (Some(format!("[{ready_rec_n:02}]")), palette.focus)
+                        } else {
+                            (None, palette.focus)
+                        };
                     let nav_items = [
                     (
                         ActiveView::Instances,
@@ -2001,8 +2155,16 @@ impl eframe::App for MubApp {
                         palette.bot,
                     ),
                     (
-                        ActiveView::Config,
+                        ActiveView::Replays,
                         "07",
+                        NavIcon::Replays,
+                        "REPLAYS",
+                        replays_badge.as_deref(),
+                        replays_badge_col,
+                    ),
+                    (
+                        ActiveView::Config,
+                        "08",
                         NavIcon::Config,
                         "CONFIG",
                         config_badge,
@@ -2299,6 +2461,12 @@ impl eframe::App for MubApp {
                     let actions = self.wall.ui(ui, &palette, &self.statuses, &self.profiles);
                     self.handle_wall_actions(actions);
                 }
+                ActiveView::Replays => {
+                    let actions =
+                        self.replays
+                            .ui(ui, &palette, &self.profiles, &self.settings);
+                    self.handle_replays_actions(actions, ctx);
+                }
                 ActiveView::Config => self.ui_config(ui, ctx, &palette),
             });
 
@@ -2404,6 +2572,285 @@ impl MubApp {
                 WallAction::OpenConsole(id) => {
                     self.console_profile_id = Some(id);
                     self.active_view = ActiveView::Console;
+                }
+            }
+        }
+    }
+
+    fn trigger_replay_scan(&mut self, ctx: &egui::Context) {
+        self.replays.scanning = true;
+        self.last_replay_scan = Instant::now();
+        let paths = self.paths.clone();
+        let profs = self.profiles.profiles.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || scan_replay_workspace(&paths, &profs))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(BgEvent::ReplaysScanned(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_replay_splice(
+        &mut self,
+        ctx: &egui::Context,
+        session: mub_core::ReplaySession,
+        options: SpliceOptions,
+        target_query: Option<String>,
+    ) {
+        if self.replays.splicing {
+            self.push_toast(ToastTone::Warn, "A replay splice is already running");
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.replays.splicing = true;
+        self.replays.splice_progress = None;
+        self.replays.splice_cancel = Some(Arc::clone(&cancel));
+
+        let paths = self.paths.clone();
+        let profiles = self.profiles.clone();
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let res = tokio::task::spawn_blocking(move || -> std::result::Result<(SpliceResult, SplicedReplayRecord, Option<PathBuf>), String> {
+                let (sr, rec) = splice_session(
+                    &paths,
+                    &session,
+                    None,
+                    &options,
+                    move |prog| {
+                        let _ = tx_prog.send(BgEvent::ReplaySpliceProgress(prog));
+                        ctx_prog.request_repaint();
+                    },
+                    Some(cancel.as_ref()),
+                )
+                .map_err(|e| e.to_string())?;
+
+                let sent_dest = if let Some(q) = target_query.as_deref().filter(|q| !q.is_empty()) {
+                    let dir = resolve_replay_target_dir(&paths, &profiles, &settings, q);
+                    let dest = send_replay_to_target(&sr.output_path, &dir)
+                        .map_err(|e| e.to_string())?;
+                    let _ = record_replay_export(&paths, &sr.output_path, &dest);
+                    Some(dest)
+                } else {
+                    None
+                };
+                Ok((sr, rec, sent_dest))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+
+            let _ = tx.send(BgEvent::ReplaySpliceFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_replays_actions(&mut self, actions: Vec<ReplaysAction>, ctx: &egui::Context) {
+        for action in actions {
+            match action {
+                ReplaysAction::Rescan => self.trigger_replay_scan(ctx),
+                ReplaysAction::ToggleAutoSplice => {
+                    self.settings.replay_auto_splice = !self.settings.replay_auto_splice;
+                    if let Err(e) = self.settings.save(&self.paths.settings_file()) {
+                        self.push_toast(ToastTone::Danger, format!("Failed to save settings: {e}"));
+                    } else {
+                        self.push_toast(
+                            ToastTone::Focus,
+                            if self.settings.replay_auto_splice {
+                                "Auto-splice on job completion: ON"
+                            } else {
+                                "Auto-splice on job completion: OFF"
+                            },
+                        );
+                    }
+                }
+                ReplaysAction::SpliceSession {
+                    mut session,
+                    ordered_clip_ids,
+                    options,
+                    target_query,
+                } => {
+                    let mut by_id: HashMap<String, mub_core::ReplayClip> = session
+                        .clips
+                        .into_iter()
+                        .map(|c| (c.clip_id.clone(), c))
+                        .collect();
+                    let mut reordered = Vec::with_capacity(by_id.len());
+                    for id in ordered_clip_ids {
+                        if let Some(c) = by_id.remove(&id) {
+                            reordered.push(c);
+                        }
+                    }
+                    reordered.extend(by_id.into_values());
+                    session.clips = reordered;
+                    self.start_replay_splice(ctx, session, options, target_query);
+                }
+                ReplaysAction::CancelSplice => {
+                    self.push_toast(ToastTone::Warn, "Cancelling replay splice...");
+                }
+                ReplaysAction::RecoverOrphan(orphan) => {
+                    let paths = self.paths.clone();
+                    let tx = self.tx.clone();
+                    let ctx = ctx.clone();
+                    self.rt.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let clip = recover_orphaned_recording(&paths, &orphan)
+                                .map_err(|e| e.to_string())?;
+                            Ok(format!(
+                                "Recovered crashed recording -> {}",
+                                clip.zip_path.file_name().and_then(|n| n.to_str()).unwrap_or("clip.zip")
+                            ))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                        let _ = tx.send(BgEvent::ReplayRecovered(res));
+                        ctx.request_repaint();
+                    });
+                }
+                ReplaysAction::DiscardOrphan(orphan) => {
+                    if let Some(ip) = &orphan.in_progress_path {
+                        let _ = std::fs::remove_file(ip);
+                    }
+                    match std::fs::remove_dir_all(&orphan.temp_dir) {
+                        Ok(()) => {
+                            self.push_toast(ToastTone::Warn, "Discarded orphaned temp recording");
+                            self.trigger_replay_scan(ctx);
+                        }
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Failed to discard temp dir: {e}"));
+                        }
+                    }
+                }
+                ReplaysAction::SendSpliced {
+                    spliced_path,
+                    target_query,
+                } => {
+                    let dir = resolve_replay_target_dir(
+                        &self.paths,
+                        &self.profiles,
+                        &self.settings,
+                        &target_query,
+                    );
+                    match send_replay_to_target(&spliced_path, &dir) {
+                        Ok(dest) => {
+                            let _ = record_replay_export(&self.paths, &spliced_path, &dest);
+                            self.push_toast(
+                                ToastTone::Mr,
+                                format!("Sent replay -> {}", dest.display()),
+                            );
+                            self.trigger_replay_scan(ctx);
+                        }
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Failed to send replay: {e}"));
+                        }
+                    }
+                }
+                ReplaysAction::OpenPath(path) => {
+                    if let Err(e) = open_in_file_manager(&path) {
+                        self.push_toast(ToastTone::Danger, format!("Open folder failed: {e}"));
+                    }
+                }
+                ReplaysAction::DeleteSpliced(rec) => {
+                    if rec.output_path.exists()
+                        && let Err(e) = std::fs::remove_file(&rec.output_path)
+                    {
+                        self.push_toast(ToastTone::Danger, format!("Delete failed: {e}"));
+                        continue;
+                    }
+                    if let Ok(mut idx) = load_replay_index(&self.paths) {
+                        idx.spliced.retain(|s| s.id != rec.id);
+                        let _ = save_replay_index(&self.paths, &idx);
+                    }
+                    self.push_toast(ToastTone::Warn, format!("Deleted spliced replay '{}'", rec.name));
+                    self.trigger_replay_scan(ctx);
+                }
+                ReplaysAction::ArchiveRaw(session) => {
+                    match archive_raw_session(&self.paths, &session) {
+                        Ok(dest) => {
+                            self.push_toast(
+                                ToastTone::Mr,
+                                format!("Archived raw clips -> {}", dest.display()),
+                            );
+                            self.trigger_replay_scan(ctx);
+                        }
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Archive failed: {e}"));
+                        }
+                    }
+                }
+                ReplaysAction::DeleteRaw(session) => {
+                    match delete_raw_session(&session) {
+                        Ok(freed) => {
+                            let mb = freed as f64 / (1024.0 * 1024.0);
+                            self.push_toast(
+                                ToastTone::Warn,
+                                format!("Deleted raw clips ({mb:.1} MB freed)"),
+                            );
+                            self.trigger_replay_scan(ctx);
+                        }
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Delete raw failed: {e}"));
+                        }
+                    }
+                }
+                ReplaysAction::DetectModrinthTargets => {
+                    let found = detect_modrinth_replay_targets();
+                    let mut added = 0usize;
+                    for t in found {
+                        if !self
+                            .settings
+                            .replay_external_targets
+                            .iter()
+                            .any(|e| e.path == t.path)
+                        {
+                            self.settings.replay_external_targets.push(t);
+                            added += 1;
+                        }
+                    }
+                    let _ = self.settings.save(&self.paths.settings_file());
+                    self.push_toast(
+                        if added > 0 { ToastTone::Mr } else { ToastTone::Focus },
+                        format!("Detected {added} new Modrinth Flashback profile(s)"),
+                    );
+                }
+                ReplaysAction::AddExternalTarget { name, path } => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let slug: String = name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                        .collect();
+                    self.settings
+                        .replay_external_targets
+                        .push(ExternalReplayTarget {
+                            id: format!("custom_{slug}_{ts}"),
+                            name: name.clone(),
+                            path,
+                            source: "custom".to_string(),
+                        });
+                    let _ = self.settings.save(&self.paths.settings_file());
+                    self.push_toast(ToastTone::Mr, format!("Added replay target '{name}'"));
+                }
+                ReplaysAction::RemoveExternalTarget(id) => {
+                    self.settings
+                        .replay_external_targets
+                        .retain(|t| t.id != id);
+                    if self.replays.selected_target_key == id {
+                        self.replays.selected_target_key.clear();
+                    }
+                    let _ = self.settings.save(&self.paths.settings_file());
+                    self.push_toast(ToastTone::Warn, "Removed external replay target");
                 }
             }
         }
@@ -2553,7 +3000,8 @@ impl MubApp {
                         ("> go accounts", "04 ACCOUNTS", palette.player, 3),
                         ("> go console", "05 CONSOLE", palette.mr, 4),
                         ("> go wall (bot thumbnails)", "06 WALL", palette.bot, 9),
-                        ("> go config", "07 CONFIG", palette.meta, 5),
+                        ("> go replays (flashback manager)", "07 REPLAYS", palette.danger, 10),
+                        ("> go config", "08 CONFIG", palette.meta, 5),
                         ("> launch all bots (staggered)", "SWARM", palette.bot, 6),
                         ("> stop all active instances", "SIGKILL", palette.danger, 7),
                     ];
@@ -2574,6 +3022,7 @@ impl MubApp {
                                 7 => self.stop_all(),
                                 8 => self.active_view = ActiveView::Collections,
                                 9 => self.active_view = ActiveView::Wall,
+                                10 => self.active_view = ActiveView::Replays,
                                 _ => {}
                             }
                         }

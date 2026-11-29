@@ -46,6 +46,9 @@ pub enum MubError {
 
     #[error("Modpack error: {0}")]
     Modpack(String),
+
+    #[error("Replay error: {0}")]
+    Replay(String),
 }
 
 pub type Result<T> = std::result::Result<T, MubError>;

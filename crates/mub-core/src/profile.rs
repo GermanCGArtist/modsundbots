@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -234,6 +234,14 @@ pub const SUPPORTED_THEME_PALETTES: &[&str] = &[
     "drafting_paper",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalReplayTarget {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherSettings {
@@ -251,6 +259,12 @@ pub struct LauncherSettings {
     pub github_update_token: String,
     #[serde(default)]
     pub github_mod_repos: Vec<String>,
+    #[serde(default)]
+    pub replay_auto_splice: bool,
+    #[serde(default)]
+    pub replay_default_target: Option<String>,
+    #[serde(default)]
+    pub replay_external_targets: Vec<ExternalReplayTarget>,
 }
 
 impl Default for LauncherSettings {
@@ -264,6 +278,9 @@ impl Default for LauncherSettings {
             curseforge_api_key: String::new(),
             github_update_token: String::new(),
             github_mod_repos: Vec::new(),
+            replay_auto_splice: false,
+            replay_default_target: None,
+            replay_external_targets: Vec::new(),
         }
     }
 }

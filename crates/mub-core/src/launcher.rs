@@ -224,6 +224,11 @@ impl InstanceManager {
         cmd.arg(format!("-Djava.library.path={}", natives_dir.display()));
         cmd.arg("-Dminecraft.launcher.brand=ModsUndBots");
         cmd.arg("-Dminecraft.launcher.version=0.2.0");
+        cmd.arg(format!("-Dmodsundbots.profileId={}", profile.id));
+        cmd.arg(format!(
+            "-Dmodsundbots.replaysDir={}",
+            paths.replays_dir().display()
+        ));
         let has_custom_tmpdir = prepared
             .extra_jvm_args
             .iter()

@@ -5,8 +5,11 @@ use mub_core::{
     Account, AccountRole, AccountStore, AppPaths, BotCollection, BotCollectionStore,
     CatalogClient, CatalogSort, ContentKind, ContentSource, CurseForgeClient, InstanceManager,
     LauncherSettings, ModLoader, MsaAuthClient, Profile, ProfileKind, ProfileStore, SourceFilter,
-    VersionManager, detect_java_installations, import_curseforge_pack, import_mrpack,
-    list_installed_content, prepare_profile_version, remove_installed_content, resolve_java_for_mc,
+    SpliceOptions, VersionManager, archive_raw_session, delete_raw_session,
+    detect_java_installations, import_curseforge_pack, import_mrpack, list_installed_content,
+    prepare_profile_version, record_replay_export, recover_orphaned_recording,
+    remove_installed_content, resolve_java_for_mc, resolve_replay_target_dir,
+    resolve_spliced_replay_path, scan_replay_workspace, send_replay_to_target, splice_session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -622,6 +625,73 @@ fn tool_definitions() -> Vec<Value> {
                     "tail": { "type": "integer", "description": "Number of trailing log lines (default 80)" }
                 },
                 "required": ["profile"]
+            }
+        }),
+        json!({
+            "name": "list_replay_sessions",
+            "description": "Scan the workspace and all instance folders for Flashback replay sessions, orphaned crashed temp recordings, and spliced replays.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "inspect_replay_session",
+            "description": "Get full details (clips, timeline gaps, bots, in-progress markers, spliced outputs) for a Flashback replay session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Replay session ID" }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "recover_crashed_replays",
+            "description": "Recover orphaned crashed Flashback temp recordings into valid raw replay clips.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Optional session ID filter" }
+                }
+            }
+        }),
+        json!({
+            "name": "splice_replay_session",
+            "description": "Splice a Flashback replay session's raw clips into one deduplicated .zip replay with optional handoff markers and target export.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Replay session ID" },
+                    "output_name": { "type": "string", "description": "Display name inside metadata.json (defaults to project/session name)" },
+                    "output_path": { "type": "string", "description": "Optional explicit output .zip path" },
+                    "deduplicate_chunks": { "type": "boolean", "description": "Deduplicate chunk cache packets via SHA-1 (default true)" },
+                    "insert_handoff_markers": { "type": "boolean", "description": "Insert color-coded handoff/rotation/recovery markers (default true)" },
+                    "drop_clip_ids": { "type": "array", "items": { "type": "string" }, "description": "Clip IDs to omit from splicing" },
+                    "send_to": { "type": "string", "description": "Optional MUB profile ID/name, Modrinth target, or directory path to send the spliced replay to" }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "send_replay_to_profile",
+            "description": "Copy or hard-link a spliced Flashback replay .zip into a MUB profile, Modrinth profile, or custom directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spliced": { "type": "string", "description": "Spliced replay ID, session_id, name, or file path" },
+                    "target": { "type": "string", "description": "Target MUB profile ID/name, external target ID/name, or directory path" }
+                },
+                "required": ["spliced", "target"]
+            }
+        }),
+        json!({
+            "name": "cleanup_raw_replays",
+            "description": "Archive or delete raw replay clips for a finished (non-live) session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Replay session ID" },
+                    "mode": { "type": "string", "enum": ["archive", "delete"], "description": "Cleanup mode (default archive)" }
+                },
+                "required": ["session_id"]
             }
         })
     ]
@@ -1607,6 +1677,209 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
             let lines: Vec<String> = status.logs.iter().skip(start).cloned().collect();
             Ok(json!({ "profile": p.name, "lines": lines }))
         }
+        "list_replay_sessions" => {
+            let paths = state.paths.clone();
+            let profiles = state.load_profiles()?;
+            let scan = tokio::task::spawn_blocking(move || {
+                scan_replay_workspace(&paths, &profiles.profiles)
+            })
+            .await??;
+            Ok(serde_json::to_value(scan)?)
+        }
+        "inspect_replay_session" => {
+            let sid = req_str(&args, "session_id")
+                .or_else(|_| req_str(&args, "session"))?;
+            let paths = state.paths.clone();
+            let profiles = state.load_profiles()?;
+            let scan = tokio::task::spawn_blocking(move || {
+                scan_replay_workspace(&paths, &profiles.profiles)
+            })
+            .await??;
+            let session = scan
+                .sessions
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .ok_or_else(|| anyhow::anyhow!("Replay session '{sid}' not found"))?;
+            Ok(serde_json::to_value(session)?)
+        }
+        "recover_crashed_replays" => {
+            let filter_sid = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let paths = state.paths.clone();
+            let profiles = state.load_profiles()?;
+            let recovered = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<_>> {
+                let scan = scan_replay_workspace(&paths, &profiles.profiles)?;
+                let mut clips = Vec::new();
+                for orphan in &scan.orphaned_temps {
+                    if let Some(ref sid) = filter_sid {
+                        let matches = orphan
+                            .in_progress
+                            .as_ref()
+                            .is_some_and(|ip| &ip.session_id == sid);
+                        if !matches {
+                            continue;
+                        }
+                    }
+                    clips.push(recover_orphaned_recording(&paths, orphan)?);
+                }
+                Ok(clips)
+            })
+            .await??;
+            Ok(json!({
+                "recovered_count": recovered.len(),
+                "clips": recovered,
+            }))
+        }
+        "splice_replay_session" => {
+            let sid = req_str(&args, "session_id")?;
+            let output_name_opt = args
+                .get("output_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let output_path_opt = args
+                .get("output_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let deduplicate_chunks = args
+                .get("deduplicate_chunks")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let insert_handoff_markers = args
+                .get("insert_handoff_markers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let drop_clip_ids: Vec<String> = args
+                .get("drop_clip_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let send_to = args
+                .get("send_to")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let paths = state.paths.clone();
+            let profiles = state.load_profiles()?;
+            let settings = state.load_settings()?;
+
+            let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                let scan = scan_replay_workspace(&paths, &profiles.profiles)?;
+                let session = scan
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .ok_or_else(|| anyhow::anyhow!("Replay session '{sid}' not found"))?;
+                let output_name = output_name_opt.unwrap_or_else(|| {
+                    if session.project_name.is_empty() {
+                        session.session_id.clone()
+                    } else {
+                        session.project_name.clone()
+                    }
+                });
+                let opts = SpliceOptions {
+                    output_name,
+                    deduplicate_chunks,
+                    insert_handoff_markers,
+                    drop_clip_ids,
+                };
+                let (res, rec) = splice_session(
+                    &paths,
+                    session,
+                    output_path_opt.as_deref(),
+                    &opts,
+                    |_| {},
+                    None,
+                )?;
+                let mut exported_to = Value::Null;
+                if let Some(target_q) = send_to {
+                    let target_dir =
+                        resolve_replay_target_dir(&paths, &profiles, &settings, &target_q);
+                    let dest = send_replay_to_target(&res.output_path, &target_dir)?;
+                    record_replay_export(&paths, &res.output_path, &dest)?;
+                    exported_to = json!(dest);
+                }
+                Ok(json!({
+                    "result": res,
+                    "record": rec,
+                    "exported_to": exported_to,
+                }))
+            })
+            .await??;
+            Ok(out)
+        }
+        "send_replay_to_profile" => {
+            let spliced_q = req_str(&args, "spliced")?;
+            let target_q = req_str(&args, "target")?;
+            let paths = state.paths.clone();
+            let profiles = state.load_profiles()?;
+            let settings = state.load_settings()?;
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                let src = resolve_spliced_replay_path(&paths, &spliced_q)?;
+                let target_dir =
+                    resolve_replay_target_dir(&paths, &profiles, &settings, &target_q);
+                let dest = send_replay_to_target(&src, &target_dir)?;
+                record_replay_export(&paths, &src, &dest)?;
+                Ok(json!({
+                    "source": src,
+                    "destination": dest,
+                }))
+            })
+            .await??;
+            Ok(res)
+        }
+        "cleanup_raw_replays" => {
+            let sid = req_str(&args, "session_id")?;
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("archive")
+                .to_lowercase();
+            let paths = state.paths.clone();
+            let profiles = state.load_profiles()?;
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                let scan = scan_replay_workspace(&paths, &profiles.profiles)?;
+                let session = scan
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .ok_or_else(|| anyhow::anyhow!("Replay session '{sid}' not found"))?;
+                match mode.as_str() {
+                    "archive" => {
+                        let dest = archive_raw_session(&paths, session)?;
+                        Ok(json!({
+                            "session_id": sid,
+                            "mode": "archive",
+                            "archive_dir": dest,
+                        }))
+                    }
+                    "delete" => {
+                        let freed = delete_raw_session(session)?;
+                        Ok(json!({
+                            "session_id": sid,
+                            "mode": "delete",
+                            "freed_bytes": freed,
+                        }))
+                    }
+                    other => anyhow::bail!("Invalid cleanup mode '{other}'; expected 'archive' or 'delete'"),
+                }
+            })
+            .await??;
+            Ok(res)
+        }
         other => anyhow::bail!("Unknown MCP tool '{other}'"),
     }
 }
@@ -2089,6 +2362,24 @@ mod tests {
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
         assert!(tools.iter().any(|t| t["name"] == "batch_create_bots"));
         assert!(tools.iter().any(|t| t["name"] == "start_bot_collection"));
+        for replay_tool in [
+            "list_replay_sessions",
+            "inspect_replay_session",
+            "recover_crashed_replays",
+            "splice_replay_session",
+            "send_replay_to_profile",
+            "cleanup_raw_replays",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == replay_tool),
+                "missing replay MCP tool {replay_tool}"
+            );
+        }
+
+        let empty_replays = call_tool(&state, "list_replay_sessions", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(empty_replays["sessions"].as_array().unwrap().len(), 0);
 
         // 3. Add two offline bot accounts
         for bot_name in ["AlphaBot", "BetaBot"] {

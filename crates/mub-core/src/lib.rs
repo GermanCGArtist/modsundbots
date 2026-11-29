@@ -12,6 +12,7 @@ pub mod modrinth;
 pub mod mojang;
 pub mod paths;
 pub mod profile;
+pub mod replay;
 pub mod running;
 pub mod updater;
 
@@ -52,7 +53,18 @@ pub use modrinth::{
 pub use mojang::{LoaderVersionInfo, PreparedVersion, VersionManager};
 pub use paths::{AppPaths, open_in_file_manager};
 pub use profile::{
-    LauncherSettings, ModLoader, Profile, ProfileKind, ProfileStore, SUPPORTED_THEME_PALETTES,
+    ExternalReplayTarget, LauncherSettings, ModLoader, Profile, ProfileKind, ProfileStore,
+    SUPPORTED_THEME_PALETTES,
+};
+pub use replay::{
+    ClipSidecar, InProgressSidecar, MARKER_COLOR_HANDOFF, MARKER_COLOR_KICK_RECOVERED,
+    MARKER_COLOR_ROTATION, OrphanedTempRecording, PathSample, ReplayClip, ReplayIndex,
+    ReplaySession, ReplaySessionStatus, ReplayWorkspaceScan, SpliceOptions, SpliceProgress,
+    SpliceResult, SplicedReplayRecord, TimelineGap, archive_raw_session, delete_raw_session,
+    detect_modrinth_replay_targets, extract_clip_icon, is_pid_alive, load_replay_index,
+    record_replay_export, record_spliced_replay, recover_orphaned_recording,
+    resolve_replay_target_dir, resolve_spliced_replay_path, save_replay_index,
+    scan_replay_workspace, send_replay_to_target, splice_replays, splice_session,
 };
 pub use updater::{
     CURRENT_VERSION as APP_VERSION, InstalledUpdateResult, UpdateCheckResult, check_for_updates,
