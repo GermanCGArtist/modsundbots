@@ -372,6 +372,10 @@ struct ReplayMarkerEntry {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+fn is_json_null_or_empty_obj(v: &serde_json::Value) -> bool {
+    v.is_null() || v.as_object().is_some_and(|m| m.is_empty())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FlashbackMeta {
     #[serde(default)]
@@ -386,13 +390,30 @@ struct FlashbackMeta {
     flashback_pid: Option<u64>,
     #[serde(default)]
     chunks: OrderedChunkMap,
-    #[serde(default, rename = "replayMarkers")]
+    #[serde(
+        default,
+        rename = "markers",
+        alias = "replayMarkers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     replay_markers: BTreeMap<String, ReplayMarkerEntry>,
-    #[serde(default, rename = "modVersions")]
+    #[serde(
+        default,
+        rename = "modVersions",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     mod_versions: BTreeMap<String, String>,
-    #[serde(default, rename = "customNamespacesForRegistries")]
+    #[serde(
+        default,
+        rename = "customNamespacesForRegistries",
+        skip_serializing_if = "is_json_null_or_empty_obj"
+    )]
     custom_namespaces_for_registries: serde_json::Value,
-    #[serde(default, rename = "distantHorizonPaths")]
+    #[serde(
+        default,
+        rename = "distantHorizonPaths",
+        skip_serializing_if = "is_json_null_or_empty_obj"
+    )]
     distant_horizon_paths: serde_json::Value,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -1667,6 +1688,7 @@ where
         .map(|m| m.extra.clone())
         .unwrap_or_default();
     base_extra.remove("flashback_pid");
+    base_extra.retain(|_, v| !v.is_null());
 
     let out_meta = FlashbackMeta {
         uuid: Uuid::new_v4().to_string(),
@@ -2694,6 +2716,20 @@ mod tests {
         assert_eq!(out_meta.replay_markers["1600"].colour, MARKER_COLOR_HANDOFF);
         assert_eq!(out_meta.replay_markers["1900"].colour, MARKER_COLOR_KICK_RECOVERED);
 
+        // Verify raw metadata.json uses Flashback's exact schema:
+        // - no null top-level fields (FlashbackMeta.fromJson calls getAsJsonObject on present keys)
+        // - markers serialized under "markers", not "replayMarkers"
+        let raw_meta_json: serde_json::Value = {
+            let meta_entry = archive.by_name("metadata.json").unwrap();
+            serde_json::from_reader(BufReader::new(meta_entry)).unwrap()
+        };
+        let meta_obj = raw_meta_json.as_object().unwrap();
+        for (k, v) in meta_obj {
+            assert!(!v.is_null(), "metadata.json key '{k}' must not be null");
+        }
+        assert!(meta_obj.contains_key("markers"));
+        assert!(!meta_obj.contains_key("replayMarkers"));
+
         // Verify mismatched data_version fails cleanly
         let mismatch_zip = dir.join("mismatch.zip");
         write_synthetic_clip_zip(
@@ -2713,6 +2749,58 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("data_version"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splice_omits_null_metadata_fields_for_flashback_compat() {
+        let dir = std::env::temp_dir().join(format!("mub_splice_null_meta_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build two minimal clips whose metadata.json omits distantHorizonPaths & customNamespacesForRegistries
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        let mut clips = Vec::new();
+        for i in 0..2 {
+            let p = dir.join(format!("clip{i}.zip"));
+            let mut z = ZipWriter::new(File::create(&p).unwrap());
+            z.start_file("c0.flashback", opts).unwrap();
+            z.write_all(&build_flashback_stream(&[], &[])).unwrap();
+            let raw_meta = serde_json::json!({
+                "uuid": Uuid::new_v4().to_string(),
+                "name": format!("clip{i}"),
+                "version_string": "26.3",
+                "data_version": 5023,
+                "protocol_version": 777,
+                "total_ticks": 100,
+                "chunks": {
+                    "c0.flashback": { "duration": 100, "forcePlaySnapshot": false }
+                }
+            });
+            z.start_file("metadata.json", opts).unwrap();
+            z.write_all(serde_json::to_string(&raw_meta).unwrap().as_bytes())
+                .unwrap();
+            z.finish().unwrap();
+            clips.push((p, None));
+        }
+
+        let out_zip = dir.join("spliced.zip");
+        splice_replays(&clips, &out_zip, &SpliceOptions::default(), |_| {}, None).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
+        let raw_meta: serde_json::Value =
+            serde_json::from_reader(BufReader::new(archive.by_name("metadata.json").unwrap()))
+                .unwrap();
+        let obj = raw_meta.as_object().unwrap();
+        for (k, v) in obj {
+            assert!(!v.is_null(), "metadata.json key '{k}' must not be null");
+        }
+        assert!(!obj.contains_key("distantHorizonPaths"));
+        assert!(!obj.contains_key("customNamespacesForRegistries"));
+        assert!(obj.contains_key("markers"));
+        assert!(!obj.contains_key("replayMarkers"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -569,58 +569,71 @@ impl ReplaysViewState {
                             };
                             let resp = theme::term_box(ui, bg, border, Margin::same(8), |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let title = if s.project_name.is_empty() {
-                                        s.session_id.as_str()
-                                    } else {
-                                        s.project_name.as_str()
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title)
-                                                .monospace()
-                                                .size(12.0)
-                                                .strong()
-                                                .color(palette.ink),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let (lbl, fg, bbg) = status_badge_style(s.status, palette);
-                                            theme::term_badge(ui, lbl, fg, bbg);
-                                        },
-                                    );
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (lbl, fg, bbg) = status_badge_style(s.status, palette);
+                                        theme::term_badge(ui, lbl, fg, bbg);
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let title = if s.project_name.is_empty() {
+                                                    s.session_id.as_str()
+                                                } else {
+                                                    s.project_name.as_str()
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(title)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(palette.ink),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                                 ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} clips",
-                                            if s.job_id.is_empty() { "local" } else { &s.job_id },
-                                            s.clips.len()
-                                        ))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(palette.ink_dim),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · {}",
-                                                    fmt_duration_ms(s.total_duration_ms),
-                                                    fmt_bytes(s.total_raw_bytes)
-                                                ))
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(palette.ink_dim),
-                                            );
-                                        },
-                                    );
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {}",
+                                                fmt_duration_ms(s.total_duration_ms),
+                                                fmt_bytes(s.total_raw_bytes)
+                                            ))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(palette.ink_dim),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} · {} clips",
+                                                            if s.job_id.is_empty() {
+                                                                "local"
+                                                            } else {
+                                                                &s.job_id
+                                                            },
+                                                            s.clips.len()
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(palette.ink_dim),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for bot in s.bots.iter().take(4) {
@@ -960,46 +973,52 @@ impl ReplaysViewState {
         // A. Session Header Card
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let title = if session.project_name.is_empty() {
-                    session.session_id.as_str()
-                } else {
-                    session.project_name.as_str()
-                };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(title)
-                        .monospace()
-                        .size(14.5)
-                        .strong()
-                        .color(palette.ink),
+                    RichText::new(format!(
+                        "{} · {} raw",
+                        fmt_duration_ms(inc_dur_ms),
+                        fmt_bytes(inc_raw_bytes)
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.ink_dim),
                 );
-                if !session.job_id.is_empty() {
-                    theme::term_badge_bordered(
-                        ui,
-                        &session.job_id,
-                        palette.ink_dim,
-                        palette.bg,
-                        palette.border,
-                    );
+                for bot in &session.bots {
+                    let bc = bot_color(bot, palette);
+                    theme::term_badge_bordered(ui, bot, bc, palette.bg, palette.border);
                 }
-                let (st_lbl, st_fg, st_bg) = status_badge_style(session.status, palette);
-                theme::term_badge(ui, st_lbl, st_fg, st_bg);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {} raw",
-                            fmt_duration_ms(inc_dur_ms),
-                            fmt_bytes(inc_raw_bytes)
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(palette.ink_dim),
-                    );
-                    for bot in &session.bots {
-                        let bc = bot_color(bot, palette);
-                        theme::term_badge_bordered(ui, bot, bc, palette.bg, palette.border);
-                    }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title = if session.project_name.is_empty() {
+                        session.session_id.as_str()
+                    } else {
+                        session.project_name.as_str()
+                    };
+                    let (st_lbl, st_fg, st_bg) = status_badge_style(session.status, palette);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::term_badge(ui, st_lbl, st_fg, st_bg);
+                        if !session.job_id.is_empty() {
+                            theme::term_badge_bordered(
+                                ui,
+                                &session.job_id,
+                                palette.ink_dim,
+                                palette.bg,
+                                palette.border,
+                            );
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .monospace()
+                                        .size(14.5)
+                                        .strong()
+                                        .color(palette.ink),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
                 });
             });
             ui.add_space(2.0);
@@ -2168,135 +2187,153 @@ fn paint_timeline_strip(
         .iter()
         .filter(|c| gap_before.contains_key(c.clip_id.as_str()))
         .count();
-    let gap_w = 24.0_f32;
+    let gap_w = 28.0_f32;
     let spacing = 3.0_f32;
-    let total_w = ui.available_width().max(180.0);
-    let usable_w = (total_w
-        - (gap_count as f32) * (gap_w + spacing)
-        - (clips.len().saturating_sub(1) as f32) * spacing)
-        .max(80.0);
+    let min_clip_w = 48.0_f32;
+    let avail_w = ui.available_width().max(180.0);
+    let fixed_w = (gap_count as f32) * (gap_w + spacing)
+        + (clips.len().saturating_sub(1) as f32) * spacing;
+    let usable_w = (avail_w - fixed_w).max(80.0);
+    let clip_widths: Vec<f32> = clips
+        .iter()
+        .map(|c| {
+            let frac = (clip_duration_ms(c).max(5_000) as f32) / total_dur;
+            (usable_w * frac).max(min_clip_w)
+        })
+        .collect();
+    let total_w = (clip_widths.iter().sum::<f32>() + fixed_w).max(avail_w);
     let height = 46.0_f32;
 
-    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
     let mut clicked_idx = None;
     let mut toggled_id = None;
-    let mut cursor_x = outer_rect.left();
 
-    for (idx, clip) in clips.iter().enumerate() {
-        if let Some(&g_ms) = gap_before.get(clip.clip_id.as_str()) {
-            let grect = Rect::from_min_size(
-                Pos2::new(cursor_x, outer_rect.top()),
-                Vec2::new(gap_w, height),
-            );
-            let p = ui.painter();
-            p.rect_filled(grect, CornerRadius::ZERO, palette.danger_bg);
-            p.rect_stroke(
-                grect,
-                CornerRadius::ZERO,
-                Stroke::new(1.0_f32, palette.danger),
-                StrokeKind::Inside,
-            );
-            p.text(
-                grect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{}s", g_ms / 1000),
-                FontId::monospace(9.5),
-                palette.danger,
-            );
-            cursor_x += gap_w + spacing;
-        }
+    egui::ScrollArea::horizontal()
+        .id_salt(("timeline_strip_scroll", &session.session_id))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let (outer_rect, _) =
+                ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+            let mut cursor_x = outer_rect.left();
 
-        let frac = (clip_duration_ms(clip).max(5_000) as f32) / total_dur;
-        let w = (usable_w * frac).max(28.0);
-        let rect = Rect::from_min_size(Pos2::new(cursor_x, outer_rect.top()), Vec2::new(w, height));
-        let resp = ui.interact(
-            rect,
-            ui.id().with(("tl_clip", &clip.clip_id)),
-            Sense::click(),
-        );
-        if resp.clicked() {
-            clicked_idx = Some(idx);
-        }
-        if resp.secondary_clicked() {
-            toggled_id = Some(clip.clip_id.clone());
-        }
+            for (idx, (clip, &w)) in clips.iter().zip(clip_widths.iter()).enumerate() {
+                if let Some(&g_ms) = gap_before.get(clip.clip_id.as_str()) {
+                    let grect = Rect::from_min_size(
+                        Pos2::new(cursor_x, outer_rect.top()),
+                        Vec2::new(gap_w, height),
+                    );
+                    let p = ui.painter();
+                    p.rect_filled(grect, CornerRadius::ZERO, palette.danger_bg);
+                    p.rect_stroke(
+                        grect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0_f32, palette.danger),
+                        StrokeKind::Inside,
+                    );
+                    p.text(
+                        grect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}s", g_ms / 1000),
+                        FontId::monospace(9.5),
+                        palette.danger,
+                    );
+                    cursor_x += gap_w + spacing;
+                }
 
-        let col = bot_color(&clip.sidecar.bot_name, palette);
-        let inc = clip.zip_exists && !excluded.contains(&clip.clip_id);
-        let fill = if inc {
-            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44)
-        } else {
-            palette.bg
-        };
-        let border_col = if idx == selected_idx {
-            palette.ink
-        } else if inc {
-            col
-        } else {
-            palette.border
-        };
-        let stroke_w = if idx == selected_idx { 2.0_f32 } else { 1.0_f32 };
-
-        let p = ui.painter_at(rect);
-        p.rect_filled(rect, CornerRadius::ZERO, fill);
-        if !inc {
-            let mut hx = rect.left() - height;
-            while hx < rect.right() {
-                p.line_segment(
-                    [
-                        Pos2::new(hx, rect.bottom()),
-                        Pos2::new(hx + height, rect.top()),
-                    ],
-                    Stroke::new(1.0_f32, palette.border),
+                let rect =
+                    Rect::from_min_size(Pos2::new(cursor_x, outer_rect.top()), Vec2::new(w, height));
+                let resp = ui.interact(
+                    rect,
+                    ui.id().with(("tl_clip", &clip.clip_id)),
+                    Sense::click(),
                 );
-                hx += 9.0;
+                if resp.clicked() {
+                    clicked_idx = Some(idx);
+                }
+                if resp.secondary_clicked() {
+                    toggled_id = Some(clip.clip_id.clone());
+                }
+
+                let col = bot_color(&clip.sidecar.bot_name, palette);
+                let inc = clip.zip_exists && !excluded.contains(&clip.clip_id);
+                let fill = if inc {
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44)
+                } else {
+                    palette.bg
+                };
+                let border_col = if idx == selected_idx {
+                    palette.ink
+                } else if inc {
+                    col
+                } else {
+                    palette.border
+                };
+                let stroke_w = if idx == selected_idx { 2.0_f32 } else { 1.0_f32 };
+
+                let p = ui.painter_at(rect);
+                p.rect_filled(rect, CornerRadius::ZERO, fill);
+                if !inc {
+                    let mut hx = rect.left() - height;
+                    while hx < rect.right() {
+                        p.line_segment(
+                            [
+                                Pos2::new(hx, rect.bottom()),
+                                Pos2::new(hx + height, rect.top()),
+                            ],
+                            Stroke::new(1.0_f32, palette.border),
+                        );
+                        hx += 9.0;
+                    }
+                }
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(stroke_w, border_col),
+                    StrokeKind::Inside,
+                );
+
+                let top_lbl = if w > 80.0 {
+                    format!("#{:02} {}", clip.sidecar.segment_seq, clip.sidecar.bot_name)
+                } else {
+                    format!("#{:02}", clip.sidecar.segment_seq)
+                };
+                let top_text_clip = Rect::from_min_max(
+                    rect.min,
+                    Pos2::new((rect.right() - 13.0).max(rect.left()), rect.bottom()),
+                );
+                ui.painter_at(top_text_clip).text(
+                    Pos2::new(rect.left() + 5.0, rect.top() + 6.0),
+                    egui::Align2::LEFT_TOP,
+                    top_lbl,
+                    FontId::monospace(10.0),
+                    if inc { palette.ink } else { palette.ink_muted },
+                );
+                p.text(
+                    Pos2::new(rect.left() + 5.0, rect.bottom() - 6.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    fmt_duration_ms(clip_duration_ms(clip)),
+                    FontId::monospace(9.5),
+                    palette.ink_dim,
+                );
+
+                let r_col = reason_color(&clip.sidecar.end_reason.to_ascii_uppercase(), palette);
+                p.circle_filled(
+                    Pos2::new(rect.right() - 7.0, rect.top() + 10.0),
+                    3.0,
+                    r_col,
+                );
+
+                resp.on_hover_text(format!(
+                    "#{:02} {} · {} · {} ({})\nLeft-click: inspect · Right-click: include/exclude",
+                    clip.sidecar.segment_seq,
+                    clip.sidecar.bot_name,
+                    fmt_duration_ms(clip_duration_ms(clip)),
+                    fmt_bytes(clip.file_size_bytes),
+                    clip.sidecar.end_reason
+                ));
+
+                cursor_x += w + spacing;
             }
-        }
-        p.rect_stroke(
-            rect,
-            CornerRadius::ZERO,
-            Stroke::new(stroke_w, border_col),
-            StrokeKind::Inside,
-        );
-
-        let top_lbl = if w > 64.0 {
-            format!("#{:02} {}", clip.sidecar.segment_seq, clip.sidecar.bot_name)
-        } else {
-            format!("#{:02}", clip.sidecar.segment_seq)
-        };
-        p.text(
-            Pos2::new(rect.left() + 5.0, rect.top() + 6.0),
-            egui::Align2::LEFT_TOP,
-            top_lbl,
-            FontId::monospace(10.0),
-            if inc { palette.ink } else { palette.ink_muted },
-        );
-        p.text(
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 6.0),
-            egui::Align2::LEFT_BOTTOM,
-            fmt_duration_ms(clip_duration_ms(clip)),
-            FontId::monospace(9.5),
-            palette.ink_dim,
-        );
-
-        let r_col = reason_color(&clip.sidecar.end_reason.to_ascii_uppercase(), palette);
-        p.circle_filled(
-            Pos2::new(rect.right() - 7.0, rect.bottom() - 9.0),
-            3.0,
-            r_col,
-        );
-
-        resp.on_hover_text(format!(
-            "#{:02} {} · {} · {} ({})\nLeft-click: inspect · Right-click: include/exclude",
-            clip.sidecar.segment_seq,
-            clip.sidecar.bot_name,
-            fmt_duration_ms(clip_duration_ms(clip)),
-            fmt_bytes(clip.file_size_bytes),
-            clip.sidecar.end_reason
-        ));
-
-        cursor_x += w + spacing;
-    }
+        });
 
     if clicked_idx.is_some() || toggled_id.is_some() {
         Some((clicked_idx, toggled_id))
