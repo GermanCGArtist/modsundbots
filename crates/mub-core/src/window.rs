@@ -33,6 +33,16 @@ pub fn is_hidden(hwnd: Hwnd) -> bool {
     imp::is_parked(hwnd)
 }
 
+/// Title text of `hwnd`, if available and non-empty.
+pub fn window_title(hwnd: Hwnd) -> Option<String> {
+    imp::window_title(hwnd)
+}
+
+/// Whether the window is currently unresponsive ("Not Responding" on Windows).
+pub fn is_hung(hwnd: Hwnd) -> bool {
+    imp::is_hung(hwnd)
+}
+
 /// Hide (`true`) or show a window: park it off-screen without taskbar button / Alt-Tab entry, or put
 /// it back where it was. Returns false when nothing could be done.
 pub fn set_hidden(hwnd: Hwnd, hidden: bool) -> bool {
@@ -103,6 +113,16 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     imp::process_start_time(pid)
 }
 
+/// Resident memory (working set) of `pid` in bytes.
+pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+    imp::process_memory_bytes(pid)
+}
+
+/// Cumulative kernel + user CPU time of `pid` in 100-nanosecond ticks.
+pub fn process_cpu_time_100ns(pid: u32) -> Option<u64> {
+    imp::process_cpu_time_100ns(pid)
+}
+
 /// File name of the process executable, e.g. `javaw.exe`.
 pub fn process_exe_name(pid: u32) -> Option<String> {
     imp::process_exe_path(pid).and_then(|p| {
@@ -152,6 +172,9 @@ mod imp {
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
@@ -162,11 +185,11 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         ClipCursor, EnumWindows, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetPropW,
-        GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowVisible, PostMessageW,
-        RemovePropW, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
-        SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-        SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_BOTTOM, IsHungAppWindow, IsIconic, IsWindowVisible,
+        PostMessageW, RemovePropW, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_ASYNCWINDOWPOS, SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         ShowWindowAsync, WA_INACTIVE, WM_ACTIVATE, WM_KILLFOCUS, WS_EX_APPWINDOW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
@@ -236,6 +259,21 @@ mod imp {
     pub fn is_parked(h: Hwnd) -> bool {
         let name = prop_name(PROP_PARKED);
         unsafe { !GetPropW(hwnd(h), name.as_ptr()).is_null() }
+    }
+
+    pub fn window_title(h: Hwnd) -> Option<String> {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd(h), buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    pub fn is_hung(h: Hwnd) -> bool {
+        unsafe { IsHungAppWindow(hwnd(h)) != 0 }
     }
 
     pub fn set_parked(h: Hwnd, park: bool) -> bool {
@@ -467,6 +505,28 @@ mod imp {
         })
     }
 
+    pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+            let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
+            pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            (K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0)
+                .then_some(pmc.WorkingSetSize as u64)
+        })
+    }
+
+    pub fn process_cpu_time_100ns(pid: u32) -> Option<u64> {
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+            let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) =
+                (zeroed(), zeroed(), zeroed(), zeroed());
+            if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) == 0 {
+                return None;
+            }
+            let kt = ((k.dwHighDateTime as u64) << 32) | k.dwLowDateTime as u64;
+            let ut = ((u.dwHighDateTime as u64) << 32) | u.dwLowDateTime as u64;
+            Some(kt.saturating_add(ut))
+        })
+    }
+
     pub fn process_exe_path(pid: u32) -> Option<String> {
         with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
             let mut buf = [0u16; 1024];
@@ -496,6 +556,12 @@ mod imp {
     pub fn is_parked(_h: Hwnd) -> bool {
         false
     }
+    pub fn window_title(_h: Hwnd) -> Option<String> {
+        None
+    }
+    pub fn is_hung(_h: Hwnd) -> bool {
+        false
+    }
     pub fn set_parked(_h: Hwnd, _on: bool) -> bool {
         false
     }
@@ -508,6 +574,14 @@ mod imp {
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
     pub fn process_start_time(_pid: u32) -> Option<u64> {
+        None
+    }
+    pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let rss_pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
+        Some(rss_pages.saturating_mul(4096))
+    }
+    pub fn process_cpu_time_100ns(_pid: u32) -> Option<u64> {
         None
     }
     pub fn process_exe_path(_pid: u32) -> Option<String> {
@@ -554,5 +628,7 @@ mod tests {
         assert!(process_alive(pid));
         assert!(process_start_time(pid).is_some());
         assert!(process_exe_name(pid).is_some());
+        assert!(process_memory_bytes(pid).unwrap_or(0) > 0);
+        assert!(process_cpu_time_100ns(pid).is_some());
     }
 }

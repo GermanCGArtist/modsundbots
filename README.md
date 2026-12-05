@@ -94,9 +94,11 @@ Bot profiles start with their game window hidden, so many bots don't clutter the
 **WALL** tab to watch them as live thumbnails (about one picture per second, bots first).
 
 - Click a picture (or **SHOW**) to bring that game to the front and play; **HIDE** sends it back.
+- Each tile exposes live bot status at a glance: Minecraft version & loader, connected or quick-connect server, group/tags, activity state (`IN-GAME`, `CONNECTING`, `DISCONNECTED`, `NOT RESPONDING`, `CRASHED`, `FAILED`), live RAM/CPU usage, `ERR`/`WARN` counts, and the latest log line (hover for window title and recent log tail).
+- Filter the Wall by **ALL / BOTS / ISSUES** or search by name, account, server, group, or tag.
 - **HIDE ALL BOTS** and **SHOW ALL** act on every running instance. **UNHIDE LOST** shows every hidden
   Java game window on the PC, also ones mub no longer tracks.
-- **LOGS** opens the instance in the Console.
+- **LOGS** opens the instance in the Console; **STOP** terminates a running bot; crashed or stopped bots stay visible with **RESTART** and **DISMISS**.
 - Per profile: *Settings → HIDE WINDOW*. Default: on for bots, off for players.
 
 How it works:

@@ -2573,6 +2573,14 @@ impl MubApp {
                     self.console_profile_id = Some(id);
                     self.active_view = ActiveView::Console;
                 }
+                WallAction::Stop(id) => {
+                    self.stop_profile(id);
+                }
+                WallAction::Restart(id) => {
+                    if let Some(profile) = self.profiles.get(&id).cloned() {
+                        self.launch_profiles(vec![profile]);
+                    }
+                }
             }
         }
     }
