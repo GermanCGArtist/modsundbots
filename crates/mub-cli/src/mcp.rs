@@ -6,9 +6,9 @@ use mub_core::{
     CatalogClient, CatalogSort, ContentKind, ContentSource, CurseForgeClient, InstanceManager,
     LauncherSettings, ModLoader, MsaAuthClient, Profile, ProfileKind, ProfileStore, SourceFilter,
     SpliceOptions, VersionManager, archive_raw_session, delete_raw_session,
-    detect_java_installations, import_curseforge_pack, import_mrpack, list_installed_content,
-    prepare_profile_version, record_replay_export, recover_orphaned_recording,
-    remove_installed_content, resolve_java_for_mc, resolve_replay_target_dir,
+    detect_java_installations, ensure_java_for_mc, import_curseforge_pack, import_mrpack,
+    list_installed_content, prepare_profile_version, record_replay_export,
+    recover_orphaned_recording, remove_installed_content, resolve_replay_target_dir,
     resolve_spliced_replay_path, scan_replay_workspace, send_replay_to_target, splice_session,
 };
 use serde::{Deserialize, Serialize};
@@ -1086,7 +1086,7 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
             let profiles = state.load_profiles()?;
             let settings = state.load_settings()?;
             let profile = resolve_profile(&profiles, &target)?.clone();
-            let java_bin = resolve_java_async(&settings, &profile).await;
+            let java_bin = resolve_java_async(&state.paths, &settings, &profile).await;
             let prepared =
                 prepare_profile_version(&state.paths, &settings, &profile, &java_bin, |_| {})
                     .await?;
@@ -1476,7 +1476,7 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
                     let paths = state.paths.clone();
                     let settings = settings.clone();
                     join_set.spawn(async move {
-                        let java_bin = resolve_java_async(&settings, &prof).await;
+                        let java_bin = resolve_java_async(&paths, &settings, &prof).await;
                         match prepare_profile_version(&paths, &settings, &prof, &java_bin, |_| {})
                             .await
                         {
@@ -2016,7 +2016,7 @@ async fn batch_create_bots(state: &McpState, args: Value) -> Result<Value> {
     }
 
     if prepare && let Some(first) = created.first() {
-        let java_bin = resolve_java_async(&settings, first).await;
+        let java_bin = resolve_java_async(&state.paths, &settings, first).await;
         prepare_profile_version(&state.paths, &settings, first, &java_bin, |_| {}).await?;
     }
 
@@ -2178,13 +2178,18 @@ async fn resolve_mod_loader(
     }
 }
 
-async fn resolve_java_async(settings: &LauncherSettings, profile: &Profile) -> String {
-    let prof_java = profile.java_path.clone();
-    let def_java = settings.default_java_path.clone();
-    let mc_ver = profile.mc_version.clone();
-    tokio::task::spawn_blocking(move || {
-        resolve_java_for_mc(prof_java.as_deref(), &def_java, &mc_ver)
-    })
+async fn resolve_java_async(
+    paths: &AppPaths,
+    settings: &LauncherSettings,
+    profile: &Profile,
+) -> String {
+    ensure_java_for_mc(
+        paths,
+        profile.java_path.as_deref(),
+        &settings.default_java_path,
+        &profile.mc_version,
+        |_| {},
+    )
     .await
     .unwrap_or_else(|_| {
         profile

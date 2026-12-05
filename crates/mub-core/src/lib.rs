@@ -36,7 +36,8 @@ pub use github::{
     DEFAULT_GITHUB_OWNER, FEATURED_GITHUB_REPOS, GhAsset, GhRelease, GhRepo, GitHubClient,
 };
 pub use java::{
-    JavaInstallation, detect_java_installations, pick_best_java, required_java_major,
+    JavaInstallation, adoptium_download_major, adoptium_jre_url, detect_java_installations,
+    detect_java_installations_with_paths, ensure_java_for_mc, pick_best_java, required_java_major,
     resolve_java_for_mc,
 };
 pub use launcher::{InstanceManager, InstanceState, InstanceStatus, prepare_profile_version};

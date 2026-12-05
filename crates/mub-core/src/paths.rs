@@ -70,6 +70,11 @@ impl AppPaths {
         self.shared_dir().join("versions")
     }
 
+    /// Managed Java runtimes auto-provisioned by ModsUndBots (shared across all instances).
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.shared_dir().join("runtimes")
+    }
+
     pub fn instances_dir(&self) -> PathBuf {
         self.root.join("instances")
     }

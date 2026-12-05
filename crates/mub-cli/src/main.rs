@@ -10,10 +10,10 @@ use mub_core::{
     CatalogClient, CatalogSort, CatalogVersion, ContentKind, ContentSource, CurseForgeClient,
     InstanceManager, LauncherSettings, ModLoader, MsaAuthClient, MubError, Profile, ProfileKind,
     ProfileStore, SourceFilter, SpliceOptions, archive_raw_session, delete_raw_session,
-    detect_java_installations, export_mrpack, import_curseforge_pack, import_mrpack,
+    detect_java_installations, ensure_java_for_mc, export_mrpack, import_curseforge_pack, import_mrpack,
     install_modpack_from_catalog, list_installed_content, prepare_profile_version,
     record_replay_export, recover_orphaned_recording, remove_installed_content,
-    resolve_java_for_mc, resolve_replay_target_dir, resolve_spliced_replay_path,
+    resolve_replay_target_dir, resolve_spliced_replay_path,
     scan_replay_workspace, send_replay_to_target, splice_session,
 };
 
@@ -1384,11 +1384,15 @@ async fn handle_collection(
                     let settings = settings.clone();
                     join_set.spawn(async move {
                         println!("Preparing '{}'...", p.name);
-                        let java_bin = resolve_java_for_mc(
+                        let pname_java = p.name.clone();
+                        let java_bin = ensure_java_for_mc(
+                            &paths,
                             p.java_path.as_deref(),
                             &settings.default_java_path,
                             &p.mc_version,
-                        );
+                            move |msg| println!("  [{pname_java}] {msg}"),
+                        )
+                        .await?;
                         let pname = p.name.clone();
                         prepare_profile_version(&paths, &settings, &p, &java_bin, move |msg| {
                             println!("  [{pname}] {msg}");

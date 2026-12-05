@@ -1,8 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::error::{MubError, Result};
+use crate::paths::AppPaths;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaInstallation {
@@ -12,11 +19,32 @@ pub struct JavaInstallation {
     pub vendor: String,
 }
 
-/// Scan `JAVA_HOME`, `PATH`, and standard JDK/JRE/Minecraft runtime directories,
-/// probe `java -version`, and return deduplicated installations sorted newest-first.
+/// Scan bundled/managed runtimes, `JAVA_HOME`, `PATH`, and standard JDK/JRE/Minecraft runtime
+/// directories, probe `java -version`, and return deduplicated installations sorted newest-first.
 pub fn detect_java_installations() -> Vec<JavaInstallation> {
+    let managed = AppPaths::default_root().ok().map(|p| p.runtimes_dir());
+    detect_java_installations_inner(managed.as_deref())
+}
+
+/// Same as `detect_java_installations`, also including `paths.runtimes_dir()`.
+pub fn detect_java_installations_with_paths(paths: &AppPaths) -> Vec<JavaInstallation> {
+    detect_java_installations_inner(Some(&paths.runtimes_dir()))
+}
+
+fn detect_java_installations_inner(managed_runtimes: Option<&Path>) -> Vec<JavaInstallation> {
     let mut candidates = Vec::new();
     let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+
+    // 0. Bundled runtime next to the executable & mub-managed runtimes
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        scan_runtime_tree(&exe_dir.join("runtime"), exe_name, 4, &mut candidates);
+        scan_runtime_tree(&exe_dir.join("runtimes"), exe_name, 4, &mut candidates);
+    }
+    if let Some(dir) = managed_runtimes {
+        scan_runtime_tree(dir, exe_name, 4, &mut candidates);
+    }
 
     // 1. JAVA_HOME
     if let Ok(java_home) = std::env::var("JAVA_HOME")
@@ -376,4 +404,253 @@ pub fn resolve_java_for_mc(
         return best.path.to_string_lossy().into_owned();
     }
     "java".to_string()
+}
+
+/// Map a Minecraft-required Java major version to the nearest Eclipse Temurin LTS/GA release.
+pub fn adoptium_download_major(required: u32) -> u32 {
+    match required {
+        0..=8 => 8,
+        9..=17 => 17,
+        18..=21 => 21,
+        _ => 25,
+    }
+}
+
+/// Adoptium API URL for the latest Eclipse Temurin JRE for this OS & CPU architecture.
+pub fn adoptium_jre_url(major: u32) -> Result<String> {
+    let os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        return Err(MubError::Launch(
+            "Automatic Java download is not supported on this operating system".into(),
+        ));
+    };
+
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        return Err(MubError::Launch(
+            "Automatic Java download is not supported on this CPU architecture".into(),
+        ));
+    };
+
+    Ok(format!(
+        "https://api.adoptium.net/v3/binary/latest/{major}/ga/{os}/{arch}/jre/hotspot/normal/eclipse"
+    ))
+}
+
+fn runtime_download_lock(major: u32) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<u32, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(major).or_insert_with(|| Arc::new(AsyncMutex::new(()))))
+}
+
+/// Resolve a compatible Java executable for `mc_version`, automatically downloading and caching
+/// an Eclipse Temurin JRE into `paths.runtimes_dir()` if no suitable Java is installed.
+pub async fn ensure_java_for_mc(
+    paths: &AppPaths,
+    profile_java_path: Option<&str>,
+    default_java_path: &str,
+    mc_version: &str,
+    on_progress: impl Fn(String) + Send + Sync + 'static,
+) -> Result<String> {
+    if let Some(p) = profile_java_path {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let def_trimmed = default_java_path.trim();
+    if !def_trimmed.is_empty() && def_trimmed != "java" {
+        return Ok(def_trimmed.to_string());
+    }
+
+    let paths_clone = paths.clone();
+    let mc_clone = mc_version.to_string();
+    let existing = tokio::task::spawn_blocking(move || {
+        let installs = detect_java_installations_with_paths(&paths_clone);
+        pick_best_java(&installs, &mc_clone).map(|j| j.path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(java) = existing {
+        return Ok(java);
+    }
+
+    let required = required_java_major(mc_version);
+    let download_major = adoptium_download_major(required);
+    let lock = runtime_download_lock(download_major);
+    let _guard = lock.lock().await;
+
+    // Re-check after acquiring lock in case a concurrent bot launch just finished downloading it.
+    let paths_recheck = paths.clone();
+    let mc_recheck = mc_version.to_string();
+    let rechecked = tokio::task::spawn_blocking(move || {
+        let installs = detect_java_installations_with_paths(&paths_recheck);
+        pick_best_java(&installs, &mc_recheck).map(|j| j.path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(java) = rechecked {
+        return Ok(java);
+    }
+
+    let url = adoptium_jre_url(download_major)?;
+    let runtimes_dir = paths.runtimes_dir();
+    std::fs::create_dir_all(&runtimes_dir)?;
+    let target_dir = runtimes_dir.join(format!("java-{download_major}"));
+    let tmp_archive = runtimes_dir.join(format!(
+        ".java-{download_major}-{}.download",
+        uuid::Uuid::new_v4()
+    ));
+    let tmp_extract = runtimes_dir.join(format!(
+        ".java-{download_major}-{}.extract",
+        uuid::Uuid::new_v4()
+    ));
+
+    on_progress(format!(
+        "Java {download_major} not found locally — downloading Eclipse Temurin JRE..."
+    ));
+
+    let client = reqwest::Client::builder()
+        .user_agent("ModsUndBots/0.5")
+        .build()?;
+    let resp = client.get(&url).send().await?.error_for_status()?;
+    let total_bytes = resp.content_length();
+    let mut stream = resp.bytes_stream();
+    let mut file = std::fs::File::create(&tmp_archive)?;
+    let mut downloaded: u64 = 0;
+    let mut last_report: u64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        file.write_all(&bytes)?;
+        downloaded += bytes.len() as u64;
+        if downloaded.saturating_sub(last_report) >= 2 * 1024 * 1024 {
+            last_report = downloaded;
+            let mb = downloaded as f64 / (1024.0 * 1024.0);
+            if let Some(total) = total_bytes {
+                let total_mb = total as f64 / (1024.0 * 1024.0);
+                on_progress(format!(
+                    "Downloading Java {download_major} JRE... {mb:.1} / {total_mb:.1} MB"
+                ));
+            } else {
+                on_progress(format!("Downloading Java {download_major} JRE... {mb:.1} MB"));
+            }
+        }
+    }
+    drop(file);
+
+    on_progress(format!("Extracting Java {download_major} JRE..."));
+    let archive_path = tmp_archive.clone();
+    let extract_dir = tmp_extract.clone();
+    let final_dir = target_dir.clone();
+    let extracted_java = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let res = (|| -> Result<PathBuf> {
+            extract_jre_archive(&archive_path, &extract_dir)?;
+            if final_dir.exists() {
+                let _ = std::fs::remove_dir_all(&final_dir);
+            }
+            std::fs::rename(&extract_dir, &final_dir)?;
+
+            let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+            let mut found = Vec::new();
+            scan_runtime_tree(&final_dir, exe_name, 4, &mut found);
+            let java_bin = found.into_iter().next().ok_or_else(|| {
+                MubError::Launch(format!(
+                    "Downloaded Java {download_major} archive did not contain {exe_name}"
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&java_bin) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o111);
+                    let _ = std::fs::set_permissions(&java_bin, perms);
+                }
+            }
+            Ok(java_bin)
+        })();
+
+        let _ = std::fs::remove_file(&archive_path);
+        if extract_dir.exists() {
+            let _ = std::fs::remove_dir_all(&extract_dir);
+        }
+        res
+    })
+    .await
+    .map_err(|e| MubError::Launch(format!("Java extraction task failed: {e}")))??;
+
+    on_progress(format!("Java {download_major} JRE ready."));
+    Ok(extracted_java.to_string_lossy().into_owned())
+}
+
+fn extract_jre_archive(archive: &Path, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    let mut magic = [0u8; 2];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(archive)?;
+        f.read_exact(&mut magic)?;
+    }
+
+    if &magic == b"PK" {
+        let file = std::fs::File::open(archive)?;
+        let mut zip = zip::ZipArchive::new(file)?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = dest.join(rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
+    } else {
+        let file = std::fs::File::open(archive)?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut tar = tar::Archive::new(gz);
+        tar.unpack(dest)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adoptium_download_major_maps_lts_versions() {
+        assert_eq!(adoptium_download_major(8), 8);
+        assert_eq!(adoptium_download_major(16), 17);
+        assert_eq!(adoptium_download_major(17), 17);
+        assert_eq!(adoptium_download_major(21), 21);
+        assert_eq!(adoptium_download_major(25), 25);
+    }
+
+    #[test]
+    fn adoptium_url_is_well_formed() {
+        let url = adoptium_jre_url(21).expect("url on supported platform");
+        assert!(url.starts_with("https://api.adoptium.net/v3/binary/latest/21/ga/"));
+        assert!(url.ends_with("/jre/hotspot/normal/eclipse"));
+    }
 }

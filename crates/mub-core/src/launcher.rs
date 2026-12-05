@@ -154,26 +154,9 @@ impl InstanceManager {
             return Err(e.into());
         }
 
-        // Resolve Java path up front so NeoForge installer & JVM launch both use it.
-        let java_bin = {
-            let prof_java = profile.java_path.clone();
-            let def_java = settings.default_java_path.clone();
-            let mc_ver = profile.mc_version.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::java::resolve_java_for_mc(prof_java.as_deref(), &def_java, &mc_ver)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                profile
-                    .java_path
-                    .clone()
-                    .unwrap_or_else(|| settings.default_java_path.clone())
-            })
-        };
-
         let inner_prog = Arc::clone(&self.inner);
         let pid_prog = profile.id.clone();
-        let on_progress = move |msg: String| {
+        let on_progress = Arc::new(move |msg: String| {
             let inner = Arc::clone(&inner_prog);
             let pid = pid_prog.clone();
             tokio::spawn(async move {
@@ -186,14 +169,33 @@ impl InstanceManager {
                     entry.status.logs.push_back(format!("[MUB] {msg}"));
                 }
             });
+        });
+
+        // Resolve (or auto-download) a compatible Java runtime up front so NeoForge installer & JVM launch both use it.
+        let java_prog = Arc::clone(&on_progress);
+        let java_bin = match crate::java::ensure_java_for_mc(
+            paths,
+            profile.java_path.as_deref(),
+            &settings.default_java_path,
+            &profile.mc_version,
+            move |msg| java_prog(msg),
+        )
+        .await
+        {
+            Ok(j) => j,
+            Err(e) => {
+                self.mark_failed(&profile.id, e.to_string()).await;
+                return Err(e);
+            }
         };
 
+        let prep_prog = Arc::clone(&on_progress);
         let prepared = match prepare_profile_version(
             paths,
             settings,
             profile,
             &java_bin,
-            on_progress,
+            move |msg| prep_prog(msg),
         )
         .await
         {

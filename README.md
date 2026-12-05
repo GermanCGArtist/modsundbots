@@ -202,11 +202,10 @@ Environment variables:
 | `MUB_CURSEFORGE_API_KEY` | CurseForge API key (instead of the setting) |
 | `MUB_GITHUB_TOKEN` / `GITHUB_TOKEN` | GitHub token for updates and GitHub content |
 
-## Java selection
+## Java selection & zero-dependency setup
 
-Each profile can name its own Java runtime (*Settings → Java*). Otherwise mub picks an installed runtime
-that fits the Minecraft version: Java 8 up to 1.16, 16 for 1.17, 17 for 1.18–1.20.4, 21 for 1.20.5–1.21.x
-and Java 25 for 26.1 and newer. `mub java detect` lists what it finds.
+- **Standalone binaries:** Windows releases statically link the MSVC C runtime (`+crt-static`) and all platforms use pure-Rust TLS (`rustls`), so no Visual C++ Redistributable or OpenSSL install is needed.
+- **Automatic Java provisioning:** Each profile can name its own Java runtime (*Settings → Java*). Otherwise mub picks an installed runtime (or a portable `runtime/` folder next to the executable) that fits the Minecraft version: Java 8 up to 1.16, 16/17 for 1.17–1.20.4, 21 for 1.20.5–1.21.x, and Java 25 for 26.1 and newer. If no compatible Java is found locally, mub automatically downloads and caches the matching Eclipse Temurin JRE into `<data>/shared/runtimes/`. `mub java detect` lists what it finds.
 
 ## Building and releases
 
