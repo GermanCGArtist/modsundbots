@@ -11,7 +11,8 @@ use crate::curseforge::{
 use crate::error::{MubError, Result};
 use crate::github::{
     DEFAULT_GITHUB_OWNER, FEATURED_GITHUB_REPOS, GhRelease, GhRepo, GitHubClient,
-    extract_mc_versions_and_loaders, is_relevant_asset, parse_repo_spec,
+    classify_minecraft_mod_repo, extract_mc_versions_and_loaders, is_relevant_asset,
+    parse_repo_spec,
 };
 use crate::modrinth::{ModrinthClient, ModrinthEnvironment, ModrinthSort, ModrinthVersion};
 use crate::paths::AppPaths;
@@ -144,6 +145,37 @@ pub struct CatalogHit {
     pub icon_url: Option<String>,
     pub categories: Vec<String>,
     pub website_url: Option<String>,
+    /// For GitHub hits: `Some(true)` if classified as a Minecraft mod/content repo, `Some(false)` otherwise.
+    #[serde(default)]
+    pub is_minecraft_mod: Option<bool>,
+    /// Latest release tag (e.g. `v2.35.1`) when available (populated for GitHub hits).
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    /// Primary repository language (e.g. `Java`, `Rust`) for GitHub hits.
+    #[serde(default)]
+    pub repo_language: Option<String>,
+    /// Whether the GitHub repository is archived.
+    #[serde(default)]
+    pub is_archived: bool,
+    /// Whether the latest GitHub release contains a relevant downloadable asset for `kind`.
+    #[serde(default)]
+    pub has_release_asset: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadProgress {
+    pub filename: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub stage: String,
+}
+
+impl DownloadProgress {
+    pub fn fraction(&self) -> Option<f32> {
+        self.total_bytes
+            .filter(|&t| t > 0)
+            .map(|t| (self.downloaded_bytes as f64 / t as f64).clamp(0.0, 1.0) as f32)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,16 +824,44 @@ impl CatalogClient {
         mc_version: Option<&str>,
         loader: Option<&ModLoader>,
     ) -> Result<Vec<String>> {
+        self.install_with_dependencies_progress(
+            paths,
+            profile_ids,
+            kind,
+            root_version,
+            mc_version,
+            loader,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Same as [`install_with_dependencies`] but invokes `on_progress` with streaming
+    /// byte-level download progress and install/cleanup stage updates.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_with_dependencies_progress<F>(
+        &self,
+        paths: &AppPaths,
+        profile_ids: &[String],
+        kind: ContentKind,
+        root_version: &CatalogVersion,
+        mc_version: Option<&str>,
+        loader: Option<&ModLoader>,
+        mut on_progress: F,
+    ) -> Result<Vec<String>>
+    where
+        F: FnMut(DownloadProgress),
+    {
         let mut installed_files = Vec::new();
         let mut visited: HashSet<(ContentSource, String)> = HashSet::new();
         let mut queue = vec![root_version.clone()];
 
         while let Some(ver) = queue.pop() {
-            if !visited.insert((ver.source, ver.project_id.clone())) {
+            if !visited.insert((ver.source, ver.project_id.to_ascii_lowercase())) {
                 continue;
             }
             let fname = self
-                .install_single_version(paths, profile_ids, kind, &ver)
+                .install_single_version_progress(paths, profile_ids, kind, &ver, &mut on_progress)
                 .await?;
             installed_files.push(fname);
 
@@ -813,12 +873,18 @@ impl CatalogClient {
                     ContentSource::Modrinth => {
                         if let Some(dep_vid) = &dep.version_id {
                             if let Ok(mr_ver) = self.modrinth.get_version(dep_vid).await
-                                && !visited.contains(&(ContentSource::Modrinth, mr_ver.project_id.clone()))
+                                && !visited.contains(&(
+                                    ContentSource::Modrinth,
+                                    mr_ver.project_id.to_ascii_lowercase(),
+                                ))
                             {
                                 queue.push(modrinth_version_to_catalog(mr_ver));
                             }
                         } else if let Some(dep_pid) = &dep.project_id
-                            && !visited.contains(&(ContentSource::Modrinth, dep_pid.clone()))
+                            && !visited.contains(&(
+                                ContentSource::Modrinth,
+                                dep_pid.to_ascii_lowercase(),
+                            ))
                             && let Ok(vers) = self
                                 .list_versions(
                                     ContentSource::Modrinth,
@@ -835,7 +901,10 @@ impl CatalogClient {
                     }
                     ContentSource::CurseForge => {
                         if let Some(dep_pid) = &dep.project_id
-                            && !visited.contains(&(ContentSource::CurseForge, dep_pid.clone()))
+                            && !visited.contains(&(
+                                ContentSource::CurseForge,
+                                dep_pid.to_ascii_lowercase(),
+                            ))
                             && let Ok(vers) = self
                                 .list_versions(
                                     ContentSource::CurseForge,
@@ -858,13 +927,17 @@ impl CatalogClient {
         Ok(installed_files)
     }
 
-    async fn install_single_version(
+    async fn install_single_version_progress<F>(
         &self,
         paths: &AppPaths,
         profile_ids: &[String],
         kind: ContentKind,
         version: &CatalogVersion,
-    ) -> Result<String> {
+        on_progress: &mut F,
+    ) -> Result<String>
+    where
+        F: FnMut(DownloadProgress),
+    {
         let file = version
             .files
             .iter()
@@ -877,17 +950,51 @@ impl CatalogClient {
                 ))
             })?;
 
+        let fallback_size = (file.size > 0).then_some(file.size);
+        let filename_for_prog = file.filename.clone();
+        on_progress(DownloadProgress {
+            filename: filename_for_prog.clone(),
+            downloaded_bytes: 0,
+            total_bytes: fallback_size,
+            stage: format!("Connecting to {}...", version.source),
+        });
+
         let download_url = self.resolve_file_download_url(version, file).await?;
+        let mut emit_dl = |downloaded: u64, total: Option<u64>| {
+            on_progress(DownloadProgress {
+                filename: filename_for_prog.clone(),
+                downloaded_bytes: downloaded,
+                total_bytes: total.or(fallback_size),
+                stage: format!("Downloading {filename_for_prog}..."),
+            });
+        };
         let bytes = match version.source {
-            ContentSource::Modrinth => self.modrinth.download_bytes(&download_url).await?,
+            ContentSource::Modrinth => {
+                self.modrinth
+                    .download_bytes_with_progress(&download_url, &mut emit_dl)
+                    .await?
+            }
             ContentSource::CurseForge => {
                 let cf = self.curseforge.as_ref().ok_or_else(|| {
                     MubError::CurseForgeAuth("CurseForge API key is not configured".into())
                 })?;
-                cf.download_bytes(&download_url).await?
+                cf.download_bytes_with_progress(&download_url, &mut emit_dl)
+                    .await?
             }
-            ContentSource::GitHub => self.github.download_bytes(&download_url).await?,
+            ContentSource::GitHub => {
+                self.github
+                    .download_bytes_with_progress(&download_url, &mut emit_dl)
+                    .await?
+            }
         };
+
+        let byte_len = bytes.len() as u64;
+        on_progress(DownloadProgress {
+            filename: filename_for_prog.clone(),
+            downloaded_bytes: byte_len,
+            total_bytes: Some(byte_len),
+            stage: format!("Verifying & installing {filename_for_prog}..."),
+        });
 
         verify_downloaded_bytes(&bytes, file)?;
         let actual_sha1 = sha1_hex(&bytes);
@@ -896,6 +1003,24 @@ impl CatalogClient {
         for pid in profile_ids {
             let target_dir = kind.dir_for_profile(paths, pid);
             std::fs::create_dir_all(&target_dir)?;
+
+            // Collect any previous files belonging to this exact same project so we can
+            // remove them AFTER the new version is safely written to disk.
+            let prev_files: Vec<String> = load_content_manifest(paths, pid)
+                .items
+                .into_iter()
+                .filter(|existing| {
+                    existing.kind == kind
+                        && existing.source == version.source
+                        && existing
+                            .project_id
+                            .eq_ignore_ascii_case(&version.project_id)
+                        && !base_filename(&existing.filename).eq_ignore_ascii_case(&file.filename)
+                })
+                .map(|m| m.filename)
+                .collect();
+
+            // 1. Install the new version first.
             std::fs::write(target_dir.join(&file.filename), &bytes)?;
 
             let meta = InstalledContentMeta {
@@ -912,6 +1037,32 @@ impl CatalogClient {
                 icon_url: None,
             };
             upsert_content_meta(paths, pid, meta)?;
+
+            // 2. Now uninstall any previous version file(s) of this project.
+            if !prev_files.is_empty() {
+                on_progress(DownloadProgress {
+                    filename: filename_for_prog.clone(),
+                    downloaded_bytes: byte_len,
+                    total_bytes: Some(byte_len),
+                    stage: "Removing previous version...".to_string(),
+                });
+                for old_fname in prev_files {
+                    let old_path = target_dir.join(&old_fname);
+                    if old_path.exists() {
+                        let _ = std::fs::remove_file(&old_path);
+                    }
+                    let alt_disabled = target_dir.join(format!("{}.disabled", base_filename(&old_fname)));
+                    if alt_disabled.exists() {
+                        let _ = std::fs::remove_file(&alt_disabled);
+                    }
+                    let alt_enabled = target_dir.join(base_filename(&old_fname));
+                    if !base_filename(&old_fname).eq_ignore_ascii_case(&file.filename)
+                        && alt_enabled.exists()
+                    {
+                        let _ = std::fs::remove_file(&alt_enabled);
+                    }
+                }
+            }
         }
 
         Ok(file.filename.clone())
@@ -1159,22 +1310,54 @@ impl CatalogClient {
         mc_version: Option<&str>,
         loader: Option<&ModLoader>,
     ) -> Result<String> {
+        self.update_content_item_progress(paths, profile_id, update, mc_version, loader, |_| {})
+            .await
+    }
+
+    /// Safely update a single installed content item: downloads and installs the new version
+    /// FIRST, and only removes the previous file once the new version is verified and written.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_content_item_progress<F>(
+        &self,
+        paths: &AppPaths,
+        profile_id: &str,
+        update: &ContentUpdateInfo,
+        mc_version: Option<&str>,
+        loader: Option<&ModLoader>,
+        mut on_progress: F,
+    ) -> Result<String>
+    where
+        F: FnMut(DownloadProgress),
+    {
         let was_disabled = update.filename.ends_with(".disabled");
-        remove_installed_content(paths, profile_id, update.kind, &update.filename)?;
+        let old_base = base_filename(&update.filename).to_string();
+
+        // 1. Install the latest version first so a failed download never leaves the user without the mod.
         let installed = self
-            .install_with_dependencies(
+            .install_with_dependencies_progress(
                 paths,
                 &[profile_id.to_string()],
                 update.kind,
                 &update.latest_version,
                 mc_version,
                 loader,
+                &mut on_progress,
             )
             .await?;
         let new_name = installed
             .into_iter()
             .next()
             .unwrap_or_else(|| update.filename.clone());
+
+        // 2. Ensure the previous version file is removed if it had a different filename.
+        if !old_base.eq_ignore_ascii_case(base_filename(&new_name)) {
+            let dir = update.kind.dir_for_profile(paths, profile_id);
+            let old_path = dir.join(&update.filename);
+            if old_path.exists() {
+                let _ = std::fs::remove_file(&old_path);
+            }
+        }
+
         if was_disabled {
             toggle_installed_content(paths, profile_id, update.kind, &new_name)?;
             return Ok(format!("{new_name}.disabled"));
@@ -1190,10 +1373,30 @@ impl CatalogClient {
         mc_version: Option<&str>,
         loader: Option<&ModLoader>,
     ) -> Result<Vec<String>> {
-        let mut updated = Vec::with_capacity(updates.len());
-        for u in updates {
+        self.update_all_content_progress(paths, profile_id, updates, mc_version, loader, |_, _, _| {})
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_all_content_progress<F>(
+        &self,
+        paths: &AppPaths,
+        profile_id: &str,
+        updates: &[ContentUpdateInfo],
+        mc_version: Option<&str>,
+        loader: Option<&ModLoader>,
+        mut on_progress: F,
+    ) -> Result<Vec<String>>
+    where
+        F: FnMut(usize, usize, DownloadProgress),
+    {
+        let total = updates.len();
+        let mut updated = Vec::with_capacity(total);
+        for (idx, u) in updates.iter().enumerate() {
             let fname = self
-                .update_content_item(paths, profile_id, u, mc_version, loader)
+                .update_content_item_progress(paths, profile_id, u, mc_version, loader, |p| {
+                    on_progress(idx, total, p);
+                })
                 .await?;
             updated.push(fname);
         }
@@ -1295,7 +1498,7 @@ impl CatalogClient {
         let direct_spec_lower = parse_repo_spec(q_trim)
             .map(|(o, r)| format!("{o}/{r}").to_ascii_lowercase());
 
-        let mut hits: Vec<CatalogHit> = repos
+        let filtered_repos: Vec<GhRepo> = repos
             .into_iter()
             .filter(|r| {
                 if q_lower.is_empty() {
@@ -1320,8 +1523,54 @@ impl CatalogClient {
                     || desc_match
                     || topic_match
             })
-            .map(|r| gh_repo_to_catalog_hit(r, kind))
             .collect();
+
+        // Fetch latest release (1 item per repo) in parallel so we can accurately detect
+        // Minecraft mod assets (`.jar`/`.zip`/`.mrpack`) and display latest release tags.
+        let release_futs = filtered_repos.iter().map(|r| {
+            let owner = r.owner.login.clone();
+            let name = r.name.clone();
+            let skip = r.archived
+                && !FEATURED_GITHUB_REPOS
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&r.full_name));
+            async move {
+                if skip {
+                    return None;
+                }
+                self.github
+                    .list_releases(&owner, &name, 1)
+                    .await
+                    .ok()
+                    .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) })
+            }
+        });
+        let latest_releases = futures_util::future::join_all(release_futs).await;
+
+        let mut hits: Vec<CatalogHit> = filtered_repos
+            .into_iter()
+            .zip(latest_releases)
+            .map(|(r, latest_rel)| gh_repo_to_catalog_hit(r, latest_rel.as_ref(), kind))
+            .collect();
+
+        // Sort so Minecraft mods (featured first, then mods with release assets, then other mods)
+        // appear clearly above non-mod and archived repositories.
+        hits.sort_by_key(|h| {
+            let repo_name = h.github_repo.as_deref().unwrap_or(&h.slug);
+            let featured_rank = FEATURED_GITHUB_REPOS
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case(repo_name))
+                .unwrap_or(usize::MAX);
+            let is_mod = h.is_minecraft_mod.unwrap_or(false);
+            (
+                featured_rank == usize::MAX,
+                featured_rank,
+                !is_mod,
+                !h.has_release_asset,
+                h.is_archived,
+                h.title.to_ascii_lowercase(),
+            )
+        });
 
         let total_hits = hits.len() as u64;
         let start = (offset as usize).min(hits.len());
@@ -1376,11 +1625,27 @@ impl CatalogClient {
         let futs = specs
             .iter()
             .map(|(owner, repo)| self.github.get_repo(owner, repo));
-        futures_util::future::join_all(futs)
+        let repos: Vec<GhRepo> = futures_util::future::join_all(futs)
             .await
             .into_iter()
             .filter_map(|res| res.ok())
-            .map(|r| gh_repo_to_catalog_hit(r, kind))
+            .collect();
+        let rel_futs = repos.iter().map(|r| {
+            let owner = r.owner.login.clone();
+            let name = r.name.clone();
+            async move {
+                self.github
+                    .list_releases(&owner, &name, 1)
+                    .await
+                    .ok()
+                    .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) })
+            }
+        });
+        let rels = futures_util::future::join_all(rel_futs).await;
+        repos
+            .into_iter()
+            .zip(rels)
+            .map(|(r, rel)| gh_repo_to_catalog_hit(r, rel.as_ref(), kind))
             .collect()
     }
 }
@@ -1422,7 +1687,8 @@ pub fn upsert_content_meta(
     manifest.items.retain(|existing| {
         !(existing.kind == meta.kind
             && (base_filename(&existing.filename).eq_ignore_ascii_case(base_new)
-                || (existing.source == meta.source && existing.project_id == meta.project_id)))
+                || (existing.source == meta.source
+                    && existing.project_id.eq_ignore_ascii_case(&meta.project_id))))
     });
     manifest.items.push(meta);
     save_content_manifest(paths, profile_id, &manifest)
@@ -1752,6 +2018,11 @@ fn modrinth_hit_to_catalog(hit: crate::modrinth::ModrinthHit, kind: ContentKind)
         icon_url: hit.icon_url,
         categories: hit.categories,
         website_url: Some(modrinth_website_url(kind, &slug)),
+        is_minecraft_mod: None,
+        latest_version: None,
+        repo_language: None,
+        is_archived: false,
+        has_release_asset: false,
     }
 }
 
@@ -1780,14 +2051,44 @@ fn cf_mod_to_catalog_hit(m: CfMod, kind: ContentKind) -> CatalogHit {
             .links
             .and_then(|l| l.website_url)
             .or_else(|| Some(format!("https://www.curseforge.com/projects/{}", m.id))),
+        is_minecraft_mod: None,
+        latest_version: None,
+        repo_language: None,
+        is_archived: false,
+        has_release_asset: false,
     }
 }
 
-fn gh_repo_to_catalog_hit(r: GhRepo, kind: ContentKind) -> CatalogHit {
+fn gh_repo_to_catalog_hit(
+    r: GhRepo,
+    latest_release: Option<&GhRelease>,
+    kind: ContentKind,
+) -> CatalogHit {
     let mut categories = r.topics.clone();
     if r.private && !categories.iter().any(|c| c == "private") {
         categories.push("private".to_string());
     }
+    let has_release_asset = latest_release
+        .is_some_and(|rel| rel.assets.iter().any(|a| is_relevant_asset(&a.name, kind)));
+    let is_mc_mod = classify_minecraft_mod_repo(&r, latest_release, kind);
+    let latest_version = latest_release.map(|rel| rel.tag_name.clone());
+    let downloads: u64 = latest_release
+        .map(|rel| {
+            rel.assets
+                .iter()
+                .filter(|a| is_relevant_asset(&a.name, kind))
+                .map(|a| a.download_count)
+                .sum()
+        })
+        .unwrap_or(0);
+    let description = r.description.unwrap_or_else(|| {
+        if is_mc_mod {
+            "Minecraft mod on GitHub".to_string()
+        } else {
+            "Non-Minecraft GitHub repository".to_string()
+        }
+    });
+
     CatalogHit {
         modrinth_id: None,
         curseforge_id: None,
@@ -1797,14 +2098,17 @@ fn gh_repo_to_catalog_hit(r: GhRepo, kind: ContentKind) -> CatalogHit {
         title: r.name,
         slug: r.full_name,
         author: r.owner.login,
-        description: r
-            .description
-            .unwrap_or_else(|| "GitHub repository release".to_string()),
-        downloads: 0,
+        description,
+        downloads,
         follows: r.stargazers_count,
         icon_url: r.owner.avatar_url,
         categories,
         website_url: Some(r.html_url),
+        is_minecraft_mod: Some(is_mc_mod),
+        latest_version,
+        repo_language: r.language,
+        is_archived: r.archived,
+        has_release_asset,
     }
 }
 

@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -487,6 +488,17 @@ impl CurseForgeClient {
     }
 
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        self.download_bytes_with_progress(url, |_, _| {}).await
+    }
+
+    pub async fn download_bytes_with_progress<F>(
+        &self,
+        url: &str,
+        mut on_progress: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
         let resp = self.http.get(url).send().await?;
         if !resp.status().is_success() {
             return Err(MubError::Download(format!(
@@ -494,7 +506,21 @@ impl CurseForgeClient {
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+        let total = resp.content_length();
+        let mut buf = match total {
+            Some(sz) if sz <= 512 * 1024 * 1024 => Vec::with_capacity(sz as usize),
+            _ => Vec::new(),
+        };
+        on_progress(0, total);
+        let mut downloaded: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            buf.extend_from_slice(&chunk);
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            on_progress(downloaded, total);
+        }
+        Ok(buf)
     }
 }
 

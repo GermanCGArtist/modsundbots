@@ -5,9 +5,9 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Margin, Order, RichText, Sense, Stroke};
 use mub_core::{
     AppPaths, CatalogClient, CatalogDetail, CatalogHit, CatalogSort, CatalogVersion, ContentKind,
-    ContentSource, LauncherSettings, ModLoader, ModpackImportResult, ModrinthEnvironment, MubError,
-    Profile, ProfileKind, ProfileStore, SourceFilter, install_modpack_from_catalog,
-    list_installed_content,
+    ContentSource, DownloadProgress, InstalledContentMeta, LauncherSettings, ModLoader,
+    ModpackImportResult, ModrinthEnvironment, MubError, Profile, ProfileKind, ProfileStore,
+    SourceFilter, install_modpack_from_catalog, list_installed_content, parse_repo_spec,
 };
 use tokio::sync::{Semaphore, mpsc};
 
@@ -56,6 +56,8 @@ pub enum VersionChannelFilter {
 pub enum ModsAction {
     OpenConfig,
     ModpackCreated(Box<Profile>),
+    ToggleGitHubRepo { repo: String, enabled: bool },
+    AddGitHubRepo(String),
     Toast(ToastTone, String),
     TaskProgress(Option<(f32, String)>),
 }
@@ -84,6 +86,10 @@ enum ModBgEvent {
         key: String,
         message: String,
         source: ContentSource,
+    },
+    InstallProgress {
+        key: String,
+        progress: DownloadProgress,
     },
     ModpackInstalled {
         key: String,
@@ -136,8 +142,15 @@ pub struct ModsViewState {
     // Distribution restricted notice (filename, website_url)
     restricted_notice: Option<(String, String)>,
 
-    // Per-item installing state
+    // Per-item installing state & live download progress
     installing_keys: HashSet<String>,
+    install_progress: HashMap<String, DownloadProgress>,
+
+    // GitHub installer view filters & custom repo input
+    gh_only_mc_mods: bool,
+    gh_show_disabled: bool,
+    gh_show_archived: bool,
+    gh_add_repo_input: String,
 
     // Disk-cached texture loader + bounded concurrency
     textures: HashMap<String, egui::TextureHandle>,
@@ -178,6 +191,11 @@ impl ModsViewState {
             lightbox: None,
             restricted_notice: None,
             installing_keys: HashSet::new(),
+            install_progress: HashMap::new(),
+            gh_only_mc_mods: true,
+            gh_show_disabled: false,
+            gh_show_archived: false,
+            gh_add_repo_input: String::new(),
             textures: HashMap::new(),
             fetching_images: HashSet::new(),
             image_sem: Arc::new(Semaphore::new(8)),
@@ -270,13 +288,22 @@ impl ModsViewState {
                 ModBgEvent::ImageFailed { key } => {
                     self.fetching_images.remove(&key);
                 }
+                ModBgEvent::InstallProgress { key, progress } => {
+                    let frac = progress.fraction().unwrap_or(0.35);
+                    let msg = format_download_progress(&progress);
+                    self.install_progress.insert(key, progress);
+                    actions.push(ModsAction::TaskProgress(Some((frac, msg))));
+                }
                 ModBgEvent::Installed {
                     key,
                     message,
                     source,
                 } => {
                     self.installing_keys.remove(&key);
-                    actions.push(ModsAction::TaskProgress(None));
+                    self.install_progress.remove(&key);
+                    if self.installing_keys.is_empty() {
+                        actions.push(ModsAction::TaskProgress(None));
+                    }
                     let tone = match source {
                         ContentSource::Modrinth => ToastTone::Mr,
                         ContentSource::CurseForge => ToastTone::Cf,
@@ -286,7 +313,10 @@ impl ModsViewState {
                 }
                 ModBgEvent::ModpackInstalled { key, result } => {
                     self.installing_keys.remove(&key);
-                    actions.push(ModsAction::TaskProgress(None));
+                    self.install_progress.remove(&key);
+                    if self.installing_keys.is_empty() {
+                        actions.push(ModsAction::TaskProgress(None));
+                    }
                     let restricted_count = result.restricted_files.len();
                     let name = result.profile.name.clone();
                     if let Some(first) = result.restricted_files.first() {
@@ -323,7 +353,10 @@ impl ModsViewState {
                     website_url,
                 } => {
                     self.installing_keys.remove(&key);
-                    actions.push(ModsAction::TaskProgress(None));
+                    self.install_progress.remove(&key);
+                    if self.installing_keys.is_empty() {
+                        actions.push(ModsAction::TaskProgress(None));
+                    }
                     self.restricted_notice = Some((filename.clone(), website_url));
                     actions.push(ModsAction::Toast(
                         ToastTone::Warn,
@@ -334,7 +367,10 @@ impl ModsViewState {
                 }
                 ModBgEvent::InstallError { key, error } => {
                     self.installing_keys.remove(&key);
-                    actions.push(ModsAction::TaskProgress(None));
+                    self.install_progress.remove(&key);
+                    if self.installing_keys.is_empty() {
+                        actions.push(ModsAction::TaskProgress(None));
+                    }
                     actions.push(ModsAction::Toast(ToastTone::Danger, error));
                 }
                 ModBgEvent::Error(e) => {
@@ -452,7 +488,12 @@ impl ModsViewState {
         let categories: Vec<String> = self.selected_categories.iter().cloned().collect();
         let sort = self.sort;
         let env = self.environment;
-        let offset = self.page * PAGE_SIZE;
+        let page_limit = if source_filter == SourceFilter::GitHub {
+            100
+        } else {
+            PAGE_SIZE
+        };
+        let offset = self.page * page_limit;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
@@ -504,6 +545,11 @@ impl ModsViewState {
                                 icon_url: h.icon_url,
                                 categories: h.categories,
                                 website_url: None,
+                                is_minecraft_mod: None,
+                                latest_version: None,
+                                repo_language: None,
+                                is_archived: false,
+                                has_release_asset: false,
                             })
                             .collect();
                         mub_core::CatalogSearchResponse {
@@ -524,7 +570,7 @@ impl ModsViewState {
                         &categories,
                         sort,
                         offset,
-                        PAGE_SIZE,
+                        page_limit,
                     )
                     .await
             };
@@ -719,9 +765,30 @@ impl ModsViewState {
         };
 
         self.installing_keys.insert(install_key.clone());
+        let verb = if hit
+            .github_repo
+            .as_ref()
+            .is_some_and(|r| {
+                installed_content_map_for_kind(paths, &selected.id, hit.kind)
+                    .contains_key(&r.to_ascii_lowercase())
+            })
+        {
+            "Updating"
+        } else {
+            "Installing"
+        };
+        self.install_progress.insert(
+            install_key.clone(),
+            DownloadProgress {
+                filename: hit.title.clone(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                stage: format!("{verb} {} — fetching releases...", hit.title),
+            },
+        );
         actions.push(ModsAction::TaskProgress(Some((
-            0.3,
-            format!("Installing {} from {}...", hit.title, source),
+            0.05,
+            format!("{verb} {} from {}...", hit.title, source),
         ))));
 
         let mut target_ids = vec![selected.id.clone()];
@@ -799,14 +866,38 @@ impl ModsViewState {
                             }
                         }
                     } else {
+                        let tx_prog = tx.clone();
+                        let ctx_prog = ctx.clone();
+                        let key_prog = install_key.clone();
+                        let mut last_emit = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_millis(200))
+                            .unwrap_or_else(std::time::Instant::now);
                         match catalog
-                            .install_with_dependencies(
+                            .install_with_dependencies_progress(
                                 &paths,
                                 &target_ids,
                                 kind,
                                 latest,
                                 Some(&mc),
                                 loader.as_ref(),
+                                |prog| {
+                                    let done = prog
+                                        .total_bytes
+                                        .is_some_and(|t| t > 0 && prog.downloaded_bytes >= t);
+                                    let is_stage_change = !prog.stage.starts_with("Downloading ");
+                                    if done
+                                        || is_stage_change
+                                        || last_emit.elapsed()
+                                            >= std::time::Duration::from_millis(60)
+                                    {
+                                        last_emit = std::time::Instant::now();
+                                        let _ = tx_prog.send(ModBgEvent::InstallProgress {
+                                            key: key_prog.clone(),
+                                            progress: prog,
+                                        });
+                                        ctx_prog.request_repaint();
+                                    }
+                                },
                             )
                             .await
                         {
@@ -816,10 +907,16 @@ impl ModsViewState {
                                 } else {
                                     String::new()
                                 };
+                                let action_word = if verb == "Updating" {
+                                    "Updated"
+                                } else {
+                                    "Installed"
+                                };
                                 let _ = tx.send(ModBgEvent::Installed {
                                     key: install_key,
                                     message: format!(
-                                        "Installed {title}{extra} via {source} to {} profile(s).",
+                                        "{action_word} {title} ({}){extra} via {source} to {} profile(s).",
+                                        latest.version_number,
                                         target_ids.len()
                                     ),
                                     source,
@@ -874,8 +971,17 @@ impl ModsViewState {
             return;
         }
         self.installing_keys.insert(install_key.clone());
+        self.install_progress.insert(
+            install_key.clone(),
+            DownloadProgress {
+                filename: title.to_string(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                stage: format!("Starting {} {}...", title, version.version_number),
+            },
+        );
         actions.push(ModsAction::TaskProgress(Some((
-            0.35,
+            0.05,
             format!("Installing {} {}...", title, version.version_number),
         ))));
 
@@ -938,14 +1044,37 @@ impl ModsViewState {
                     }
                 }
             } else {
+                let tx_prog = tx.clone();
+                let ctx_prog = ctx.clone();
+                let key_prog = install_key.clone();
+                let mut last_emit = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(200))
+                    .unwrap_or_else(std::time::Instant::now);
                 match catalog
-                    .install_with_dependencies(
+                    .install_with_dependencies_progress(
                         &paths,
                         &target_ids,
                         kind,
                         &version,
                         Some(&mc),
                         loader.as_ref(),
+                        |prog| {
+                            let done = prog
+                                .total_bytes
+                                .is_some_and(|t| t > 0 && prog.downloaded_bytes >= t);
+                            let is_stage_change = !prog.stage.starts_with("Downloading ");
+                            if done
+                                || is_stage_change
+                                || last_emit.elapsed() >= std::time::Duration::from_millis(60)
+                            {
+                                last_emit = std::time::Instant::now();
+                                let _ = tx_prog.send(ModBgEvent::InstallProgress {
+                                    key: key_prog.clone(),
+                                    progress: prog,
+                                });
+                                ctx_prog.request_repaint();
+                            }
+                        },
                     )
                     .await
                 {
@@ -1062,11 +1191,13 @@ impl ModsViewState {
                     theme::term_badge(ui, "MR", palette.mr, palette.mr_bg);
                     ui.label(RichText::new("+").monospace().color(palette.ink_muted));
                     theme::term_badge(ui, "CF", palette.cf, palette.cf_bg);
+                    ui.label(RichText::new("+").monospace().color(palette.ink_muted));
+                    theme::term_badge(ui, "GH", palette.meta, palette.meta_bg);
                 });
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Unified Modrinth & CurseForge search with automatic dependency resolution & deduplication.",
+                            "Unified Modrinth, CurseForge & GitHub installer with mod detection, updates & dependency resolution.",
                         )
                         .monospace()
                         .size(11.5)
@@ -1327,8 +1458,11 @@ impl ModsViewState {
     ) {
         let cf_api_key = settings.effective_curseforge_api_key();
         let mut trigger_fetch = false;
-        let rail_w = 196.0_f32;
+        let is_gh_mode = self.source_filter == SourceFilter::GitHub;
+        let rail_w = if is_gh_mode { 236.0_f32 } else { 196.0_f32 };
         let avail_h = ui.available_height();
+        let installed_map =
+            installed_content_map_for_kind(paths, &selected.id, self.content_kind);
 
         ui.horizontal_top(|ui| {
             // Left Filter Rail (explicitly bounded vertical column)
@@ -1344,113 +1478,317 @@ impl ModsViewState {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
 
-                                theme::section_header(ui, palette, "LOADER", palette.meta);
-                                ui.add_space(4.0);
-                                let prof_lbl = format!("Profile ({})", selected.mod_loader);
-                                let prev_loader = self.loader_filter;
-                                for (lf, lbl) in [
-                                    (LoaderFilter::Profile, prof_lbl.as_str()),
-                                    (LoaderFilter::Fabric, "Fabric"),
-                                    (LoaderFilter::NeoForge, "NeoForge"),
-                                    (LoaderFilter::Quilt, "Quilt"),
-                                    (LoaderFilter::Forge, "Forge"),
-                                    (LoaderFilter::Any, "Any Loader"),
-                                ] {
-                                    let active = self.loader_filter == lf;
-                                    let prefix = if active { "[×]" } else { "[ ]" };
+                                if is_gh_mode {
+                                    let mc_mod_count = self
+                                        .results
+                                        .iter()
+                                        .filter(|h| h.is_minecraft_mod == Some(true))
+                                        .count();
+                                    let non_mod_count = self
+                                        .results
+                                        .iter()
+                                        .filter(|h| h.is_minecraft_mod == Some(false))
+                                        .count();
+                                    let disabled_count = self
+                                        .results
+                                        .iter()
+                                        .filter(|h| {
+                                            h.github_repo.as_deref().is_some_and(|r| {
+                                                settings.is_github_repo_disabled(r)
+                                            })
+                                        })
+                                        .count();
+                                    let archived_count =
+                                        self.results.iter().filter(|h| h.is_archived).count();
+
+                                    theme::section_header(
+                                        ui,
+                                        palette,
+                                        "GITHUB FILTER",
+                                        palette.mr,
+                                    );
+                                    ui.add_space(4.0);
+                                    let only_lbl = format!("MC Mods Only ({mc_mod_count})");
                                     if theme::term_rail_option(
                                         ui,
                                         palette,
-                                        prefix,
-                                        lbl,
-                                        active,
-                                        palette.focus,
+                                        if self.gh_only_mc_mods { "[×]" } else { "[ ]" },
+                                        &only_lbl,
+                                        self.gh_only_mc_mods,
+                                        palette.mr,
                                     )
                                     .clicked()
                                     {
-                                        self.loader_filter = lf;
+                                        self.gh_only_mc_mods = !self.gh_only_mc_mods;
                                     }
-                                }
-                                if self.loader_filter != prev_loader {
-                                    self.page = 0;
-                                    trigger_fetch = true;
-                                }
-
-                                ui.add_space(8.0);
-                                theme::term_divider(ui, palette);
-                                theme::section_header(ui, palette, "ENVIRONMENT", palette.meta);
-                                ui.add_space(4.0);
-                                let prev_env = self.environment;
-                                for (env, lbl) in [
-                                    (ModrinthEnvironment::Any, "Any"),
-                                    (ModrinthEnvironment::Client, "Client-side"),
-                                    (ModrinthEnvironment::Server, "Server-side"),
-                                ] {
-                                    let active = self.environment == env;
-                                    let prefix = if active { "(●)" } else { "( )" };
+                                    let non_lbl = format!("Non-Mods: {non_mod_count}");
                                     if theme::term_rail_option(
                                         ui,
                                         palette,
-                                        prefix,
-                                        lbl,
-                                        active,
-                                        palette.player,
+                                        if !self.gh_only_mc_mods { "[×]" } else { "[ ]" },
+                                        &non_lbl,
+                                        !self.gh_only_mc_mods,
+                                        palette.ink_muted,
                                     )
                                     .clicked()
                                     {
-                                        self.environment = env;
+                                        self.gh_only_mc_mods = !self.gh_only_mc_mods;
                                     }
-                                }
-                                if self.environment != prev_env {
-                                    self.page = 0;
-                                    trigger_fetch = true;
-                                }
-
-                                ui.add_space(8.0);
-                                theme::term_divider(ui, palette);
-                                theme::section_header(ui, palette, "CATEGORIES", palette.meta);
-                                ui.add_space(4.0);
-                                for (slug, label) in CATALOG_CATEGORIES {
-                                    let active = self.selected_categories.contains(*slug);
-                                    let prefix = if active { "[×]" } else { "[ ]" };
+                                    let dis_lbl = format!("Show Disabled ({disabled_count})");
                                     if theme::term_rail_option(
                                         ui,
                                         palette,
-                                        prefix,
-                                        label,
-                                        active,
-                                        palette.focus,
+                                        if self.gh_show_disabled { "[×]" } else { "[ ]" },
+                                        &dis_lbl,
+                                        self.gh_show_disabled,
+                                        palette.warn,
                                     )
                                     .clicked()
                                     {
-                                        if active {
-                                            self.selected_categories.remove(*slug);
-                                        } else {
-                                            self.selected_categories.insert((*slug).to_string());
-                                        }
-                                        self.page = 0;
-                                        trigger_fetch = true;
+                                        self.gh_show_disabled = !self.gh_show_disabled;
                                     }
-                                }
+                                    let arch_lbl = format!("Show Archived ({archived_count})");
+                                    if theme::term_rail_option(
+                                        ui,
+                                        palette,
+                                        if self.gh_show_archived { "[×]" } else { "[ ]" },
+                                        &arch_lbl,
+                                        self.gh_show_archived,
+                                        palette.meta,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.gh_show_archived = !self.gh_show_archived;
+                                    }
 
-                                if self.loader_filter != LoaderFilter::Profile
-                                    || self.environment != ModrinthEnvironment::Any
-                                    || !self.selected_categories.is_empty()
-                                {
                                     ui.add_space(8.0);
-                                    if theme::term_button(
+                                    theme::term_divider(ui, palette);
+                                    theme::section_header(
                                         ui,
                                         palette,
-                                        "RESET FILTERS",
-                                        ButtonTone::Secondary,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.loader_filter = LoaderFilter::Profile;
-                                        self.environment = ModrinthEnvironment::Any;
-                                        self.selected_categories.clear();
+                                        "PROJECTS (ON / OFF)",
+                                        palette.focus,
+                                    );
+                                    ui.add_space(4.0);
+
+                                    if self.results.is_empty() && !self.loading {
+                                        ui.label(
+                                            RichText::new("No GitHub repos loaded.")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(palette.ink_muted),
+                                        );
+                                    }
+
+                                    for hit in &self.results {
+                                        let Some(repo) = hit.github_repo.as_deref() else {
+                                            continue;
+                                        };
+                                        let enabled = !settings.is_github_repo_disabled(repo);
+                                        let is_mod = hit.is_minecraft_mod.unwrap_or(false);
+                                        let is_inst = installed_map
+                                            .contains_key(&repo.to_ascii_lowercase());
+
+                                        ui.horizontal(|ui| {
+                                            let tog_lbl = if enabled { "ON " } else { "OFF" };
+                                            let tog_tone = if enabled {
+                                                ButtonTone::Focus
+                                            } else {
+                                                ButtonTone::Subtle
+                                            };
+                                            if theme::term_button(ui, palette, tog_lbl, tog_tone)
+                                                .clicked()
+                                            {
+                                                actions.push(ModsAction::ToggleGitHubRepo {
+                                                    repo: repo.to_string(),
+                                                    enabled: !enabled,
+                                                });
+                                            }
+                                            if is_mod {
+                                                theme::term_badge(
+                                                    ui,
+                                                    "MOD",
+                                                    palette.mr,
+                                                    palette.mr_bg,
+                                                );
+                                            } else {
+                                                theme::term_badge(
+                                                    ui,
+                                                    "APP",
+                                                    palette.ink_muted,
+                                                    palette.surface,
+                                                );
+                                            }
+                                            let name_txt = if is_inst {
+                                                format!("● {}", hit.title)
+                                            } else {
+                                                hit.title.clone()
+                                            };
+                                            let name_col = if !enabled {
+                                                palette.ink_muted
+                                            } else if is_mod {
+                                                palette.ink
+                                            } else {
+                                                palette.ink_dim
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(name_txt)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(name_col),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+
+                                    ui.add_space(8.0);
+                                    theme::term_divider(ui, palette);
+                                    theme::section_header(ui, palette, "ADD GITHUB REPO", palette.meta);
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.gh_add_repo_input)
+                                                .hint_text("owner/repo")
+                                                .font(egui::FontId::monospace(11.0))
+                                                .desired_width((ui.available_width() - 38.0).max(90.0)),
+                                        );
+                                        let enter = resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let add_clicked =
+                                            theme::term_button(ui, palette, "+", ButtonTone::GitHub)
+                                                .clicked();
+                                        if (add_clicked || enter)
+                                            && !self.gh_add_repo_input.trim().is_empty()
+                                        {
+                                            let raw = self.gh_add_repo_input.trim().to_string();
+                                            if let Some((o, r)) = parse_repo_spec(&raw) {
+                                                actions.push(ModsAction::AddGitHubRepo(format!(
+                                                    "{o}/{r}"
+                                                )));
+                                                self.gh_add_repo_input.clear();
+                                                trigger_fetch = true;
+                                            } else {
+                                                actions.push(ModsAction::Toast(
+                                                    ToastTone::Warn,
+                                                    format!(
+                                                        "Enter 'owner/repo' or a GitHub URL (got '{raw}')."
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    theme::section_header(ui, palette, "LOADER", palette.meta);
+                                    ui.add_space(4.0);
+                                    let prof_lbl = format!("Profile ({})", selected.mod_loader);
+                                    let prev_loader = self.loader_filter;
+                                    for (lf, lbl) in [
+                                        (LoaderFilter::Profile, prof_lbl.as_str()),
+                                        (LoaderFilter::Fabric, "Fabric"),
+                                        (LoaderFilter::NeoForge, "NeoForge"),
+                                        (LoaderFilter::Quilt, "Quilt"),
+                                        (LoaderFilter::Forge, "Forge"),
+                                        (LoaderFilter::Any, "Any Loader"),
+                                    ] {
+                                        let active = self.loader_filter == lf;
+                                        let prefix = if active { "[×]" } else { "[ ]" };
+                                        if theme::term_rail_option(
+                                            ui,
+                                            palette,
+                                            prefix,
+                                            lbl,
+                                            active,
+                                            palette.focus,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.loader_filter = lf;
+                                        }
+                                    }
+                                    if self.loader_filter != prev_loader {
                                         self.page = 0;
                                         trigger_fetch = true;
+                                    }
+
+                                    ui.add_space(8.0);
+                                    theme::term_divider(ui, palette);
+                                    theme::section_header(ui, palette, "ENVIRONMENT", palette.meta);
+                                    ui.add_space(4.0);
+                                    let prev_env = self.environment;
+                                    for (env, lbl) in [
+                                        (ModrinthEnvironment::Any, "Any"),
+                                        (ModrinthEnvironment::Client, "Client-side"),
+                                        (ModrinthEnvironment::Server, "Server-side"),
+                                    ] {
+                                        let active = self.environment == env;
+                                        let prefix = if active { "(●)" } else { "( )" };
+                                        if theme::term_rail_option(
+                                            ui,
+                                            palette,
+                                            prefix,
+                                            lbl,
+                                            active,
+                                            palette.player,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.environment = env;
+                                        }
+                                    }
+                                    if self.environment != prev_env {
+                                        self.page = 0;
+                                        trigger_fetch = true;
+                                    }
+
+                                    ui.add_space(8.0);
+                                    theme::term_divider(ui, palette);
+                                    theme::section_header(ui, palette, "CATEGORIES", palette.meta);
+                                    ui.add_space(4.0);
+                                    for (slug, label) in CATALOG_CATEGORIES {
+                                        let active = self.selected_categories.contains(*slug);
+                                        let prefix = if active { "[×]" } else { "[ ]" };
+                                        if theme::term_rail_option(
+                                            ui,
+                                            palette,
+                                            prefix,
+                                            label,
+                                            active,
+                                            palette.focus,
+                                        )
+                                        .clicked()
+                                        {
+                                            if active {
+                                                self.selected_categories.remove(*slug);
+                                            } else {
+                                                self.selected_categories.insert((*slug).to_string());
+                                            }
+                                            self.page = 0;
+                                            trigger_fetch = true;
+                                        }
+                                    }
+
+                                    if self.loader_filter != LoaderFilter::Profile
+                                        || self.environment != ModrinthEnvironment::Any
+                                        || !self.selected_categories.is_empty()
+                                    {
+                                        ui.add_space(8.0);
+                                        if theme::term_button(
+                                            ui,
+                                            palette,
+                                            "RESET FILTERS",
+                                            ButtonTone::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.loader_filter = LoaderFilter::Profile;
+                                            self.environment = ModrinthEnvironment::Any;
+                                            self.selected_categories.clear();
+                                            self.page = 0;
+                                            trigger_fetch = true;
+                                        }
                                     }
                                 }
                             });
@@ -1473,10 +1811,14 @@ impl ModsViewState {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let search_w = (ui.available_width() - 280.0).max(160.0);
-                            let hint = format!(
-                                "search {} across Modrinth & CurseForge...",
-                                self.content_kind.label().to_lowercase()
-                            );
+                            let hint = if is_gh_mode {
+                                "search GitHub projects or paste owner/repo...".to_string()
+                            } else {
+                                format!(
+                                    "search {} across Modrinth, CurseForge & GitHub...",
+                                    self.content_kind.label().to_lowercase()
+                                )
+                            };
                             let (_, cleared, enter) = theme::term_search_bar(
                                 ui,
                                 palette,
@@ -1544,25 +1886,95 @@ impl ModsViewState {
 
                     ui.add_space(6.0);
 
+                    // Filter results for GitHub view (MC mods only / disabled / archived)
+                    // and hide disabled GitHub repos in Unified search too.
+                    let visible_results: Vec<CatalogHit> = self
+                        .results
+                        .iter()
+                        .filter(|hit| {
+                            if let Some(repo) = hit.github_repo.as_deref() {
+                                let disabled = settings.is_github_repo_disabled(repo);
+                                if is_gh_mode {
+                                    if disabled && !self.gh_show_disabled {
+                                        return false;
+                                    }
+                                    if hit.is_archived && !self.gh_show_archived {
+                                        return false;
+                                    }
+                                    if self.gh_only_mc_mods
+                                        && hit.is_minecraft_mod == Some(false)
+                                    {
+                                        return false;
+                                    }
+                                } else if disabled {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect();
+
+                    // Collect outdated installed GitHub projects for "UPDATE ALL GH"
+                    let outdated_gh_hits: Vec<CatalogHit> = if is_gh_mode {
+                        visible_results
+                            .iter()
+                            .filter(|hit| {
+                                let Some(repo) = hit.github_repo.as_deref() else {
+                                    return false;
+                                };
+                                if settings.is_github_repo_disabled(repo)
+                                    || !hit.has_release_asset
+                                {
+                                    return false;
+                                }
+                                let Some(inst) = installed_map.get(&repo.to_ascii_lowercase())
+                                else {
+                                    return false;
+                                };
+                                hit.latest_version.as_deref().is_some_and(|latest| {
+                                    !latest.eq_ignore_ascii_case(&inst.version_number)
+                                        && !latest.eq_ignore_ascii_case(&inst.version_id)
+                                })
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut update_all_gh_clicked = false;
+
                     // Count + target info bar
                     ui.horizontal(|ui| {
                         let loader_desc = match self.effective_loader(selected) {
                             Some(l) => l.to_string(),
                             None => "ANY LOADER".to_string(),
                         };
+                        let count_text = if is_gh_mode {
+                            format!(
+                                "SHOWING {} OF {} GITHUB PROJECTS · MC {} + {}",
+                                visible_results.len(),
+                                self.results.len(),
+                                selected.mc_version,
+                                loader_desc.to_uppercase(),
+                            )
+                        } else {
+                            format!(
+                                "SHOWING {} OF {} {} · MC {} + {}",
+                                visible_results.len(),
+                                format_count(self.total_hits),
+                                self.content_kind.label().to_uppercase(),
+                                selected.mc_version,
+                                loader_desc.to_uppercase(),
+                            )
+                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "SHOWING {} OF {} {} · MC {} + {}",
-                                    self.results.len(),
-                                    format_count(self.total_hits),
-                                    self.content_kind.label().to_uppercase(),
-                                    selected.mc_version,
-                                    loader_desc.to_uppercase(),
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.ink_muted),
+                                RichText::new(count_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_muted),
                             )
                             .truncate(),
                         );
@@ -1570,42 +1982,76 @@ impl ModsViewState {
                             ui.spinner();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("DEDUPLICATED MR + CF")
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(palette.focus),
-                            );
+                            if is_gh_mode && !outdated_gh_hits.is_empty() {
+                                let lbl = format!("[↑] UPDATE ALL GH ({})", outdated_gh_hits.len());
+                                if theme::term_button(ui, palette, &lbl, ButtonTone::Warn).clicked()
+                                {
+                                    update_all_gh_clicked = true;
+                                }
+                            } else if is_gh_mode {
+                                ui.label(
+                                    RichText::new("AUTO-DETECTS MC MODS · SAFE UPGRADES")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.mr),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("DEDUPLICATED MR + CF + GH")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.focus),
+                                );
+                            }
                         });
                     });
 
                     ui.add_space(6.0);
 
-                    let installed_ids =
-                        installed_project_ids_for_kind(paths, &selected.id, self.content_kind);
                     let mut detail_to_open: Option<CatalogHit> = None;
                     let mut install_target: Option<(CatalogHit, ContentSource)> = None;
                     let mut load_more = false;
 
                     let scroll_out = egui::ScrollArea::vertical().show(ui, |ui| {
-                        for hit in &self.results {
-                            let is_installed = hit
+                        for hit in &visible_results {
+                            let installed_meta = hit
                                 .modrinth_id
                                 .as_ref()
-                                .is_some_and(|id| installed_ids.contains(id))
-                                || hit
-                                    .curseforge_id
-                                    .is_some_and(|id| installed_ids.contains(&id.to_string()))
-                                || hit
-                                    .github_repo
-                                    .as_ref()
-                                    .is_some_and(|repo| installed_ids.contains(repo));
+                                .and_then(|id| installed_map.get(&id.to_ascii_lowercase()))
+                                .or_else(|| {
+                                    hit.curseforge_id.and_then(|id| {
+                                        installed_map.get(&id.to_string().to_ascii_lowercase())
+                                    })
+                                })
+                                .or_else(|| {
+                                    hit.github_repo.as_ref().and_then(|repo| {
+                                        installed_map.get(&repo.to_ascii_lowercase())
+                                    })
+                                });
+                            let is_installed = installed_meta.is_some();
+                            let gh_has_update = hit.github_repo.is_some()
+                                && hit.has_release_asset
+                                && installed_meta.is_some_and(|inst| {
+                                    hit.latest_version.as_deref().is_some_and(|latest| {
+                                        !latest.eq_ignore_ascii_case(&inst.version_number)
+                                            && !latest.eq_ignore_ascii_case(&inst.version_id)
+                                    })
+                                });
+                            let gh_disabled = hit
+                                .github_repo
+                                .as_deref()
+                                .is_some_and(|r| settings.is_github_repo_disabled(r));
+                            let is_non_mod = hit.is_minecraft_mod == Some(false);
 
                             theme::term_row(ui, palette, |ui| {
                                 let card_w = ui.available_width();
                                 ui.set_width(card_w);
                                 let icon_w = 48.0_f32;
-                                let right_w = 228.0_f32;
+                                let right_w = if hit.github_repo.is_some() {
+                                    268.0_f32
+                                } else {
+                                    228.0_f32
+                                };
                                 let mid_w = (card_w - icon_w - right_w - 22.0).max(150.0);
 
                                 ui.horizontal_top(|ui| {
@@ -1614,8 +2060,10 @@ impl ModsViewState {
                                         palette.mr
                                     } else if hit.sources.contains(&ContentSource::CurseForge) {
                                         palette.cf
+                                    } else if hit.is_minecraft_mod == Some(true) {
+                                        palette.mr
                                     } else {
-                                        palette.meta
+                                        palette.ink_muted
                                     };
                                     self.render_icon(ui, palette, &icon_key, &hit.title, accent, icon_w);
                                     ui.add_space(6.0);
@@ -1626,16 +2074,20 @@ impl ModsViewState {
                                         |ui| {
                                             ui.set_width(mid_w);
                                             ui.horizontal_wrapped(|ui| {
-                                                if ui
-                                                    .link(
-                                                        RichText::new(&hit.title)
-                                                            .monospace()
-                                                            .size(14.0)
-                                                            .strong()
-                                                            .color(palette.ink),
-                                                    )
-                                                    .clicked()
-                                                {
+                                                let title_col = if gh_disabled || is_non_mod {
+                                                    palette.ink_muted
+                                                } else {
+                                                    palette.ink
+                                                };
+                                                let mut title_rt = RichText::new(&hit.title)
+                                                    .monospace()
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(title_col);
+                                                if gh_disabled {
+                                                    title_rt = title_rt.strikethrough();
+                                                }
+                                                if ui.link(title_rt).clicked() {
                                                     detail_to_open = Some(hit.clone());
                                                 }
                                                 if !hit.author.is_empty() {
@@ -1674,12 +2126,84 @@ impl ModsViewState {
                                                         }
                                                     }
                                                 }
-                                                if is_installed {
+                                                if let Some(is_mod) = hit.is_minecraft_mod {
+                                                    if is_mod {
+                                                        theme::term_badge(
+                                                            ui,
+                                                            "MC MOD",
+                                                            palette.mr,
+                                                            palette.mr_bg,
+                                                        );
+                                                    } else {
+                                                        theme::term_badge_bordered(
+                                                            ui,
+                                                            "NON-MOD",
+                                                            palette.ink_muted,
+                                                            Color32::TRANSPARENT,
+                                                            palette.border_hi,
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(lang) = &hit.repo_language {
+                                                    theme::term_badge_bordered(
+                                                        ui,
+                                                        lang,
+                                                        palette.ink_dim,
+                                                        Color32::TRANSPARENT,
+                                                        palette.border,
+                                                    );
+                                                }
+                                                if hit.is_archived {
                                                     theme::term_badge(
                                                         ui,
-                                                        "INSTALLED",
+                                                        "ARCHIVED",
+                                                        palette.warn,
+                                                        palette.warn_bg,
+                                                    );
+                                                }
+                                                if hit.github_repo.is_some()
+                                                    && !hit.has_release_asset
+                                                {
+                                                    theme::term_badge_bordered(
+                                                        ui,
+                                                        "NO JAR",
+                                                        palette.ink_muted,
+                                                        Color32::TRANSPARENT,
+                                                        palette.border,
+                                                    );
+                                                }
+                                                if gh_has_update {
+                                                    let cur = installed_meta
+                                                        .map(|m| m.version_number.as_str())
+                                                        .unwrap_or("?");
+                                                    let lat = hit
+                                                        .latest_version
+                                                        .as_deref()
+                                                        .unwrap_or("latest");
+                                                    theme::term_badge(
+                                                        ui,
+                                                        &format!("{cur} -> {lat}"),
+                                                        palette.warn,
+                                                        palette.warn_bg,
+                                                    );
+                                                } else if is_installed {
+                                                    let ver_tag = installed_meta
+                                                        .map(|m| {
+                                                            format!("INSTALLED · {}", m.version_number)
+                                                        })
+                                                        .unwrap_or_else(|| "INSTALLED".to_string());
+                                                    theme::term_badge(
+                                                        ui,
+                                                        &ver_tag,
                                                         palette.focus,
                                                         palette.focus_bg,
+                                                    );
+                                                } else if let Some(lat) = &hit.latest_version {
+                                                    theme::term_badge(
+                                                        ui,
+                                                        &format!("LATEST {lat}"),
+                                                        palette.meta,
+                                                        palette.meta_bg,
                                                     );
                                                 }
                                             });
@@ -1689,7 +2213,11 @@ impl ModsViewState {
                                                     RichText::new(&hit.description)
                                                         .monospace()
                                                         .size(11.5)
-                                                        .color(palette.ink_dim),
+                                                        .color(if is_non_mod || gh_disabled {
+                                                            palette.ink_muted
+                                                        } else {
+                                                            palette.ink_dim
+                                                        }),
                                                 )
                                                 .wrap(),
                                             );
@@ -1769,21 +2297,24 @@ impl ModsViewState {
                                                         );
                                                         let busy =
                                                             self.installing_keys.contains(&ikey);
-                                                        let lbl = if busy {
-                                                            "..."
-                                                        } else if hit.kind == ContentKind::Modpack
-                                                        {
-                                                            "[+] GH PACK"
+                                                        let (lbl, tone) = if busy {
+                                                            ("...", ButtonTone::Warn)
+                                                        } else if gh_has_update {
+                                                            ("[↑] UPDATE", ButtonTone::Warn)
+                                                        } else if is_installed {
+                                                            ("[↻] REINSTALL", ButtonTone::Secondary)
+                                                        } else if hit.kind == ContentKind::Modpack {
+                                                            ("[+] GH PACK", ButtonTone::GitHub)
                                                         } else {
-                                                            "[↓] GH INSTALL"
+                                                            ("[↓] GH INSTALL", ButtonTone::GitHub)
                                                         };
+                                                        let can_install = !busy
+                                                            && (hit.has_release_asset
+                                                                || hit.latest_version.is_none());
                                                         if ui
-                                                            .add_enabled_ui(!busy, |ui| {
+                                                            .add_enabled_ui(can_install, |ui| {
                                                                 theme::term_button(
-                                                                    ui,
-                                                                    palette,
-                                                                    lbl,
-                                                                    ButtonTone::GitHub,
+                                                                    ui, palette, lbl, tone,
                                                                 )
                                                             })
                                                             .inner
@@ -1793,6 +2324,33 @@ impl ModsViewState {
                                                                 hit.clone(),
                                                                 ContentSource::GitHub,
                                                             ));
+                                                        }
+
+                                                        if let Some(repo) =
+                                                            hit.github_repo.as_deref()
+                                                        {
+                                                            let t_lbl = if gh_disabled {
+                                                                "OFF"
+                                                            } else {
+                                                                "ON"
+                                                            };
+                                                            let t_tone = if gh_disabled {
+                                                                ButtonTone::Subtle
+                                                            } else {
+                                                                ButtonTone::Focus
+                                                            };
+                                                            if theme::term_button(
+                                                                ui, palette, t_lbl, t_tone,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                actions.push(
+                                                                    ModsAction::ToggleGitHubRepo {
+                                                                        repo: repo.to_string(),
+                                                                        enabled: gh_disabled,
+                                                                    },
+                                                                );
+                                                            }
                                                         }
                                                     }
                                                     if has_cf {
@@ -1890,6 +2448,19 @@ impl ModsViewState {
                                         },
                                     );
                                 });
+
+                                // Inline download / update progress bar right inside the project card
+                                let active_prog = hit
+                                    .sources
+                                    .iter()
+                                    .find_map(|s| {
+                                        let k = hit_install_key(hit, *s);
+                                        self.install_progress.get(&k)
+                                    });
+                                if let Some(prog) = active_prog {
+                                    ui.add_space(6.0);
+                                    render_inline_progress(ui, palette, prog);
+                                }
                             });
                             ui.add_space(5.0);
                         }
@@ -1926,6 +2497,21 @@ impl ModsViewState {
 
                     if let Some(hit) = detail_to_open {
                         self.open_project_detail(rt, ctx, settings, &hit, selected);
+                    }
+                    if update_all_gh_clicked {
+                        for hit in outdated_gh_hits {
+                            self.install_from_hit(
+                                rt,
+                                ctx,
+                                paths,
+                                profiles,
+                                settings,
+                                selected,
+                                &hit,
+                                ContentSource::GitHub,
+                                actions,
+                            );
+                        }
                     }
                     if let Some((hit, src)) = install_target {
                         self.install_from_hit(
@@ -2002,18 +2588,23 @@ impl ModsViewState {
         });
         ui.add_space(8.0);
 
-        let installed_ids = installed_project_ids_for_kind(paths, &selected.id, detail.kind);
-        let is_installed = detail
+        let installed_map = installed_content_map_for_kind(paths, &selected.id, detail.kind);
+        let installed_meta = detail
             .modrinth_id
             .as_ref()
-            .is_some_and(|id| installed_ids.contains(id))
-            || detail
-                .curseforge_id
-                .is_some_and(|id| installed_ids.contains(&id.to_string()))
-            || detail
-                .github_repo
-                .as_ref()
-                .is_some_and(|repo| installed_ids.contains(repo));
+            .and_then(|id| installed_map.get(&id.to_ascii_lowercase()))
+            .or_else(|| {
+                detail
+                    .curseforge_id
+                    .and_then(|id| installed_map.get(&id.to_string().to_ascii_lowercase()))
+            })
+            .or_else(|| {
+                detail
+                    .github_repo
+                    .as_ref()
+                    .and_then(|repo| installed_map.get(&repo.to_ascii_lowercase()))
+            });
+        let is_installed = installed_meta.is_some();
 
         // Hero Header
         let mut version_to_install: Option<CatalogVersion> = None;
@@ -2142,15 +2733,66 @@ impl ModsViewState {
                                 version_to_install = Some(latest_cf.clone());
                             }
                         }
+                        if let Some(latest_gh) = self.gh_versions.first() {
+                            let key = format!("ver_{}_{}", latest_gh.source, latest_gh.id);
+                            let busy = self.installing_keys.contains(&key);
+                            let has_update = installed_meta.is_some_and(|m| {
+                                !latest_gh.version_number.eq_ignore_ascii_case(&m.version_number)
+                                    && !latest_gh.id.eq_ignore_ascii_case(&m.version_id)
+                            });
+                            let (lbl, tone) = if busy {
+                                ("UPDATING GH...".to_string(), ButtonTone::Warn)
+                            } else if has_update {
+                                (
+                                    format!("[↑] UPDATE GH ({})", latest_gh.version_number),
+                                    ButtonTone::Warn,
+                                )
+                            } else if detail.kind == ContentKind::Modpack {
+                                (
+                                    format!("[+] PACK GH ({})", latest_gh.version_number),
+                                    ButtonTone::GitHub,
+                                )
+                            } else {
+                                (
+                                    format!("[↓] INSTALL GH ({})", latest_gh.version_number),
+                                    ButtonTone::GitHub,
+                                )
+                            };
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    theme::term_button(ui, palette, &lbl, tone)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                version_to_install = Some(latest_gh.clone());
+                            }
+                        }
                     },
                 );
             });
+
+            // Show inline download progress bar in the project detail hero if installing/updating
+            let detail_prog = self
+                .gh_versions
+                .iter()
+                .chain(self.mr_versions.iter())
+                .chain(self.cf_versions.iter())
+                .find_map(|v| {
+                    let k = format!("ver_{}_{}", v.source, v.id);
+                    self.install_progress.get(&k)
+                });
+            if let Some(prog) = detail_prog {
+                ui.add_space(6.0);
+                render_inline_progress(ui, palette, prog);
+            }
         });
 
         ui.add_space(8.0);
 
         // Detail sub-tabs
-        let total_vers = self.mr_versions.len() + self.cf_versions.len();
+        let total_vers =
+            self.mr_versions.len() + self.cf_versions.len() + self.gh_versions.len();
         let vers_lbl = format!("VERSIONS & CHANGELOG ({total_vers})");
         ui.horizontal(|ui| {
             if theme::term_tab(
@@ -2737,20 +3379,76 @@ fn hit_install_key(hit: &CatalogHit, source: ContentSource) -> String {
     }
 }
 
-fn installed_project_ids_for_kind(
+fn installed_content_map_for_kind(
     paths: &AppPaths,
     profile_id: &str,
     kind: ContentKind,
-) -> HashSet<String> {
-    let mut ids = HashSet::new();
+) -> HashMap<String, InstalledContentMeta> {
+    let mut map = HashMap::new();
     if let Ok(items) = list_installed_content(paths, profile_id, kind) {
         for item in items {
             if let Some(meta) = item.meta {
-                ids.insert(meta.project_id);
+                map.insert(meta.project_id.to_ascii_lowercase(), meta);
             }
         }
     }
-    ids
+    map
+}
+
+fn format_bytes_short(b: u64) -> String {
+    if b >= 1_048_576 {
+        format!("{:.1} MB", b as f64 / 1_048_576.0)
+    } else if b >= 1024 {
+        format!("{:.0} KB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn format_download_progress(prog: &DownloadProgress) -> String {
+    match prog.total_bytes {
+        Some(total) if total > 0 => format!(
+            "{} ({} / {})",
+            prog.stage,
+            format_bytes_short(prog.downloaded_bytes),
+            format_bytes_short(total),
+        ),
+        _ if prog.downloaded_bytes > 0 => {
+            format!("{} ({})", prog.stage, format_bytes_short(prog.downloaded_bytes))
+        }
+        _ => prog.stage.clone(),
+    }
+}
+
+fn render_inline_progress(ui: &mut egui::Ui, palette: &Palette, prog: &DownloadProgress) {
+    ui.horizontal(|ui| {
+        let frac = prog.fraction().unwrap_or_else(|| {
+            // Smooth animated indeterminate progress when total size is unknown
+            let t = ui.input(|i| i.time) as f32;
+            0.15 + 0.7 * ((t * 1.4).sin().abs())
+        });
+        theme::term_progress_bar(ui, palette, frac, 150.0);
+        if let Some(f) = prog.fraction() {
+            ui.label(
+                RichText::new(format!("{:.0}%", (f.clamp(0.0, 1.0)) * 100.0))
+                    .monospace()
+                    .size(11.0)
+                    .strong()
+                    .color(palette.focus),
+            );
+        } else {
+            ui.spinner();
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(format_download_progress(prog))
+                    .monospace()
+                    .size(11.0)
+                    .color(palette.ink_dim),
+            )
+            .truncate(),
+        );
+    });
 }
 
 fn icon_cache_path(paths: &AppPaths, url: &str) -> PathBuf {

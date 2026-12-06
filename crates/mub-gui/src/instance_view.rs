@@ -5,10 +5,10 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, Margin, RichText};
 use mub_core::{
     AccountStore, AppPaths, CatalogClient, ContentKind, ContentSource, ContentUpdateInfo,
-    InstanceManager, InstanceState, InstanceStatus, JavaInstallation, LauncherSettings, ModLoader,
-    Profile, ProfileKind, ProfileStore, export_mrpack, list_installed_content, list_saved_worlds,
-    open_in_file_manager, remove_installed_content, sync_content_to_profiles,
-    toggle_installed_content,
+    DownloadProgress, InstanceManager, InstanceState, InstanceStatus, JavaInstallation,
+    LauncherSettings, ModLoader, Profile, ProfileKind, ProfileStore, export_mrpack,
+    list_installed_content, list_saved_worlds, open_in_file_manager, remove_installed_content,
+    sync_content_to_profiles, toggle_installed_content,
 };
 use tokio::sync::mpsc;
 
@@ -63,6 +63,12 @@ enum InstBgEvent {
         kind: ContentKind,
         old_filename: String,
         new_filename: String,
+    },
+    UpdateProgress {
+        kind: ContentKind,
+        filename: String,
+        progress: DownloadProgress,
+        batch_index: Option<(usize, usize)>,
     },
     AllUpdated {
         profile_id: String,
@@ -148,6 +154,7 @@ pub struct InstanceDetailState {
     // Content update tracking for current profile
     checking_updates: bool,
     updating_items: HashSet<(ContentKind, String)>,
+    update_progress: HashMap<(ContentKind, String), DownloadProgress>,
     updates: HashMap<(ContentKind, String), ContentUpdateInfo>,
 
     // Settings editor draft & 2-step delete
@@ -174,6 +181,7 @@ impl InstanceDetailState {
             export_summary: String::new(),
             checking_updates: false,
             updating_items: HashSet::new(),
+            update_progress: HashMap::new(),
             updates: HashMap::new(),
             draft: None,
             confirm_delete: false,
@@ -197,6 +205,7 @@ impl InstanceDetailState {
         self.export_summary.clear();
         self.updates.clear();
         self.updating_items.clear();
+        self.update_progress.clear();
         self.checking_updates = false;
         self.draft = Some(SettingsDraft::from_profile(profile));
     }
@@ -222,12 +231,33 @@ impl InstanceDetailState {
                         actions.push(InstanceAction::Toast(
                             tone,
                             if count > 0 {
-                                format!("Found {count} content update(s) via MR/CF hashes.")
+                                format!("Found {count} content update(s) via MR/CF/GH.")
                             } else {
                                 "All installed content is up to date.".to_string()
                             },
                         ));
                     }
+                }
+                InstBgEvent::UpdateProgress {
+                    kind,
+                    filename,
+                    progress,
+                    batch_index,
+                } => {
+                    let frac = match batch_index {
+                        Some((idx, total)) if total > 0 => {
+                            let item_f = progress.fraction().unwrap_or(0.5);
+                            ((idx as f32 + item_f) / total as f32).clamp(0.0, 1.0)
+                        }
+                        _ => progress.fraction().unwrap_or(0.35),
+                    };
+                    let prefix = match batch_index {
+                        Some((idx, total)) => format!("[{}/{}] ", idx + 1, total),
+                        None => String::new(),
+                    };
+                    let msg = format!("{prefix}{}", format_dl_progress(&progress));
+                    self.update_progress.insert((kind, filename), progress);
+                    actions.push(InstanceAction::TaskProgress(Some((frac, msg))));
                 }
                 InstBgEvent::SingleUpdated {
                     profile_id,
@@ -236,7 +266,10 @@ impl InstanceDetailState {
                     new_filename,
                 } => {
                     self.updating_items.remove(&(kind, old_filename.clone()));
-                    actions.push(InstanceAction::TaskProgress(None));
+                    self.update_progress.remove(&(kind, old_filename.clone()));
+                    if self.updating_items.is_empty() {
+                        actions.push(InstanceAction::TaskProgress(None));
+                    }
                     if profile_id == self.profile_id {
                         self.updates.remove(&(kind, old_filename));
                         actions.push(InstanceAction::UpdateCountChanged {
@@ -251,6 +284,7 @@ impl InstanceDetailState {
                 }
                 InstBgEvent::AllUpdated { profile_id, count } => {
                     self.updating_items.clear();
+                    self.update_progress.clear();
                     actions.push(InstanceAction::TaskProgress(None));
                     if profile_id == self.profile_id {
                         self.updates.clear();
@@ -267,6 +301,7 @@ impl InstanceDetailState {
                 InstBgEvent::Error(e) => {
                     self.checking_updates = false;
                     self.updating_items.clear();
+                    self.update_progress.clear();
                     actions.push(InstanceAction::TaskProgress(None));
                     actions.push(InstanceAction::Toast(ToastTone::Danger, e));
                 }
@@ -354,9 +389,18 @@ impl InstanceDetailState {
         if self.updating_items.contains(&key) {
             return;
         }
-        self.updating_items.insert(key);
+        self.updating_items.insert(key.clone());
+        self.update_progress.insert(
+            key,
+            DownloadProgress {
+                filename: update.filename.clone(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                stage: format!("Starting update for {}...", update.filename),
+            },
+        );
         actions.push(InstanceAction::TaskProgress(Some((
-            0.5,
+            0.05,
             format!("Updating {}...", update.filename),
         ))));
         let catalog = CatalogClient::with_github(
@@ -374,8 +418,39 @@ impl InstanceDetailState {
         rt.spawn(async move {
             let kind = update.kind;
             let old_filename = update.filename.clone();
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let fname_prog = old_filename.clone();
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(200))
+                .unwrap_or_else(std::time::Instant::now);
             match catalog
-                .update_content_item(&paths, &pid, &update, Some(&mc), Some(&loader))
+                .update_content_item_progress(
+                    &paths,
+                    &pid,
+                    &update,
+                    Some(&mc),
+                    Some(&loader),
+                    |prog| {
+                        let done = prog
+                            .total_bytes
+                            .is_some_and(|t| t > 0 && prog.downloaded_bytes >= t);
+                        let is_stage_change = !prog.stage.starts_with("Downloading ");
+                        if done
+                            || is_stage_change
+                            || last_emit.elapsed() >= std::time::Duration::from_millis(60)
+                        {
+                            last_emit = std::time::Instant::now();
+                            let _ = tx_prog.send(InstBgEvent::UpdateProgress {
+                                kind,
+                                filename: fname_prog.clone(),
+                                progress: prog,
+                                batch_index: None,
+                            });
+                            ctx_prog.request_repaint();
+                        }
+                    },
+                )
                 .await
             {
                 Ok(new_filename) => {
@@ -428,8 +503,40 @@ impl InstanceDetailState {
         let ctx = ctx.clone();
 
         rt.spawn(async move {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(200))
+                .unwrap_or_else(std::time::Instant::now);
             match catalog
-                .update_all_content(&paths, &pid, &list, Some(&mc), Some(&loader))
+                .update_all_content_progress(
+                    &paths,
+                    &pid,
+                    &list,
+                    Some(&mc),
+                    Some(&loader),
+                    |idx, total, prog| {
+                        let done = prog
+                            .total_bytes
+                            .is_some_and(|t| t > 0 && prog.downloaded_bytes >= t);
+                        let is_stage_change = !prog.stage.starts_with("Downloading ");
+                        if done
+                            || is_stage_change
+                            || last_emit.elapsed() >= std::time::Duration::from_millis(60)
+                        {
+                            last_emit = std::time::Instant::now();
+                            if let Some(u) = list.get(idx) {
+                                let _ = tx_prog.send(InstBgEvent::UpdateProgress {
+                                    kind: u.kind,
+                                    filename: u.filename.clone(),
+                                    progress: prog,
+                                    batch_index: Some((idx, total)),
+                                });
+                                ctx_prog.request_repaint();
+                            }
+                        }
+                    },
+                )
                 .await
             {
                 Ok(updated) => {
@@ -1224,6 +1331,39 @@ impl InstanceDetailState {
                             });
                         });
                     });
+
+                    if let Some(prog) =
+                        self.update_progress.get(&(item.kind, item.filename.clone()))
+                    {
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            let frac = prog.fraction().unwrap_or_else(|| {
+                                let t = ui.input(|i| i.time) as f32;
+                                0.15 + 0.7 * ((t * 1.4).sin().abs())
+                            });
+                            theme::term_progress_bar(ui, palette, frac, 150.0);
+                            if let Some(f) = prog.fraction() {
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", (f.clamp(0.0, 1.0)) * 100.0))
+                                        .monospace()
+                                        .size(11.0)
+                                        .strong()
+                                        .color(palette.focus),
+                                );
+                            } else {
+                                ui.spinner();
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format_dl_progress(prog))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.ink_dim),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
                 });
                 ui.add_space(4.0);
             }
@@ -2027,4 +2167,19 @@ pub fn render_blinking_cursor(ui: &mut egui::Ui, palette: &Palette) {
                 .rect_filled(rect, egui::CornerRadius::ZERO, palette.focus);
         }
     });
+}
+
+fn format_dl_progress(prog: &DownloadProgress) -> String {
+    match prog.total_bytes {
+        Some(total) if total > 0 => format!(
+            "{} ({} / {})",
+            prog.stage,
+            format_bytes(prog.downloaded_bytes),
+            format_bytes(total),
+        ),
+        _ if prog.downloaded_bytes > 0 => {
+            format!("{} ({})", prog.stage, format_bytes(prog.downloaded_bytes))
+        }
+        _ => prog.stage.clone(),
+    }
 }

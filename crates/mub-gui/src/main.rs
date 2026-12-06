@@ -2941,6 +2941,30 @@ impl MubApp {
                     let _ = self.profiles.save(&self.paths.profiles_file());
                     self.target_profile_id = Some(pid);
                 }
+                ModsAction::ToggleGitHubRepo { repo, enabled } => {
+                    self.settings.set_github_repo_enabled(&repo, enabled);
+                    let _ = self.settings.save(&self.paths.settings_file());
+                    self.push_toast(
+                        ToastTone::Meta,
+                        format!(
+                            "{} GitHub project '{repo}'.",
+                            if enabled { "Enabled" } else { "Disabled" }
+                        ),
+                    );
+                }
+                ModsAction::AddGitHubRepo(repo) => {
+                    if self.settings.add_github_mod_repo(&repo) {
+                        let _ = self.settings.save(&self.paths.settings_file());
+                        self.push_toast(ToastTone::Meta, format!("Added GitHub repo '{repo}'."));
+                    } else {
+                        self.settings.set_github_repo_enabled(&repo, true);
+                        let _ = self.settings.save(&self.paths.settings_file());
+                        self.push_toast(
+                            ToastTone::Focus,
+                            format!("GitHub repo '{repo}' is already in your list (enabled)."),
+                        );
+                    }
+                }
                 ModsAction::Toast(tone, msg) => {
                     self.push_toast(tone, msg);
                 }

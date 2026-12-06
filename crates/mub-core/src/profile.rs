@@ -259,6 +259,9 @@ pub struct LauncherSettings {
     pub github_update_token: String,
     #[serde(default)]
     pub github_mod_repos: Vec<String>,
+    /// GitHub repos ("owner/repo", case-insensitive) turned off in the GitHub installer list.
+    #[serde(default)]
+    pub github_disabled_repos: Vec<String>,
     #[serde(default)]
     pub replay_auto_splice: bool,
     #[serde(default)]
@@ -278,6 +281,7 @@ impl Default for LauncherSettings {
             curseforge_api_key: String::new(),
             github_update_token: String::new(),
             github_mod_repos: Vec::new(),
+            github_disabled_repos: Vec::new(),
             replay_auto_splice: false,
             replay_default_target: None,
             replay_external_targets: Vec::new(),
@@ -326,5 +330,42 @@ impl LauncherSettings {
             .or_else(|| std::env::var("GITHUB_TOKEN").ok())
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
+    }
+
+    pub fn is_github_repo_disabled(&self, full_name: &str) -> bool {
+        let needle = full_name.trim();
+        self.github_disabled_repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(needle))
+    }
+
+    pub fn set_github_repo_enabled(&mut self, full_name: &str, enabled: bool) {
+        let needle = full_name.trim();
+        if needle.is_empty() {
+            return;
+        }
+        if enabled {
+            self.github_disabled_repos
+                .retain(|r| !r.eq_ignore_ascii_case(needle));
+        } else if !self.is_github_repo_disabled(needle) {
+            self.github_disabled_repos.push(needle.to_string());
+        }
+    }
+
+    pub fn add_github_mod_repo(&mut self, full_name: &str) -> bool {
+        let needle = full_name.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        if self
+            .github_mod_repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(needle))
+        {
+            return false;
+        }
+        self.github_mod_repos.push(needle.to_string());
+        self.set_github_repo_enabled(needle, true);
+        true
     }
 }

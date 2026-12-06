@@ -20,9 +20,9 @@ pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAut
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
     CatalogSearchResponse, CatalogSort, CatalogVersion, ContentKind, ContentSource,
-    ContentUpdateInfo, InstalledContentItem, InstalledContentMeta, SourceFilter, WorldInfo,
-    list_installed_content, list_saved_worlds, remove_installed_content, sync_content_to_profiles,
-    toggle_installed_content,
+    ContentUpdateInfo, DownloadProgress, InstalledContentItem, InstalledContentMeta, SourceFilter,
+    WorldInfo, list_installed_content, list_saved_worlds, remove_installed_content,
+    sync_content_to_profiles, toggle_installed_content,
 };
 pub use collection::{BotCollection, BotCollectionStore};
 pub use curseforge::{
@@ -34,6 +34,7 @@ pub use curseforge::{
 pub use error::{MubError, Result};
 pub use github::{
     DEFAULT_GITHUB_OWNER, FEATURED_GITHUB_REPOS, GhAsset, GhRelease, GhRepo, GitHubClient,
+    classify_minecraft_mod_repo, parse_repo_spec,
 };
 pub use java::{
     JavaInstallation, adoptium_download_major, adoptium_jre_url, detect_java_installations,
@@ -148,9 +149,19 @@ mod tests {
             loaded_settings.effective_curseforge_api_key().as_deref(),
             Some("my-cf-key")
         );
+        assert!(!loaded_settings.is_github_repo_disabled("GermanCGArtist/Stage"));
+        loaded_settings.set_github_repo_enabled("GermanCGArtist/Stage", false);
+        assert!(loaded_settings.is_github_repo_disabled("germancgartist/stage"));
+        loaded_settings.add_github_mod_repo("GermanCGArtist/Neurath");
+        assert!(!loaded_settings.is_github_repo_disabled("GermanCGArtist/Neurath"));
         loaded_settings.save(&paths.settings_file()).unwrap();
         let reloaded_settings = LauncherSettings::load(&paths.settings_file()).unwrap();
         assert_eq!(reloaded_settings.theme_palette, "tokyo_night");
+        assert!(reloaded_settings.is_github_repo_disabled("GermanCGArtist/Stage"));
+        assert!(reloaded_settings
+            .github_mod_repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("GermanCGArtist/Neurath")));
 
         // Legacy profiles.json without group, playtime_secs, source_pack
         let legacy_profiles_json = r#"{
