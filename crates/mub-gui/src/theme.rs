@@ -1172,90 +1172,30 @@ pub fn term_progress_bar(ui: &mut egui::Ui, palette: &Palette, frac: f32, width:
     }
 }
 
-/// Multi-color 10x10 pixel emblem: focus top/left corner frame, warm-sand crown,
-/// surface body, cyan left eye + orchid right eye.
-pub fn paint_pixel_emblem(ui: &mut egui::Ui, palette: &Palette, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let p = ui.painter();
-    let cell = size / 10.0;
-    let px = |gx: u8, gy: u8, gw: u8, gh: u8, col: Color32| {
-        let r = Rect::from_min_max(
-            Pos2::new(rect.left() + gx as f32 * cell, rect.top() + gy as f32 * cell),
-            Pos2::new(
-                rect.left() + (gx + gw) as f32 * cell,
-                rect.top() + (gy + gh) as f32 * cell,
-            ),
+/// Draw the application logo in the title area.
+pub fn paint_pixel_emblem(ui: &mut egui::Ui, _palette: &Palette, size: f32) {
+    let id = Id::new("application-logo");
+    let existing = ui.ctx().data(|data| data.get_temp::<TextureHandle>(id));
+    let texture = existing.unwrap_or_else(|| {
+        let icon = build_window_icon();
+        let image = ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
         );
-        p.rect_filled(r, CornerRadius::ZERO, col);
-    };
-
-    // Background
-    p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
-    // Outer frame (top/left focus, bottom/right border_hi)
-    px(0, 0, 10, 1, palette.focus);
-    px(0, 0, 1, 10, palette.focus);
-    px(0, 9, 10, 1, palette.border_hi);
-    px(9, 0, 1, 10, palette.border_hi);
-    // Warm sand crown + surface cube body
-    px(2, 2, 6, 2, palette.meta);
-    px(2, 4, 6, 4, palette.surface);
-    // Twin dual-tone eyes: Cyan (Player) + Orchid (Bot) + muted mouth bar
-    px(3, 5, 1, 1, palette.player);
-    px(6, 5, 1, 1, palette.bot);
-    px(3, 7, 4, 1, palette.ink_muted);
+        let texture = ui
+            .ctx()
+            .load_texture("application-logo", image, TextureOptions::LINEAR);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, texture.clone()));
+        texture
+    });
+    ui.image((texture.id(), Vec2::splat(size)));
 }
 
-/// Crisp 64x64 pixel-art window/taskbar icon matching the multi-color pixel emblem.
+/// The application mark used in the title area and for the native window.
 pub fn build_window_icon() -> IconData {
-    const N: usize = 64;
-    let p = Palette::for_preset(ThemePreset::SynthTerminal);
-    let mut rgba_buf = vec![0u8; N * N * 4];
-
-    // Map 10x10 pixel grid cleanly into 60x60 centered inside 64x64 with a 2px outer bg margin
-    for y in 0..N {
-        for x in 0..N {
-            let color = if !(2..62).contains(&x) || !(2..62).contains(&y) {
-                p.bg
-            } else {
-                let gx = (x - 2) / 6; // 0..10
-                let gy = (y - 2) / 6; // 0..10
-
-                if gy == 9 || gx == 9 {
-                    p.border_hi
-                } else if gy == 0 || gx == 0 {
-                    p.focus
-                } else if (2..8).contains(&gx) && (2..4).contains(&gy) {
-                    p.meta
-                } else if gx == 3 && gy == 5 {
-                    p.player
-                } else if gx == 6 && gy == 5 {
-                    p.bot
-                } else if (3..7).contains(&gx) && gy == 7 {
-                    p.ink_muted
-                } else if (2..8).contains(&gx) && (4..8).contains(&gy) {
-                    p.surface
-                } else {
-                    p.bg
-                }
-            };
-
-            let idx = (y * N + x) * 4;
-            rgba_buf[idx] = color.r();
-            rgba_buf[idx + 1] = color.g();
-            rgba_buf[idx + 2] = color.b();
-            rgba_buf[idx + 3] = 255;
-        }
-    }
-
-    IconData {
-        rgba: rgba_buf,
-        width: N as u32,
-        height: N as u32,
-    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon_1024.png"))
+        .expect("the application logo must be a valid PNG")
 }
 
 /// Square 0px-radius avatar tile with 1px border and 2-char uppercase initials.
@@ -1525,8 +1465,8 @@ mod tests {
         assert!(ThemePreset::DraftingPaper.is_light());
 
         let icon = build_window_icon();
-        assert_eq!(icon.width, 64);
-        assert_eq!(icon.height, 64);
-        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(icon.width, 1024);
+        assert_eq!(icon.height, 1024);
+        assert_eq!(icon.rgba.len(), 1024 * 1024 * 4);
     }
 }

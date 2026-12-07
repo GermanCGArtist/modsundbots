@@ -1,5 +1,7 @@
 # ModsUndBots
 
+<img src="crates/mub-gui/assets/icon_1024.png" width="112" alt="modsundbots logo">
+
 A fast, low-overhead Minecraft launcher written in Rust for running many instances at once, for
 **player** and **bot** accounts. Versions, libraries and assets are shared between all instances, so
 dozens of bot profiles cost little disk space. Use it through the GUI, the `mub` CLI, or an MCP server
