@@ -9,36 +9,19 @@ on:
       tag:
         description: "Release tag to build and attach binaries to"
         required: true
-        default: "v0.3.0"
 
 permissions:
   contents: write
 
 jobs:
-  ensure-release:
-    name: Ensure GitHub Release Exists
-    runs-on: ubuntu-latest
-    steps:
-      - name: Create release if missing
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if ! gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG_NAME" \
-              --repo "$GH_REPO" \
-              --title "ModsUndBots $TAG_NAME" \
-              --notes "ModsUndBots $TAG_NAME multi-platform release (Windows x64, macOS arm64 & x86_64, Linux x64)."
-          fi
-
   build-windows:
     name: Build Windows (x86_64)
-    needs: ensure-release
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -46,7 +29,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Build release binaries
-        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --workspace --target x86_64-pc-windows-msvc
 
       - name: Package Windows archive
         shell: pwsh
@@ -54,22 +37,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/modsundbots.exe dist/
           Copy-Item target/x86_64-pc-windows-msvc/release/mub.exe dist/
-          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe -DestinationPath modsundbots-windows-x86_64.zip -Force
+          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
 
-      - name: Upload to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
-        run: |
-          gh release upload "$env:TAG_NAME" `
-            modsundbots-windows-x86_64.zip `
-            target/x86_64-pc-windows-msvc/release/modsundbots.exe `
-            target/x86_64-pc-windows-msvc/release/mub.exe `
-            --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modsundbots-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
 
   build-macos:
     name: Build macOS (${{ matrix.target }})
-    needs: ensure-release
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -82,6 +59,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust toolchain & target
         uses: dtolnay/rust-toolchain@stable
@@ -89,7 +68,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --workspace --target ${{ matrix.target }}
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
 
       - name: Package macOS app bundle & archive
         env:
@@ -133,20 +112,20 @@ jobs:
           codesign --force --deep --sign - dist/ModsUndBots.app
           tar -czf modsundbots-macos-${{ matrix.arch }}.tar.gz -C dist ModsUndBots.app mub
 
-      - name: Upload to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
-        run: |
-          gh release upload "$TAG_NAME" "modsundbots-macos-${{ matrix.arch }}.tar.gz" --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modsundbots-macos-${{ matrix.arch }}
+          path: modsundbots-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
 
   build-linux:
     name: Build Linux (x86_64)
-    needs: ensure-release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - name: Install system dependencies for egui/eframe
         run: |
@@ -168,7 +147,7 @@ jobs:
           targets: x86_64-unknown-linux-gnu
 
       - name: Build release binaries
-        run: cargo build --release --workspace --target x86_64-unknown-linux-gnu
+        run: cargo build --release --locked --workspace --target x86_64-unknown-linux-gnu
 
       - name: Package Linux archive
         run: |
@@ -178,9 +157,34 @@ jobs:
           chmod +x dist/modsundbots dist/mub
           tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub
 
-      - name: Upload to GitHub Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modsundbots-linux-x86_64
+          path: modsundbots-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish the complete release
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish platform packages
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release upload "$TAG_NAME" modsundbots-linux-x86_64.tar.gz --clobber
+          set -euo pipefail
+          assets=(dist/modsundbots-windows-x86_64.zip dist/modsundbots-macos-arm64.tar.gz
+                  dist/modsundbots-macos-x86_64.tar.gz dist/modsundbots-linux-x86_64.tar.gz
+                  dist/modsundbots.exe dist/mub.exe)
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --latest --generate-notes --title "ModsUndBots $TAG_NAME"
+          fi

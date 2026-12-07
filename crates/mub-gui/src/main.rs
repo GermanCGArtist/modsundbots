@@ -1867,7 +1867,7 @@ impl eframe::App for MubApp {
                             .color(palette.ink),
                     );
                     ui.label(
-                        RichText::new("v0.2.0")
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                             .monospace()
                             .size(12.0)
                             .strong()
