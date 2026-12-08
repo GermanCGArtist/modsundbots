@@ -982,7 +982,7 @@ impl MubApp {
                                     profiles_dirty = true;
                                 }
                             }
-                            InstanceState::Preparing => {}
+                            InstanceState::Preparing | InstanceState::Restarting { .. } => {}
                         }
                         self.statuses.insert(s.profile_id.clone(), s);
                     }
@@ -1229,10 +1229,19 @@ impl MubApp {
     }
 
     fn launch_profiles(&mut self, profiles: Vec<Profile>) {
-        self.launch_profiles_with_stagger(profiles, None);
+        self.launch_profiles_with_options(profiles, None, false);
     }
 
     fn launch_profiles_with_stagger(&mut self, profiles: Vec<Profile>, stagger_ms_override: Option<u64>) {
+        self.launch_profiles_with_options(profiles, stagger_ms_override, false);
+    }
+
+    fn launch_profiles_with_options(
+        &mut self,
+        profiles: Vec<Profile>,
+        stagger_ms_override: Option<u64>,
+        force_refresh: bool,
+    ) {
         let mut items = Vec::new();
         for p in profiles {
             let Some(acc_id) = &p.account_id else {
@@ -1273,7 +1282,12 @@ impl MubApp {
                 let msa_client_id = settings.msa_client_id.clone();
                 let tx_ref = tx.clone();
                 refresh_set.spawn(async move {
-                    if acc.is_msa() && !acc.is_token_valid() {
+                    if acc.is_msa()
+                        && (force_refresh
+                            || !acc.is_token_valid()
+                            || (p.auto_restart
+                                && acc.needs_proactive_refresh(chrono::Duration::hours(6))))
+                    {
                         let client = MsaAuthClient::new(&msa_client_id);
                         match client.refresh_account(&acc).await {
                             Ok(refreshed) => {
@@ -1326,7 +1340,11 @@ impl MubApp {
             .filter(|p| {
                 !matches!(
                     self.statuses.get(&p.id).map(|s| &s.state),
-                    Some(InstanceState::Running | InstanceState::Preparing)
+                    Some(
+                        InstanceState::Running
+                            | InstanceState::Preparing
+                            | InstanceState::Restarting { .. }
+                    )
                 )
             })
             .cloned()
@@ -1363,7 +1381,11 @@ impl MubApp {
             .filter(|pid| {
                 matches!(
                     self.statuses.get(*pid).map(|s| &s.state),
-                    Some(InstanceState::Running | InstanceState::Preparing)
+                    Some(
+                        InstanceState::Running
+                            | InstanceState::Preparing
+                            | InstanceState::Restarting { .. }
+                    )
                 )
             })
             .cloned()
@@ -1414,7 +1436,11 @@ impl MubApp {
                 p.kind == ProfileKind::Bot
                     && !matches!(
                         self.statuses.get(&p.id).map(|s| &s.state),
-                        Some(InstanceState::Running | InstanceState::Preparing)
+                        Some(
+                            InstanceState::Running
+                                | InstanceState::Preparing
+                                | InstanceState::Restarting { .. }
+                        )
                     )
             })
             .cloned()
@@ -1784,7 +1810,11 @@ impl MubApp {
         for p in &self.profiles.profiles {
             let is_run = matches!(
                 self.statuses.get(&p.id).map(|s| &s.state),
-                Some(InstanceState::Running | InstanceState::Preparing)
+                Some(
+                    InstanceState::Running
+                        | InstanceState::Preparing
+                        | InstanceState::Restarting { .. }
+                )
             );
             match p.kind {
                 ProfileKind::Player => {
@@ -2221,7 +2251,11 @@ impl eframe::App for MubApp {
                         for qp in &quick_profiles {
                             let is_run = matches!(
                                 self.statuses.get(&qp.id).map(|s| &s.state),
-                                Some(InstanceState::Running | InstanceState::Preparing)
+                                Some(
+                                    InstanceState::Running
+                                        | InstanceState::Preparing
+                                        | InstanceState::Restarting { .. }
+                                )
                             );
                             let dot_col = if is_run {
                                 palette.mr
@@ -2578,7 +2612,7 @@ impl MubApp {
                 }
                 WallAction::Restart(id) => {
                     if let Some(profile) = self.profiles.get(&id).cloned() {
-                        self.launch_profiles(vec![profile]);
+                        self.launch_profiles_with_options(vec![profile], None, true);
                     }
                 }
             }
@@ -3738,7 +3772,11 @@ impl MubApp {
                 let status = self.statuses.get(&p.id);
                 let is_active = matches!(
                     status.map(|s| &s.state),
-                    Some(InstanceState::Running | InstanceState::Preparing)
+                    Some(
+                        InstanceState::Running
+                            | InstanceState::Preparing
+                            | InstanceState::Restarting { .. }
+                    )
                 );
                 let (kind_fg, kind_bg, kind_lbl) = match p.kind {
                     ProfileKind::Player => (palette.player, palette.player_bg, "PLAYER"),
@@ -3816,6 +3854,14 @@ impl MubApp {
                                             theme::term_badge(
                                                 ui,
                                                 &format!("◐ {prog}"),
+                                                palette.warn,
+                                                palette.warn_bg,
+                                            );
+                                        }
+                                        Some(InstanceState::Restarting { attempt, .. }) => {
+                                            theme::term_badge(
+                                                ui,
+                                                &format!("↻ RESTARTING #{attempt}"),
                                                 palette.warn,
                                                 palette.warn_bg,
                                             );
@@ -5427,11 +5473,16 @@ impl MubApp {
                             let st = self.statuses.get(&p.id);
                             let active = matches!(
                                 st.map(|s| &s.state),
-                                Some(InstanceState::Running | InstanceState::Preparing)
+                                Some(
+                                    InstanceState::Running
+                                        | InstanceState::Preparing
+                                        | InstanceState::Restarting { .. }
+                                )
                             );
                             let state_str = match st.map(|s| &s.state) {
                                 Some(InstanceState::Preparing) => "PREPARING",
                                 Some(InstanceState::Running) => "RUNNING",
+                                Some(InstanceState::Restarting { .. }) => "RESTARTING",
                                 Some(InstanceState::Failed { .. }) => "FAILED",
                                 _ => "IDLE",
                             };

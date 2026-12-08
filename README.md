@@ -30,6 +30,7 @@ for AI agents.
 - **Modpacks.** Import `.mrpack` and CurseForge `.zip`, export a profile as `.mrpack`.
 - **Bot collections.** Named groups of profiles with "Start all" and an optional delay between launches.
 - **Bot Wall.** Bot windows stay off the desktop; watch them as live thumbnails and click one to play.
+- **Auto-restart.** Opt-in per profile (*Settings → AUTO-RESTART*): automatically stops, refreshes the Microsoft auth token, and relaunches if Minecraft hits an `Invalid session` error or exits with a non-zero crash code.
 - **Re-attach.** Games keep running when the GUI closes; a restarted GUI picks them up again.
 - **Self-update** from GitHub Releases.
 
@@ -78,7 +79,7 @@ The sidebar has seven views; **Ctrl+K** opens a command palette for all of them.
 
 | View | What it does |
 |---|---|
-| 01 Instances | All profiles with filters (all / players / bots), search, multi-select, launch and stop. Open a profile for its *Content*, *Worlds & files*, *Logs* and *Settings* (version, loader, account, memory, Java, JVM args, resolution, quick-connect server, hide window). |
+| 01 Instances | All profiles with filters (all / players / bots), search, multi-select, launch and stop. Open a profile for its *Content*, *Worlds & files*, *Logs* and *Settings* (version, loader, account, memory, Java, JVM args, resolution, quick-connect server, hide window, auto-restart). |
 | 02 Collections | Bot collections: create, edit, prepare (download everything) and start or stop all. |
 | 03 Discover | Browse Modrinth, CurseForge and GitHub; install into one profile or all bots. |
 | 04 Accounts | Microsoft and offline accounts; refresh tokens. |

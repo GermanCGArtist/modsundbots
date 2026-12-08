@@ -378,6 +378,9 @@ enum ProfileAction {
         account: Option<String>,
         #[arg(long)]
         server: Option<String>,
+        /// Automatically restart with a fresh auth token on Invalid session errors or crashes
+        #[arg(long)]
+        auto_restart: bool,
     },
     /// Clone an existing profile's configuration under a new name
     Clone {
@@ -604,6 +607,7 @@ fn handle_profile(action: ProfileAction, paths: &AppPaths) -> Result<()> {
             group,
             account,
             server,
+            auto_restart,
         } => {
             let loader = if let Some(v) = fabric {
                 ModLoader::Fabric { loader_version: v }
@@ -626,6 +630,7 @@ fn handle_profile(action: ProfileAction, paths: &AppPaths) -> Result<()> {
             }
             profile.group = group;
             profile.quick_connect = server;
+            profile.auto_restart = auto_restart;
             println!("Created profile {} ({})", profile.name, profile.id);
             store.upsert(profile);
             store.save(&paths.profiles_file())?;
@@ -673,7 +678,11 @@ async fn resolve_account(
         .with_context(|| format!("Assigned account '{acc_id}' not found"))?
         .clone();
 
-    if acc.is_msa() && !acc.is_token_valid() {
+    if acc.is_msa()
+        && (!acc.is_token_valid()
+            || (profile.auto_restart
+                && acc.needs_proactive_refresh(chrono::Duration::hours(6))))
+    {
         println!("Refreshing MSA token for {}...", acc.username);
         let client = MsaAuthClient::new(&settings.msa_client_id);
         let refreshed = client.refresh_account(&acc).await?;
@@ -760,7 +769,9 @@ async fn run_and_wait(
         let any_active = statuses.iter().any(|s| {
             matches!(
                 s.state,
-                mub_core::InstanceState::Preparing | mub_core::InstanceState::Running
+                mub_core::InstanceState::Preparing
+                    | mub_core::InstanceState::Running
+                    | mub_core::InstanceState::Restarting { .. }
             )
         });
         if !any_active {

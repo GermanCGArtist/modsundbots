@@ -126,7 +126,12 @@ impl WallState {
 
         // Any instance that started running again clears its dismissed state.
         for s in statuses.values() {
-            if matches!(s.state, InstanceState::Running | InstanceState::Preparing) {
+            if matches!(
+                s.state,
+                InstanceState::Running
+                    | InstanceState::Preparing
+                    | InstanceState::Restarting { .. }
+            ) {
                 self.dismissed.remove(&s.profile_id);
             }
         }
@@ -141,7 +146,14 @@ impl WallState {
         // Live instances for capture sync.
         let live: Vec<&InstanceStatus> = statuses
             .values()
-            .filter(|s| matches!(s.state, InstanceState::Running | InstanceState::Preparing))
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    InstanceState::Running
+                        | InstanceState::Preparing
+                        | InstanceState::Restarting { .. }
+                )
+            })
             .collect();
 
         self.sync_with_capture(ui.ctx(), &live);
@@ -150,8 +162,12 @@ impl WallState {
         let mut all_visible: Vec<(&InstanceStatus, LogSummary)> = statuses
             .values()
             .filter(|s| {
-                matches!(s.state, InstanceState::Running | InstanceState::Preparing)
-                    || !self.dismissed.contains(&s.profile_id)
+                matches!(
+                    s.state,
+                    InstanceState::Running
+                        | InstanceState::Preparing
+                        | InstanceState::Restarting { .. }
+                ) || !self.dismissed.contains(&s.profile_id)
             })
             .map(|s| (s, analyze_logs(&s.logs)))
             .collect();
@@ -390,13 +406,21 @@ impl WallState {
         let tel = self.telemetry.get(&s.profile_id);
         let hidden = tel.and_then(|t| t.hidden);
         let hung = tel.map(|t| t.hung).unwrap_or(false);
-        let is_live = matches!(s.state, InstanceState::Running | InstanceState::Preparing);
+        let is_live = matches!(
+            s.state,
+            InstanceState::Running | InstanceState::Preparing | InstanceState::Restarting { .. }
+        );
         let is_crashed = is_crashed_state(&s.state);
         let is_disconnected = matches!(log.activity, Some(BotActivity::Disconnected(_)));
 
         let border = if is_crashed || hung || is_disconnected {
             palette.danger
-        } else if log.errors > 0 || matches!(s.state, InstanceState::Preparing) {
+        } else if log.errors > 0
+            || matches!(
+                s.state,
+                InstanceState::Preparing | InstanceState::Restarting { .. }
+            )
+        {
             palette.warn
         } else if is_live && hidden == Some(false) {
             palette.focus
@@ -424,6 +448,9 @@ impl WallState {
                 } else {
                     theme::term_badge(ui, "PLAYER", palette.player, palette.player_bg);
                 }
+                if profile.is_some_and(|p| p.auto_restart) {
+                    theme::term_badge(ui, "AUTO", palette.warn, palette.warn_bg);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match (&s.state, hung, hidden) {
                         (InstanceState::Failed { .. }, _, _) => {
@@ -437,6 +464,9 @@ impl WallState {
                         }
                         (InstanceState::Preparing, _, _) => {
                             theme::term_badge(ui, "STARTING", palette.warn, palette.warn_bg)
+                        }
+                        (InstanceState::Restarting { attempt, .. }, _, _) => {
+                            theme::term_badge(ui, &format!("RETRY #{attempt}"), palette.warn, palette.warn_bg)
                         }
                         (_, true, _) => {
                             theme::term_badge(ui, "HUNG", palette.danger, palette.danger_bg)
@@ -564,6 +594,10 @@ impl WallState {
                 let (msg, msg_color) = match &s.state {
                     InstanceState::Preparing => (
                         s.progress.clone().unwrap_or_else(|| "preparing…".into()),
+                        palette.warn,
+                    ),
+                    InstanceState::Restarting { attempt, reason } => (
+                        format!("Auto-restarting (#{attempt})…\n{}", truncate_chars(reason, 64)),
                         palette.warn,
                     ),
                     InstanceState::Failed { error } => (
@@ -885,7 +919,7 @@ impl WallState {
 
 fn sort_rank(s: &InstanceStatus, is_bot: bool) -> u8 {
     match &s.state {
-        InstanceState::Running | InstanceState::Preparing => {
+        InstanceState::Running | InstanceState::Preparing | InstanceState::Restarting { .. } => {
             if is_bot { 0 } else { 1 }
         }
         InstanceState::Failed { .. } => 2,
@@ -906,6 +940,7 @@ fn is_crashed_state(state: &InstanceState) -> bool {
 
 fn has_issue(s: &InstanceStatus, tel: Option<&Telemetry>, log: &LogSummary) -> bool {
     is_crashed_state(&s.state)
+        || matches!(s.state, InstanceState::Restarting { .. })
         || tel.map(|t| t.hung).unwrap_or(false)
         || matches!(log.activity, Some(BotActivity::Disconnected(_)))
         || log.errors > 0
@@ -924,6 +959,9 @@ fn activity_pill(
         }
         InstanceState::Stopped { .. } => return Some(("STOPPED".into(), palette.ink_muted)),
         InstanceState::Preparing => return Some(("PREPARING".into(), palette.warn)),
+        InstanceState::Restarting { attempt, .. } => {
+            return Some((format!("RESTARTING (#{attempt})"), palette.warn));
+        }
         InstanceState::Running => {}
     }
 
@@ -974,6 +1012,9 @@ fn status_strip_text(
         && let Some(prog) = &s.progress
     {
         return (format!("… {prog}"), palette.warn);
+    }
+    if let InstanceState::Restarting { attempt, reason } = &s.state {
+        return (format!("↻ Restarting (#{attempt}): {reason}"), palette.warn);
     }
     if let Some(last) = &log.last_line {
         let col = if log.last_issue.as_deref() == Some(last.as_str()) {

@@ -96,6 +96,7 @@ struct SettingsDraft {
     res_width: u32,
     res_height: u32,
     hide_window: bool,
+    auto_restart: bool,
     quick_connect: String,
 }
 
@@ -133,6 +134,7 @@ impl SettingsDraft {
             res_width,
             res_height,
             hide_window: p.hides_window(),
+            auto_restart: p.auto_restart,
             quick_connect: p.quick_connect.clone().unwrap_or_default(),
         }
     }
@@ -604,7 +606,11 @@ impl InstanceDetailState {
         let status = statuses.get(&profile.id);
         let is_active = matches!(
             status.map(|s| &s.state),
-            Some(InstanceState::Running | InstanceState::Preparing)
+            Some(
+                InstanceState::Running
+                    | InstanceState::Preparing
+                    | InstanceState::Restarting { .. }
+            )
         );
 
         // Top Bar
@@ -808,6 +814,14 @@ impl InstanceDetailState {
                                     theme::term_badge(
                                         ui,
                                         "◐ PREPARING",
+                                        palette.warn,
+                                        palette.warn_bg,
+                                    );
+                                }
+                                Some(InstanceState::Restarting { attempt, .. }) => {
+                                    theme::term_badge(
+                                        ui,
+                                        &format!("↻ RESTARTING (#{attempt})"),
                                         palette.warn,
                                         palette.warn_bg,
                                     );
@@ -1541,7 +1555,12 @@ impl InstanceDetailState {
         ui.add_space(6.0);
 
         let is_running = status
-            .map(|s| matches!(s.state, InstanceState::Running))
+            .map(|s| {
+                matches!(
+                    s.state,
+                    InstanceState::Running | InstanceState::Restarting { .. }
+                )
+            })
             .unwrap_or(false);
         let q = self.log_search.trim().to_lowercase();
 
@@ -1932,6 +1951,19 @@ impl InstanceDetailState {
                             "The game window never shows on the desktop or taskbar; see it on the WALL tab and click it to play. Default: on for bots.",
                         );
                     });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        theme::term_toggle(
+                            ui,
+                            palette,
+                            &mut draft.auto_restart,
+                            "AUTO-RESTART (invalid session / crash)",
+                            palette.warn,
+                        )
+                        .on_hover_text(
+                            "Automatically stop, refresh the Microsoft auth token, and relaunch if Minecraft logs an Invalid session / restart error or exits with a non-zero crash code.",
+                        );
+                    });
                 });
             });
 
@@ -2036,6 +2068,7 @@ impl InstanceDetailState {
                         let kind_default = matches!(draft.kind, ProfileKind::Bot);
                         updated.hide_window =
                             (draft.hide_window != kind_default).then_some(draft.hide_window);
+                        updated.auto_restart = draft.auto_restart;
                         updated.quick_connect = {
                             let qc = draft.quick_connect.trim();
                             if qc.is_empty() {

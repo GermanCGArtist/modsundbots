@@ -102,6 +102,9 @@ pub struct Profile {
     /// `None` = default for the kind: bots hidden, players shown.
     #[serde(default)]
     pub hide_window: Option<bool>,
+    /// Automatically stop, refresh auth token, and relaunch on Invalid session errors or non-zero crash exits.
+    #[serde(default)]
+    pub auto_restart: bool,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -142,6 +145,7 @@ impl Profile {
                 ProfileKind::Bot => Some((640, 360)),
             },
             hide_window: None,
+            auto_restart: false,
             tags: Vec::new(),
             group: None,
             playtime_secs: 0,

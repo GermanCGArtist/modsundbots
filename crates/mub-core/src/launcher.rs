@@ -8,20 +8,55 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 
-use crate::account::Account;
+use crate::account::{Account, AccountStore, MsaAuthClient};
 use crate::error::{MubError, Result};
 use crate::mojang::{PreparedVersion, VersionManager};
 use crate::paths::AppPaths;
-use crate::profile::{LauncherSettings, ModLoader, Profile};
+use crate::profile::{LauncherSettings, ModLoader, Profile, ProfileStore};
 use crate::running::{RunningRecord, RunningStore};
 use crate::window;
 
 const MAX_LOG_LINES: usize = 2000;
+const AUTO_RESTART_MAX_ATTEMPTS: u32 = 5;
+const AUTO_RESTART_HEALTHY_SECS: i64 = 120;
+const AUTO_RESTART_PROACTIVE_REFRESH_HOURS: i64 = 6;
+
+pub fn auto_restart_backoff_secs(attempt: u32) -> u64 {
+    let shift = attempt.saturating_sub(1).min(4);
+    (5u64.saturating_mul(1u64 << shift)).min(60)
+}
+
+/// Detect Minecraft log lines indicating an invalid/expired session or client-restart auth error.
+pub fn detect_session_restart_error(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("[MUB]") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("invalid session") {
+        Some("Invalid session")
+    } else if lower.contains("restart your game and the launcher") {
+        Some("Restart game and launcher required")
+    } else if lower.contains("try restarting your game") {
+        Some("Restart game required")
+    } else if lower.contains("try restarting your client") {
+        Some("Restart client required")
+    } else if lower.contains("session has expired") {
+        Some("Session has expired")
+    } else if lower.contains("failed to verify username") {
+        Some("Failed to verify username")
+    } else if lower.contains("not authenticated with minecraft.net") {
+        Some("Not authenticated with Minecraft.net")
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstanceState {
     Preparing,
     Running,
+    Restarting { attempt: u32, reason: String },
     Stopped { exit_code: Option<i32> },
     Failed { error: String },
 }
@@ -50,9 +85,21 @@ impl InstanceStatus {
     }
 }
 
+#[derive(Clone)]
+struct AutoRestartContext {
+    paths: AppPaths,
+    settings: LauncherSettings,
+    profile: Profile,
+    account: Account,
+}
+
 struct RunningEntry {
     status: InstanceStatus,
     child: Option<Child>,
+    generation: u64,
+    manual_stop: bool,
+    auto_restart_ctx: Option<AutoRestartContext>,
+    restart_attempts: u32,
 }
 
 fn push_log(status: &mut InstanceStatus, line: String) {
@@ -96,7 +143,11 @@ impl InstanceManager {
         let map = self.inner.read().await;
         matches!(
             map.get(profile_id).map(|e| &e.status.state),
-            Some(InstanceState::Preparing | InstanceState::Running)
+            Some(
+                InstanceState::Preparing
+                    | InstanceState::Running
+                    | InstanceState::Restarting { .. }
+            )
         )
     }
 
@@ -115,16 +166,49 @@ impl InstanceManager {
         profile: &Profile,
         account: &Account,
     ) -> Result<()> {
+        self.launch_profile_internal(paths, settings, profile, account, None, 0, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_profile_internal(
+        &self,
+        paths: &AppPaths,
+        settings: &LauncherSettings,
+        profile: &Profile,
+        account: &Account,
+        expected_restart_gen: Option<u64>,
+        prior_restart_attempts: u32,
+        preserved_logs: Option<VecDeque<String>>,
+    ) -> Result<()> {
         // Atomically check running state and insert Preparing state so parallel
         // launches of the same profile cannot race and UI/CLI sees Preparing immediately.
-        {
+        let launch_gen = {
             let mut map = self.inner.write().await;
-            if matches!(
-                map.get(&profile.id).map(|e| &e.status.state),
-                Some(InstanceState::Preparing | InstanceState::Running)
+            let existing = map.get(&profile.id);
+            if let Some(rg) = expected_restart_gen {
+                match existing {
+                    Some(e) if e.generation == rg && !e.manual_stop => {}
+                    _ => return Ok(()),
+                }
+            } else if matches!(
+                existing.map(|e| &e.status.state),
+                Some(
+                    InstanceState::Preparing
+                        | InstanceState::Running
+                        | InstanceState::Restarting { .. }
+                )
             ) {
                 return Err(MubError::InstanceAlreadyRunning(profile.name.clone()));
             }
+            let next_gen = existing.map(|e| e.generation.saturating_add(1)).unwrap_or(1);
+            let logs = preserved_logs.unwrap_or_else(|| VecDeque::with_capacity(MAX_LOG_LINES));
+            let auto_restart_ctx = profile.auto_restart.then(|| AutoRestartContext {
+                paths: paths.clone(),
+                settings: settings.clone(),
+                profile: profile.clone(),
+                account: account.clone(),
+            });
             map.insert(
                 profile.id.clone(),
                 RunningEntry {
@@ -137,20 +221,25 @@ impl InstanceManager {
                         progress: Some("Initializing...".to_string()),
                         started_at: Utc::now(),
                         ended_at: None,
-                        logs: VecDeque::with_capacity(MAX_LOG_LINES),
+                        logs,
                         hide_window: profile.hides_window(),
                         adopted: false,
                     },
                     child: None,
+                    generation: next_gen,
+                    manual_stop: false,
+                    auto_restart_ctx,
+                    restart_attempts: prior_restart_attempts,
                 },
             );
-        }
+            next_gen
+        };
 
         let natives_dir = paths.natives_dir(&profile.id);
         let game_dir = paths.instance_dir(&profile.id);
         let tmp_dir = game_dir.join(".tmp");
         if let Err(e) = std::fs::create_dir_all(&game_dir).and_then(|_| std::fs::create_dir_all(&tmp_dir)) {
-            self.mark_failed(&profile.id, e.to_string()).await;
+            self.mark_failed_gen(&profile.id, launch_gen, e.to_string()).await;
             return Err(e.into());
         }
 
@@ -161,12 +250,11 @@ impl InstanceManager {
             let pid = pid_prog.clone();
             tokio::spawn(async move {
                 let mut map = inner.write().await;
-                if let Some(entry) = map.get_mut(&pid) {
+                if let Some(entry) = map.get_mut(&pid)
+                    && entry.generation == launch_gen
+                {
                     entry.status.progress = Some(msg.clone());
-                    if entry.status.logs.len() >= MAX_LOG_LINES {
-                        entry.status.logs.pop_front();
-                    }
-                    entry.status.logs.push_back(format!("[MUB] {msg}"));
+                    push_log(&mut entry.status, format!("[MUB] {msg}"));
                 }
             });
         });
@@ -184,7 +272,7 @@ impl InstanceManager {
         {
             Ok(j) => j,
             Err(e) => {
-                self.mark_failed(&profile.id, e.to_string()).await;
+                self.mark_failed_gen(&profile.id, launch_gen, e.to_string()).await;
                 return Err(e);
             }
         };
@@ -201,7 +289,7 @@ impl InstanceManager {
         {
             Ok(p) => p,
             Err(e) => {
-                self.mark_failed(&profile.id, e.to_string()).await;
+                self.mark_failed_gen(&profile.id, launch_gen, e.to_string()).await;
                 return Err(e);
             }
         };
@@ -324,7 +412,7 @@ impl InstanceManager {
             Ok(c) => c,
             Err(e) => {
                 let err = MubError::Launch(format!("Failed to spawn Java ({java_bin}): {e}"));
-                self.mark_failed(&profile.id, err.to_string()).await;
+                self.mark_failed_gen(&profile.id, launch_gen, err.to_string()).await;
                 return Err(err);
             }
         };
@@ -335,27 +423,33 @@ impl InstanceManager {
 
         {
             let mut map = self.inner.write().await;
-            if let Some(entry) = map.get_mut(&profile.id) {
-                entry.status.pid = pid;
-                entry.status.state = InstanceState::Running;
-                entry.status.progress = None;
-                if entry.status.logs.len() >= MAX_LOG_LINES {
-                    entry.status.logs.pop_front();
-                }
-                entry.status.logs.push_back(format!(
+            let Some(entry) = map.get_mut(&profile.id) else {
+                let _ = child.kill().await;
+                return Ok(());
+            };
+            if entry.generation != launch_gen || entry.manual_stop {
+                let _ = child.kill().await;
+                return Ok(());
+            }
+            entry.status.pid = pid;
+            entry.status.state = InstanceState::Running;
+            entry.status.progress = None;
+            push_log(
+                &mut entry.status,
+                format!(
                     "[MUB] Launched '{}' (PID {:?}) using {}",
                     profile.name, pid, java_bin
-                ));
-                entry.child = Some(child);
-            }
+                ),
+            );
+            entry.child = Some(child);
         }
 
         // Spawn log readers
         if let Some(out) = stdout {
-            self.spawn_log_reader(profile.id.clone(), out);
+            self.spawn_log_reader(profile.id.clone(), launch_gen, paths.running_file(), out);
         }
         if let Some(err) = stderr {
-            self.spawn_log_reader(profile.id.clone(), err);
+            self.spawn_log_reader(profile.id.clone(), launch_gen, paths.running_file(), err);
         }
 
         if let Some(p) = pid {
@@ -374,7 +468,7 @@ impl InstanceManager {
         }
 
         // Spawn exit watcher
-        self.spawn_exit_watcher(profile.id.clone(), pid, paths.running_file());
+        self.spawn_exit_watcher(profile.id.clone(), launch_gen, pid, paths.running_file());
 
         Ok(())
     }
@@ -424,27 +518,44 @@ impl InstanceManager {
         futures_util::future::join_all(futs).await
     }
 
-    /// Terminate a running instance.
+    /// Terminate a running or restarting instance.
     pub async fn stop_profile(&self, profile_id: &str) -> Result<()> {
         let mut map = self.inner.write().await;
         let entry = map
             .get_mut(profile_id)
             .ok_or_else(|| MubError::InstanceNotRunning(profile_id.to_string()))?;
 
-        if let Some(child) = entry.child.as_mut() {
-            child.kill().await?;
-            entry.status.state = InstanceState::Stopped { exit_code: None };
-            entry.status.ended_at = Some(Utc::now());
-            entry.status.pid = None;
+        let was_restarting = matches!(entry.status.state, InstanceState::Restarting { .. });
+        let was_active = matches!(
+            entry.status.state,
+            InstanceState::Preparing | InstanceState::Running | InstanceState::Restarting { .. }
+        );
+        entry.manual_stop = true;
+        entry.generation = entry.generation.saturating_add(1);
+
+        if let Some(mut child) = entry.child.take() {
+            let _ = child.kill().await;
         } else if entry.status.adopted
             && entry.status.state == InstanceState::Running
             && let Some(pid) = entry.status.pid
         {
             // Re-attached instance: no Child handle, end the process directly.
             window::terminate_process(pid);
+        }
+
+        if was_active {
             entry.status.state = InstanceState::Stopped { exit_code: None };
             entry.status.ended_at = Some(Utc::now());
             entry.status.pid = None;
+            entry.status.progress = None;
+            push_log(
+                &mut entry.status,
+                if was_restarting {
+                    "[MUB] Auto-restart cancelled.".to_string()
+                } else {
+                    "[MUB] Stopped by user.".to_string()
+                },
+            );
         }
         Ok(())
     }
@@ -498,7 +609,11 @@ impl InstanceManager {
                 let mut map = self.inner.write().await;
                 if matches!(
                     map.get(&rec.profile_id).map(|e| &e.status.state),
-                    Some(InstanceState::Preparing | InstanceState::Running)
+                    Some(
+                        InstanceState::Preparing
+                            | InstanceState::Running
+                            | InstanceState::Restarting { .. }
+                    )
                 ) {
                     continue;
                 }
@@ -523,7 +638,21 @@ impl InstanceManager {
                         rec.pid
                     ),
                 );
-                map.insert(rec.profile_id.clone(), RunningEntry { status, child: None });
+                let next_gen = map
+                    .get(&rec.profile_id)
+                    .map(|e| e.generation.saturating_add(1))
+                    .unwrap_or(1);
+                map.insert(
+                    rec.profile_id.clone(),
+                    RunningEntry {
+                        status,
+                        child: None,
+                        generation: next_gen,
+                        manual_stop: false,
+                        auto_restart_ctx: None,
+                        restart_attempts: 0,
+                    },
+                );
             }
             self.spawn_window_keeper(rec.profile_id.clone(), rec.pid, true);
             self.spawn_adopted_watcher(
@@ -654,79 +783,461 @@ impl InstanceManager {
         });
     }
 
-    async fn mark_failed(&self, profile_id: &str, error: String) {
+    async fn mark_failed_gen(&self, profile_id: &str, generation: u64, error: String) {
         let mut map = self.inner.write().await;
-        if let Some(entry) = map.get_mut(profile_id) {
+        if let Some(entry) = map.get_mut(profile_id)
+            && entry.generation == generation
+        {
             entry.status.progress = None;
             entry.status.ended_at = Some(Utc::now());
             entry.status.state = InstanceState::Failed {
                 error: error.clone(),
             };
-            if entry.status.logs.len() >= MAX_LOG_LINES {
-                entry.status.logs.pop_front();
-            }
-            entry.status.logs.push_back(format!("[MUB] ERROR: {error}"));
+            push_log(&mut entry.status, format!("[MUB] ERROR: {error}"));
         }
     }
 
-    fn spawn_log_reader<R>(&self, profile_id: String, reader: R)
-    where
+    fn spawn_log_reader<R>(
+        &self,
+        profile_id: String,
+        generation: u64,
+        running_file: std::path::PathBuf,
+        reader: R,
+    ) where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
-        let inner = Arc::clone(&self.inner);
+        let mgr = self.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let mut map = inner.write().await;
-                if let Some(entry) = map.get_mut(&profile_id) {
-                    if entry.status.logs.len() >= MAX_LOG_LINES {
-                        entry.status.logs.pop_front();
+                let session_reason = detect_session_restart_error(&line);
+                let trigger = {
+                    let mut map = mgr.inner.write().await;
+                    let Some(entry) = map.get_mut(&profile_id) else {
+                        break;
+                    };
+                    push_log(&mut entry.status, line);
+
+                    if let Some(reason) = session_reason
+                        && entry.generation == generation
+                        && !entry.manual_stop
+                        && entry.status.state == InstanceState::Running
+                        && let Some(ctx) = entry.auto_restart_ctx.clone()
+                    {
+                        let prior = if entry.status.elapsed_secs() >= AUTO_RESTART_HEALTHY_SECS {
+                            0
+                        } else {
+                            entry.restart_attempts
+                        };
+                        let attempt = prior + 1;
+                        if attempt > AUTO_RESTART_MAX_ATTEMPTS {
+                            push_log(
+                                &mut entry.status,
+                                format!(
+                                    "[MUB] Detected {reason}, but auto-restart reached max attempts ({AUTO_RESTART_MAX_ATTEMPTS}); stopping auto-restart."
+                                ),
+                            );
+                            None
+                        } else {
+                            let delay = auto_restart_backoff_secs(attempt);
+                            entry.generation = entry.generation.saturating_add(1);
+                            let restart_gen = entry.generation;
+                            entry.restart_attempts = attempt;
+                            entry.status.state = InstanceState::Restarting {
+                                attempt,
+                                reason: reason.to_string(),
+                            };
+                            let old_pid = entry.status.pid.take();
+                            let old_child = entry.child.take();
+                            push_log(
+                                &mut entry.status,
+                                format!(
+                                    "[MUB] Detected {reason} in logs; stopping client and auto-restarting with fresh token in {delay}s (attempt {attempt}/{AUTO_RESTART_MAX_ATTEMPTS})..."
+                                ),
+                            );
+                            Some((restart_gen, attempt, reason.to_string(), ctx, old_pid, old_child))
+                        }
+                    } else {
+                        None
                     }
-                    entry.status.logs.push_back(line);
-                } else {
-                    break;
+                };
+
+                if let Some((restart_gen, attempt, _reason, ctx, old_pid, mut old_child)) = trigger {
+                    if let Some(mut c) = old_child.take() {
+                        let _ = c.kill().await;
+                    }
+                    if let Some(p) = old_pid {
+                        RunningStore::remove(&running_file, &profile_id, p);
+                    }
+                    mgr.spawn_auto_restart(
+                        profile_id.clone(),
+                        restart_gen,
+                        attempt,
+                        ctx,
+                        true,
+                    );
                 }
             }
         });
     }
 
-    fn spawn_exit_watcher(&self, profile_id: String, pid: Option<u32>, running_file: std::path::PathBuf) {
-        let inner = Arc::clone(&self.inner);
+    fn spawn_exit_watcher(
+        &self,
+        profile_id: String,
+        generation: u64,
+        pid: Option<u32>,
+        running_file: std::path::PathBuf,
+    ) {
+        let mgr = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let mut map = inner.write().await;
-                let Some(entry) = map.get_mut(&profile_id) else {
-                    break;
-                };
-                let Some(child) = entry.child.as_mut() else {
-                    break;
-                };
-                let res = child.try_wait();
-                if !matches!(res, Ok(None))
-                    && let Some(p) = pid
-                {
-                    RunningStore::remove(&running_file, &profile_id, p);
-                }
-                match res {
-                    Ok(Some(status)) => {
-                        entry.status.state = InstanceState::Stopped {
-                            exit_code: status.code(),
-                        };
-                        entry.status.ended_at = Some(Utc::now());
-                        entry.status.pid = None;
-                        entry.child = None;
+                let restart_task = {
+                    let mut map = mgr.inner.write().await;
+                    let Some(entry) = map.get_mut(&profile_id) else {
+                        break;
+                    };
+                    if entry.generation != generation {
                         break;
                     }
-                    Ok(None) => continue,
-                    Err(e) => {
-                        entry.status.state = InstanceState::Failed {
-                            error: e.to_string(),
-                        };
-                        entry.status.ended_at = Some(Utc::now());
-                        entry.status.pid = None;
-                        entry.child = None;
+                    let Some(child) = entry.child.as_mut() else {
                         break;
+                    };
+                    let res = child.try_wait();
+                    if !matches!(res, Ok(None))
+                        && let Some(p) = pid
+                    {
+                        RunningStore::remove(&running_file, &profile_id, p);
+                    }
+                    match res {
+                        Ok(Some(status)) => {
+                            let code = status.code();
+                            let is_crash = code != Some(0);
+                            if is_crash
+                                && !entry.manual_stop
+                                && let Some(ctx) = entry.auto_restart_ctx.clone()
+                            {
+                                let reason = match code {
+                                    Some(c) => format!("Crashed with exit code {c}"),
+                                    None => "Process terminated unexpectedly".to_string(),
+                                };
+                                let prior =
+                                    if entry.status.elapsed_secs() >= AUTO_RESTART_HEALTHY_SECS {
+                                        0
+                                    } else {
+                                        entry.restart_attempts
+                                    };
+                                let attempt = prior + 1;
+                                if attempt <= AUTO_RESTART_MAX_ATTEMPTS {
+                                    let delay = auto_restart_backoff_secs(attempt);
+                                    entry.generation = entry.generation.saturating_add(1);
+                                    let restart_gen = entry.generation;
+                                    entry.restart_attempts = attempt;
+                                    entry.child = None;
+                                    entry.status.pid = None;
+                                    entry.status.state = InstanceState::Restarting {
+                                        attempt,
+                                        reason: reason.clone(),
+                                    };
+                                    push_log(
+                                        &mut entry.status,
+                                        format!(
+                                            "[MUB] {reason}; auto-restarting in {delay}s (attempt {attempt}/{AUTO_RESTART_MAX_ATTEMPTS})..."
+                                        ),
+                                    );
+                                    Some((restart_gen, attempt, reason, ctx))
+                                } else {
+                                    let err = format!(
+                                        "Auto-restart stopped after {AUTO_RESTART_MAX_ATTEMPTS} consecutive crashes ({reason})"
+                                    );
+                                    entry.status.state = InstanceState::Failed { error: err.clone() };
+                                    entry.status.ended_at = Some(Utc::now());
+                                    entry.status.pid = None;
+                                    entry.child = None;
+                                    push_log(&mut entry.status, format!("[MUB] ERROR: {err}"));
+                                    None
+                                }
+                            } else {
+                                entry.status.state = InstanceState::Stopped { exit_code: code };
+                                entry.status.ended_at = Some(Utc::now());
+                                entry.status.pid = None;
+                                entry.child = None;
+                                None
+                            }
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            let reason = format!("Process wait failed: {e}");
+                            if !entry.manual_stop
+                                && let Some(ctx) = entry.auto_restart_ctx.clone()
+                            {
+                                let prior =
+                                    if entry.status.elapsed_secs() >= AUTO_RESTART_HEALTHY_SECS {
+                                        0
+                                    } else {
+                                        entry.restart_attempts
+                                    };
+                                let attempt = prior + 1;
+                                if attempt <= AUTO_RESTART_MAX_ATTEMPTS {
+                                    let delay = auto_restart_backoff_secs(attempt);
+                                    entry.generation = entry.generation.saturating_add(1);
+                                    let restart_gen = entry.generation;
+                                    entry.restart_attempts = attempt;
+                                    entry.child = None;
+                                    entry.status.pid = None;
+                                    entry.status.state = InstanceState::Restarting {
+                                        attempt,
+                                        reason: reason.clone(),
+                                    };
+                                    push_log(
+                                        &mut entry.status,
+                                        format!(
+                                            "[MUB] {reason}; auto-restarting in {delay}s (attempt {attempt}/{AUTO_RESTART_MAX_ATTEMPTS})..."
+                                        ),
+                                    );
+                                    Some((restart_gen, attempt, reason, ctx))
+                                } else {
+                                    let err = format!(
+                                        "Auto-restart stopped after {AUTO_RESTART_MAX_ATTEMPTS} consecutive failures ({reason})"
+                                    );
+                                    entry.status.state = InstanceState::Failed { error: err.clone() };
+                                    entry.status.ended_at = Some(Utc::now());
+                                    entry.status.pid = None;
+                                    entry.child = None;
+                                    push_log(&mut entry.status, format!("[MUB] ERROR: {err}"));
+                                    None
+                                }
+                            } else {
+                                entry.status.state = InstanceState::Failed {
+                                    error: e.to_string(),
+                                };
+                                entry.status.ended_at = Some(Utc::now());
+                                entry.status.pid = None;
+                                entry.child = None;
+                                None
+                            }
+                        }
+                    }
+                };
+
+                if let Some((restart_gen, attempt, _reason, ctx)) = restart_task {
+                    mgr.spawn_auto_restart(profile_id, restart_gen, attempt, ctx, false);
+                }
+                break;
+            }
+        });
+    }
+
+    fn spawn_auto_restart(
+        &self,
+        profile_id: String,
+        mut restart_gen: u64,
+        mut attempt: u32,
+        mut ctx: AutoRestartContext,
+        mut force_refresh: bool,
+    ) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let delay_secs = auto_restart_backoff_secs(attempt);
+                let deadline = std::time::Instant::now() + Duration::from_secs(delay_secs);
+                loop {
+                    {
+                        let map = mgr.inner.read().await;
+                        match map.get(&profile_id) {
+                            Some(e) if e.generation == restart_gen && !e.manual_stop => {}
+                            _ => return,
+                        }
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let step = (deadline - now).min(Duration::from_millis(500));
+                    tokio::time::sleep(step).await;
+                }
+
+                // Reload latest profile and account from disk in case the user edited them.
+                if let Ok(store) = ProfileStore::load(&ctx.paths.profiles_file())
+                    && let Some(fresh_prof) = store.get(&profile_id)
+                {
+                    ctx.profile = fresh_prof.clone();
+                }
+                if !ctx.profile.auto_restart {
+                    let mut map = mgr.inner.write().await;
+                    if let Some(e) = map.get_mut(&profile_id)
+                        && e.generation == restart_gen
+                    {
+                        e.status.state = InstanceState::Stopped { exit_code: None };
+                        e.status.ended_at = Some(Utc::now());
+                        e.status.pid = None;
+                        push_log(
+                            &mut e.status,
+                            "[MUB] Auto-restart disabled on profile; cancelled.".to_string(),
+                        );
+                    }
+                    return;
+                }
+
+                if let Ok(acc_store) = AccountStore::load(&ctx.paths.accounts_file())
+                    && let Some(acc_id) = ctx.profile.account_id.as_deref()
+                    && let Some(fresh_acc) = acc_store.get(acc_id)
+                {
+                    ctx.account = fresh_acc.clone();
+                }
+
+                if ctx.account.is_msa()
+                    && (force_refresh
+                        || ctx.account.needs_proactive_refresh(chrono::Duration::hours(
+                            AUTO_RESTART_PROACTIVE_REFRESH_HOURS,
+                        )))
+                {
+                    {
+                        let mut map = mgr.inner.write().await;
+                        match map.get_mut(&profile_id) {
+                            Some(e) if e.generation == restart_gen && !e.manual_stop => {
+                                push_log(
+                                    &mut e.status,
+                                    format!(
+                                        "[MUB] Refreshing MSA auth token for {}...",
+                                        ctx.account.username
+                                    ),
+                                );
+                            }
+                            _ => return,
+                        }
+                    }
+
+                    let client = MsaAuthClient::new(&ctx.settings.msa_client_id);
+                    match client.refresh_account(&ctx.account).await {
+                        Ok(refreshed) => {
+                            ctx.account = refreshed.clone();
+                            if let Ok(mut acc_store) =
+                                AccountStore::load(&ctx.paths.accounts_file())
+                            {
+                                acc_store.upsert(refreshed);
+                                if let Err(e) = acc_store.save(&ctx.paths.accounts_file()) {
+                                    let mut map = mgr.inner.write().await;
+                                    if let Some(e_entry) = map.get_mut(&profile_id)
+                                        && e_entry.generation == restart_gen
+                                    {
+                                        push_log(
+                                            &mut e_entry.status,
+                                            format!(
+                                                "[MUB] Warning: failed to persist refreshed token: {e}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let err_msg = format!("Auth refresh failed: {e}");
+                            if force_refresh {
+                                if attempt < AUTO_RESTART_MAX_ATTEMPTS {
+                                    attempt += 1;
+                                    let reason = err_msg.clone();
+                                    let next_delay = auto_restart_backoff_secs(attempt);
+                                    let mut map = mgr.inner.write().await;
+                                    match map.get_mut(&profile_id) {
+                                        Some(entry)
+                                            if entry.generation == restart_gen
+                                                && !entry.manual_stop =>
+                                        {
+                                            entry.generation = entry.generation.saturating_add(1);
+                                            restart_gen = entry.generation;
+                                            entry.restart_attempts = attempt;
+                                            entry.status.state = InstanceState::Restarting {
+                                                attempt,
+                                                reason,
+                                            };
+                                            push_log(
+                                                &mut entry.status,
+                                                format!(
+                                                    "[MUB] {err_msg}; retrying in {next_delay}s (attempt {attempt}/{AUTO_RESTART_MAX_ATTEMPTS})..."
+                                                ),
+                                            );
+                                        }
+                                        _ => return,
+                                    }
+                                    continue;
+                                } else {
+                                    mgr.mark_failed_gen(
+                                        &profile_id,
+                                        restart_gen,
+                                        format!(
+                                            "Auto-restart auth refresh failed after {attempt} attempts: {e}"
+                                        ),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            } else {
+                                let mut map = mgr.inner.write().await;
+                                if let Some(entry) = map.get_mut(&profile_id)
+                                    && entry.generation == restart_gen
+                                {
+                                    push_log(
+                                        &mut entry.status,
+                                        format!("[MUB] Warning: {err_msg}; continuing relaunch."),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let preserved_logs = {
+                    let map = mgr.inner.read().await;
+                    match map.get(&profile_id) {
+                        Some(e) if e.generation == restart_gen && !e.manual_stop => {
+                            e.status.logs.clone()
+                        }
+                        _ => return,
+                    }
+                };
+
+                let res = Box::pin(mgr.launch_profile_internal(
+                    &ctx.paths,
+                    &ctx.settings,
+                    &ctx.profile,
+                    &ctx.account,
+                    Some(restart_gen),
+                    attempt,
+                    Some(preserved_logs),
+                ))
+                .await;
+
+                match res {
+                    Ok(()) => return,
+                    Err(e) => {
+                        if attempt >= AUTO_RESTART_MAX_ATTEMPTS {
+                            return;
+                        }
+                        let mut map = mgr.inner.write().await;
+                        let Some(entry) = map.get_mut(&profile_id) else {
+                            return;
+                        };
+                        if entry.manual_stop {
+                            return;
+                        }
+                        attempt += 1;
+                        let reason = format!("Relaunch failed: {e}");
+                        force_refresh = false;
+                        entry.generation = entry.generation.saturating_add(1);
+                        restart_gen = entry.generation;
+                        entry.restart_attempts = attempt;
+                        entry.status.state = InstanceState::Restarting {
+                            attempt,
+                            reason: reason.clone(),
+                        };
+                        let next_delay = auto_restart_backoff_secs(attempt);
+                        push_log(
+                            &mut entry.status,
+                            format!(
+                                "[MUB] {reason}; retrying in {next_delay}s (attempt {attempt}/{AUTO_RESTART_MAX_ATTEMPTS})..."
+                            ),
+                        );
                     }
                 }
             }
@@ -940,5 +1451,85 @@ mod window_option_tests {
         assert!(text.contains("pauseOnLostFocus:false\n"));
         assert!(!text.contains("pauseOnLostFocus:true"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detect_session_restart_error_matches_expected_lines() {
+        assert_eq!(
+            detect_session_restart_error(
+                "[12:00:01] [Render thread/INFO]: Failed to login: Invalid session (Try restarting your game and the launcher)"
+            ),
+            Some("Invalid session")
+        );
+        assert_eq!(
+            detect_session_restart_error("Disconnected: INVALID SESSION"),
+            Some("Invalid session")
+        );
+        assert_eq!(
+            detect_session_restart_error("Authentication failed. Try restarting your client."),
+            Some("Restart client required")
+        );
+        assert_eq!(
+            detect_session_restart_error("Your session has expired."),
+            Some("Session has expired")
+        );
+        assert_eq!(
+            detect_session_restart_error("Disconnecting Bot01: Failed to verify username!"),
+            Some("Failed to verify username")
+        );
+        assert_eq!(
+            detect_session_restart_error("Not authenticated with Minecraft.net"),
+            Some("Not authenticated with Minecraft.net")
+        );
+        assert_eq!(
+            detect_session_restart_error("[MUB] Detected Invalid session in logs; restarting"),
+            None
+        );
+        assert_eq!(
+            detect_session_restart_error("[12:00:01] [Render thread/INFO]: [CHAT] <Player> invalid"),
+            None
+        );
+        assert_eq!(
+            detect_session_restart_error("[12:00:01] [Render thread/INFO]: Connection lost: Timed out"),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_restart_backoff_and_profile_serde_defaults() {
+        assert_eq!(auto_restart_backoff_secs(1), 5);
+        assert_eq!(auto_restart_backoff_secs(2), 10);
+        assert_eq!(auto_restart_backoff_secs(3), 20);
+        assert_eq!(auto_restart_backoff_secs(4), 40);
+        assert_eq!(auto_restart_backoff_secs(5), 60);
+        assert_eq!(auto_restart_backoff_secs(9), 60);
+
+        let mut bot = Profile::new("bot", crate::profile::ProfileKind::Bot, "1.21.4", ModLoader::Vanilla);
+        assert!(!bot.auto_restart);
+        let mut v = serde_json::to_value(&bot).unwrap();
+        v.as_object_mut().unwrap().remove("auto_restart");
+        let legacy: Profile = serde_json::from_value(v).unwrap();
+        assert!(!legacy.auto_restart);
+
+        bot.auto_restart = true;
+        let roundtrip: Profile = serde_json::from_value(serde_json::to_value(&bot).unwrap()).unwrap();
+        assert!(roundtrip.auto_restart);
+    }
+
+    #[test]
+    fn account_proactive_refresh_checks_msa_and_remaining_time() {
+        let mut offline = Account::new_offline("Bot01", crate::account::AccountRole::Bot);
+        assert!(!offline.needs_proactive_refresh(chrono::Duration::hours(6)));
+
+        offline.msa_refresh_token = Some("refresh-tok".into());
+        assert!(offline.needs_proactive_refresh(chrono::Duration::hours(6)));
+
+        offline.mc_access_token = Some("mc-tok".into());
+        offline.mc_token_expires_at = Some(Utc::now() + chrono::Duration::hours(2));
+        assert!(offline.is_token_valid());
+        assert!(offline.needs_proactive_refresh(chrono::Duration::hours(6)));
+
+        offline.mc_token_expires_at = Some(Utc::now() + chrono::Duration::hours(12));
+        assert!(!offline.needs_proactive_refresh(chrono::Duration::hours(6)));
     }
 }

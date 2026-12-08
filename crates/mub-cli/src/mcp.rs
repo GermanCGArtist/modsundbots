@@ -339,6 +339,7 @@ fn tool_definitions() -> Vec<Value> {
                     "quick_connect": { "type": "string", "description": "Optional server host:port to auto-join on launch" },
                     "memory_min_mb": { "type": "integer", "description": "Optional minimum JVM heap MB" },
                     "memory_max_mb": { "type": "integer", "description": "Optional maximum JVM heap MB" },
+                    "auto_restart": { "type": "boolean", "description": "Automatically restart with a fresh auth token on Invalid session errors or crashes (default false)" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags" }
                 },
                 "required": ["name", "mc_version"]
@@ -397,7 +398,8 @@ fn tool_definitions() -> Vec<Value> {
                     "java_path": { "type": "string" },
                     "jvm_args": { "type": "array", "items": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "hide_window": { "type": ["boolean", "null"], "description": "Hide the game window on launch (null = default: bots hidden, players shown)" }
+                    "hide_window": { "type": ["boolean", "null"], "description": "Hide the game window on launch (null = default: bots hidden, players shown)" },
+                    "auto_restart": { "type": "boolean", "description": "Automatically restart with a fresh auth token on Invalid session errors or crashes" }
                 },
                 "required": ["profile"]
             }
@@ -933,6 +935,9 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
             if let Some(max) = args.get("memory_max_mb").and_then(|v| v.as_u64()) {
                 profile.memory_max_mb = max as u32;
             }
+            if let Some(ar) = args.get("auto_restart").and_then(|v| v.as_bool()) {
+                profile.auto_restart = ar;
+            }
             if let Some(tags) = args.get("tags").and_then(|v| v.as_array()) {
                 profile.tags = tags
                     .iter()
@@ -1012,6 +1017,9 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
             }
             if let Some(v) = args.get("hide_window") {
                 p.hide_window = v.as_bool();
+            }
+            if let Some(ar) = args.get("auto_restart").and_then(|v| v.as_bool()) {
+                p.auto_restart = ar;
             }
             if let Some(min) = args.get("memory_min_mb").and_then(|v| v.as_u64()) {
                 p.memory_min_mb = min as u32;
@@ -1534,7 +1542,7 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
                     skipped.push(json!({ "profile": prof.name, "reason": "assigned account missing" }));
                     continue;
                 };
-                let acc = refresh_if_needed(&settings, &mut accounts, acc).await?;
+                let acc = refresh_if_needed(&settings, &mut accounts, acc, prof.auto_restart).await?;
                 items.push((prof.clone(), acc));
             }
             state.save_accounts(&accounts)?;
@@ -1586,7 +1594,7 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
                     .get(acc_id)
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("Assigned account missing for '{}'", prof.name))?;
-                let acc = refresh_if_needed(&settings, &mut accounts, acc).await?;
+                let acc = refresh_if_needed(&settings, &mut accounts, acc, prof.auto_restart).await?;
                 items.push((prof, acc));
             }
             state.save_accounts(&accounts)?;
@@ -2203,8 +2211,12 @@ async fn refresh_if_needed(
     settings: &LauncherSettings,
     accounts: &mut AccountStore,
     acc: Account,
+    proactive: bool,
 ) -> Result<Account> {
-    if acc.is_msa() && !acc.is_token_valid() {
+    if acc.is_msa()
+        && (!acc.is_token_valid()
+            || (proactive && acc.needs_proactive_refresh(chrono::Duration::hours(6))))
+    {
         let client = MsaAuthClient::new(&settings.msa_client_id);
         let refreshed = client.refresh_account(&acc).await?;
         accounts.upsert(refreshed.clone());
@@ -2275,6 +2287,7 @@ fn profile_summary(paths: &AppPaths, p: &Profile, accounts: &AccountStore) -> Va
         "quick_connect": p.quick_connect,
         "memory_min_mb": p.memory_min_mb,
         "memory_max_mb": p.memory_max_mb,
+        "auto_restart": p.auto_restart,
         "mods_count": mods_count,
     })
 }

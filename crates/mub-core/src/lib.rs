@@ -41,7 +41,10 @@ pub use java::{
     detect_java_installations_with_paths, ensure_java_for_mc, pick_best_java, required_java_major,
     resolve_java_for_mc,
 };
-pub use launcher::{InstanceManager, InstanceState, InstanceStatus, prepare_profile_version};
+pub use launcher::{
+    InstanceManager, InstanceState, InstanceStatus, detect_session_restart_error,
+    prepare_profile_version,
+};
 pub use running::{RunningRecord, RunningStore};
 pub use modpack::{
     ModpackImportResult, MrpackEnv, MrpackFile, MrpackIndex, RestrictedPackFile, export_mrpack,

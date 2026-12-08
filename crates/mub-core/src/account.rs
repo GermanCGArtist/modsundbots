@@ -66,6 +66,16 @@ impl Account {
         }
     }
 
+    pub fn needs_proactive_refresh(&self, min_remaining: chrono::Duration) -> bool {
+        if !self.is_msa() {
+            return false;
+        }
+        match (&self.mc_access_token, self.mc_token_expires_at) {
+            (Some(_), Some(exp)) => exp <= Utc::now() + min_remaining,
+            _ => true,
+        }
+    }
+
     pub fn is_msa(&self) -> bool {
         self.msa_refresh_token.is_some()
     }
