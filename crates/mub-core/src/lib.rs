@@ -1,4 +1,5 @@
 pub mod account;
+pub mod archive;
 pub mod catalog;
 pub mod collection;
 pub mod curseforge;
@@ -17,6 +18,13 @@ pub mod running;
 pub mod updater;
 
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
+pub use archive::{
+    ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig, ArchiveRepoStore,
+    ArchiveSnapshot, ImportedResticInfo, RebuildScope, RebuildTarget, RepoSource, ToolHealth,
+    available_disk_bytes, check_repo, check_tool_health, compare_day_labels,
+    import_existing_restic_repo, init_local_repo, list_snapshots, measure_local_repo_bytes,
+    rebuild_snapshots, run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
+};
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
     CatalogSearchResponse, CatalogSort, CatalogVersion, ContentKind, ContentSource,

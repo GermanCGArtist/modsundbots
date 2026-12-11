@@ -94,6 +94,7 @@ pub enum NavIcon {
     Console,
     Wall,
     Replays,
+    Archives,
     Config,
 }
 
@@ -1431,6 +1432,14 @@ fn paint_pixel_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Col
             px(3, 2, 1, 6);
             px(6, 2, 1, 6);
             px(4, 4, 2, 2);
+        }
+        NavIcon::Archives => {
+            // Archive box / vault icon
+            px(1, 1, 8, 2);
+            px(1, 3, 1, 6);
+            px(8, 3, 1, 6);
+            px(1, 8, 8, 1);
+            px(3, 5, 4, 1);
         }
         NavIcon::Config => {
             px(1, 2, 8, 1);

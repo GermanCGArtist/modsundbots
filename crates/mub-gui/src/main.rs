@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive_view;
 mod instance_view;
 mod markdown;
 mod mods_view;
@@ -14,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Margin, Order, RichText, Stroke};
+use archive_view::{ArchiveAction, ArchiveViewState};
 use instance_view::{
     InstanceAction, InstanceDetailState, LogLevelFilter, format_playtime, log_line_color,
     matches_log_filter, render_blinking_cursor,
@@ -142,6 +144,7 @@ pub struct VersionPickerCache {
 impl VersionPickerCache {
     fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+
         Self {
             mc_versions: Vec::new(),
             mc_loading: false,
@@ -536,6 +539,7 @@ enum ActiveView {
     Console,
     Wall,
     Replays,
+    Archives,
     Config,
 }
 
@@ -668,6 +672,7 @@ struct MubApp {
 
     // Flashback Replays Manager & Splicer
     replays: ReplaysViewState,
+    archive: ArchiveViewState,
     last_replay_scan: Instant,
     auto_spliced_sessions: HashSet<String>,
 
@@ -797,6 +802,8 @@ impl MubApp {
             ctx_rep.request_repaint();
         });
 
+        let archive = ArchiveViewState::new(&paths);
+
         Self {
             rt,
             paths,
@@ -867,6 +874,7 @@ impl MubApp {
             confirm_delete_account: None,
             wall: WallState::new(&cc.egui_ctx),
             replays: ReplaysViewState::new(),
+            archive,
             last_replay_scan: Instant::now(),
             auto_spliced_sessions: HashSet::new(),
             console_profile_id: first_profile_id,
@@ -1629,6 +1637,11 @@ impl MubApp {
         if dropped.is_empty() {
             return;
         }
+        if self.active_view == ActiveView::Archives {
+            let dropped_paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+            self.archive.enqueue_dropped_paths(&self.rt, ctx, dropped_paths);
+            return;
+        }
         for file in dropped {
             let Some(path) = file.path else {
                 continue;
@@ -1794,6 +1807,7 @@ impl MubApp {
             }
             ActiveView::Wall => "~/wall".to_string(),
             ActiveView::Replays => "~/replays".to_string(),
+            ActiveView::Archives => "~/archives".to_string(),
             ActiveView::Config => "~/config".to_string(),
         }
     }
@@ -2135,6 +2149,7 @@ impl eframe::App for MubApp {
                         } else {
                             (None, palette.focus)
                         };
+                    let arch_badge = format!("[{:02}]", self.archive.store.repos.len());
                     let nav_items = [
                     (
                         ActiveView::Instances,
@@ -2193,8 +2208,16 @@ impl eframe::App for MubApp {
                         replays_badge_col,
                     ),
                     (
-                        ActiveView::Config,
+                        ActiveView::Archives,
                         "08",
+                        NavIcon::Archives,
+                        "ARCHIVES",
+                        Some(arch_badge.as_str()),
+                        palette.focus,
+                    ),
+                    (
+                        ActiveView::Config,
+                        "09",
                         NavIcon::Config,
                         "CONFIG",
                         config_badge,
@@ -2501,6 +2524,17 @@ impl eframe::App for MubApp {
                             .ui(ui, &palette, &self.profiles, &self.settings);
                     self.handle_replays_actions(actions, ctx);
                 }
+                ActiveView::Archives => {
+                    let actions = self.archive.ui(
+                        ui,
+                        ctx,
+                        &palette,
+                        &self.rt,
+                        &self.paths,
+                        &self.profiles,
+                    );
+                    self.handle_archive_actions(actions);
+                }
                 ActiveView::Config => self.ui_config(ui, ctx, &palette),
             });
 
@@ -2522,9 +2556,20 @@ impl eframe::App for MubApp {
                         palette.focus,
                         Margin::same(24),
                         |ui| {
+                            let (drop_title, drop_sub) = if self.active_view == ActiveView::Archives {
+                                (
+                                    "DROP WORLD .ZIP FILES OR FOLDERS TO ARCHIVE",
+                                    "Folder of Day_* zips, single world folder, or loose .zip files -> Deduplicate & Rebuild",
+                                )
+                            } else {
+                                (
+                                    "DROP FILES TO IMPORT / INSTALL",
+                                    ".mrpack / .zip -> Import Modpack as new Profile\n.jar -> Install Mod to target profile's mods/",
+                                )
+                            };
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("DROP FILES TO IMPORT / INSTALL")
+                                    RichText::new(drop_title)
                                         .monospace()
                                         .size(15.0)
                                         .strong()
@@ -2532,12 +2577,10 @@ impl eframe::App for MubApp {
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new(
-                                        ".mrpack / .zip -> Import Modpack as new Profile\n.jar -> Install Mod to target profile's mods/",
-                                    )
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.ink_dim),
+                                    RichText::new(drop_sub)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(palette.ink_dim),
                                 );
                             });
                         },
@@ -2898,6 +2941,19 @@ impl MubApp {
         }
     }
 
+    fn handle_archive_actions(&mut self, actions: Vec<ArchiveAction>) {
+        for action in actions {
+            match action {
+                ArchiveAction::Toast(tone, msg) => {
+                    self.push_toast(tone, msg);
+                }
+                ArchiveAction::TaskProgress(prog) => {
+                    self.task_progress = prog;
+                }
+            }
+        }
+    }
+
     fn handle_instance_actions(&mut self, actions: Vec<InstanceAction>) {
         for action in actions {
             match action {
@@ -3067,7 +3123,8 @@ impl MubApp {
                         ("> go console", "05 CONSOLE", palette.mr, 4),
                         ("> go wall (bot thumbnails)", "06 WALL", palette.bot, 9),
                         ("> go replays (flashback manager)", "07 REPLAYS", palette.danger, 10),
-                        ("> go config", "08 CONFIG", palette.meta, 5),
+                        ("> go world archives (restic + gdrive)", "08 ARCHIVES", palette.focus, 11),
+                        ("> go config", "09 CONFIG", palette.meta, 5),
                         ("> launch all bots (staggered)", "SWARM", palette.bot, 6),
                         ("> stop all active instances", "SIGKILL", palette.danger, 7),
                     ];
@@ -3089,6 +3146,7 @@ impl MubApp {
                                 8 => self.active_view = ActiveView::Collections,
                                 9 => self.active_view = ActiveView::Wall,
                                 10 => self.active_view = ActiveView::Replays,
+                                11 => self.active_view = ActiveView::Archives,
                                 _ => {}
                             }
                         }

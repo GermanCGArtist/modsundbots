@@ -54,6 +54,14 @@ impl AppPaths {
         self.root.join("settings.json")
     }
 
+    pub fn archives_file(&self) -> PathBuf {
+        self.root.join("archives.json")
+    }
+
+    pub fn archive_staging_dir(&self) -> PathBuf {
+        self.root.join("archive_stage")
+    }
+
     pub fn shared_dir(&self) -> PathBuf {
         self.root.join("shared")
     }

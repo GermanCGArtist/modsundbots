@@ -1,0 +1,2242 @@
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use eframe::egui::{self, Margin, RichText};
+use mub_core::{
+    AppPaths, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
+    ArchiveRepoStore, ArchiveSnapshot, ImportedResticInfo, ProfileStore, RebuildScope,
+    RebuildTarget, RepoSource, ToolHealth, check_repo, check_tool_health,
+    import_existing_restic_repo, init_local_repo, list_snapshots, measure_local_repo_bytes,
+    open_in_file_manager, rebuild_snapshots, run_archive_queue, scan_dropped_paths,
+    sync_repo_to_gdrive,
+};
+use tokio::sync::mpsc;
+
+use crate::ToastTone;
+use crate::theme::{self, ButtonTone, Palette};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveSubTab {
+    ImportDedup,
+    SnapshotsRebuild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportModalTab {
+    FromResticRepo,
+    FromWorldFolder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildModeChoice {
+    Folder,
+    Zip,
+    InstanceSaves,
+}
+
+pub enum ArchiveAction {
+    Toast(ToastTone, String),
+    TaskProgress(Option<(f32, String)>),
+}
+
+enum ArchiveBgEvent {
+    ToolHealthLoaded(ToolHealth),
+    SnapshotsLoaded {
+        repo_id: String,
+        source: RepoSource,
+        snapshots: Vec<ArchiveSnapshot>,
+        local_bytes: Option<(u64, usize)>,
+    },
+    SnapshotsError {
+        repo_id: String,
+        error: String,
+    },
+    RepoCreated(ArchiveRepoConfig),
+    ExistingResticImported {
+        info: ImportedResticInfo,
+        is_remote: bool,
+        raw_target: String,
+        password: String,
+        paired_local_or_remote: String,
+    },
+    WorldFolderImported {
+        cfg: ArchiveRepoConfig,
+        scan_folder: PathBuf,
+    },
+    ScanFinished {
+        items: Vec<ArchiveQueueItem>,
+        source_summary: String,
+    },
+    CheckFinished(Result<String, String>),
+    Progress(ArchiveProgressEvent),
+    OpError(String),
+}
+
+pub struct ArchiveViewState {
+    pub store: ArchiveRepoStore,
+    pub selected_repo_id: Option<String>,
+    pub sub_tab: ArchiveSubTab,
+
+    pub tool_health: ToolHealth,
+    tool_health_requested: bool,
+
+    // Snapshots cache for active repo
+    pub snapshot_source: RepoSource,
+    pub snapshots: Vec<ArchiveSnapshot>,
+    pub loading_snapshots: bool,
+    pub local_repo_stats: Option<(u64, usize)>,
+    loaded_repo_key: Option<(String, RepoSource)>,
+
+    // Import & Dedup queue
+    pub manual_scan_path: String,
+    pub scanning: bool,
+    pub queue: Vec<ArchiveQueueItem>,
+    pub queue_filter: String,
+    pub queue_status_msg: String,
+
+    // Active background job
+    pub job_running: bool,
+    pub job_label: String,
+    pub job_progress: f32,
+    pub upload_pending_after_job: bool,
+    pub job_logs: VecDeque<String>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+
+    // Snapshots & Rebuild state
+    pub snap_search: String,
+    pub selected_snapshot_ids: HashSet<String>,
+    pub range_input: String,
+    rebuild_scope: RebuildScope,
+    rebuild_mode: RebuildModeChoice,
+    pub rebuild_dest_folder: String,
+    pub rebuild_zip_folder: String,
+    pub rebuild_profile_id: Option<String>,
+    pub rebuild_world_prefix: String,
+    pub last_rebuild_outputs: Vec<PathBuf>,
+
+    // Modals: New Repo / Edit Repo / Import Existing
+    show_new_repo_modal: bool,
+    editing_repo_id: Option<String>,
+    form_name: String,
+    form_project_tag: String,
+    form_local_path: String,
+    form_password: String,
+    form_rclone_remote: String,
+    form_staging_dir: String,
+    form_min_free_gb: String,
+    form_source_folder: String,
+
+    show_import_modal: bool,
+    import_modal_tab: ImportModalTab,
+    imp_restic_is_remote: bool,
+    imp_restic_target: String,
+    imp_restic_password: String,
+    imp_restic_pair: String,
+    imp_world_folder: String,
+    imp_world_repo_name: String,
+    imp_world_repo_path: String,
+    imp_world_password: String,
+    imp_world_rclone: String,
+    modal_busy: bool,
+
+    tx: mpsc::UnboundedSender<ArchiveBgEvent>,
+    rx: mpsc::UnboundedReceiver<ArchiveBgEvent>,
+}
+
+impl ArchiveViewState {
+    pub fn new(paths: &AppPaths) -> Self {
+        let store = ArchiveRepoStore::load(&paths.archives_file()).unwrap_or_default();
+        let selected_repo_id = store.repos.first().map(|r| r.id.clone());
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        Self {
+            store,
+            selected_repo_id,
+            sub_tab: ArchiveSubTab::ImportDedup,
+            tool_health: ToolHealth::default(),
+            tool_health_requested: false,
+            snapshot_source: RepoSource::Local,
+            snapshots: Vec::new(),
+            loading_snapshots: false,
+            local_repo_stats: None,
+            loaded_repo_key: None,
+            manual_scan_path: String::new(),
+            scanning: false,
+            queue: Vec::new(),
+            queue_filter: String::new(),
+            queue_status_msg: String::new(),
+            job_running: false,
+            job_label: String::new(),
+            job_progress: 0.0,
+            upload_pending_after_job: false,
+            job_logs: VecDeque::with_capacity(200),
+            cancel_flag: None,
+            snap_search: String::new(),
+            selected_snapshot_ids: HashSet::new(),
+            range_input: String::new(),
+            rebuild_scope: RebuildScope::WorldOnly,
+            rebuild_mode: RebuildModeChoice::Folder,
+            rebuild_dest_folder: String::new(),
+            rebuild_zip_folder: String::new(),
+            rebuild_profile_id: None,
+            rebuild_world_prefix: "rebuilt".to_string(),
+            last_rebuild_outputs: Vec::new(),
+            show_new_repo_modal: false,
+            editing_repo_id: None,
+            form_name: String::new(),
+            form_project_tag: String::new(),
+            form_local_path: String::new(),
+            form_password: String::new(),
+            form_rclone_remote: String::new(),
+            form_staging_dir: String::new(),
+            form_min_free_gb: "50".to_string(),
+            form_source_folder: String::new(),
+            show_import_modal: false,
+            import_modal_tab: ImportModalTab::FromResticRepo,
+            imp_restic_is_remote: false,
+            imp_restic_target: String::new(),
+            imp_restic_password: String::new(),
+            imp_restic_pair: String::new(),
+            imp_world_folder: String::new(),
+            imp_world_repo_name: String::new(),
+            imp_world_repo_path: String::new(),
+            imp_world_password: String::new(),
+            imp_world_rclone: String::new(),
+            modal_busy: false,
+            tx,
+            rx,
+        }
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        if self.job_logs.len() >= 250 {
+            self.job_logs.pop_front();
+        }
+        self.job_logs.push_back(msg.into());
+    }
+
+    fn active_repo(&self) -> Option<&ArchiveRepoConfig> {
+        self.selected_repo_id
+            .as_deref()
+            .and_then(|id| self.store.get(id))
+    }
+
+    fn active_repo_mut(&mut self) -> Option<&mut ArchiveRepoConfig> {
+        let id = self.selected_repo_id.clone()?;
+        self.store.get_mut(&id)
+    }
+
+    fn existing_day_tags(&self) -> HashSet<String> {
+        self.snapshots
+            .iter()
+            .filter_map(|s| s.day_tag.clone())
+            .collect()
+    }
+
+    fn refresh_existing_flags_in_queue(&mut self) {
+        let existing = self.existing_day_tags();
+        for item in &mut self.queue {
+            let was_in_repo = item.already_in_repo;
+            item.already_in_repo = existing.contains(&item.label);
+            if !was_in_repo && item.already_in_repo {
+                item.selected = false;
+            }
+        }
+    }
+
+    pub fn enqueue_dropped_paths(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.active_repo().is_none() {
+            self.push_log("No archive repository selected — create or import a repo first.");
+            self.show_import_modal = true;
+            return;
+        }
+        self.sub_tab = ArchiveSubTab::ImportDedup;
+        self.spawn_scan_paths(rt, ctx, paths);
+    }
+
+    fn spawn_scan_paths(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+    ) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let existing = self.existing_day_tags();
+        let summary = if paths.len() == 1 {
+            paths[0].display().to_string()
+        } else {
+            format!("{} dropped path(s)", paths.len())
+        };
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rt.spawn(async move {
+            let items =
+                tokio::task::spawn_blocking(move || scan_dropped_paths(&paths, &existing))
+                    .await
+                    .unwrap_or_default();
+            let _ = tx.send(ArchiveBgEvent::ScanFinished {
+                items,
+                source_summary: summary,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_refresh_snapshots(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        repo: ArchiveRepoConfig,
+        source: RepoSource,
+    ) {
+        self.loading_snapshots = true;
+        self.loaded_repo_key = Some((repo.id.clone(), source));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rt.spawn(async move {
+            let local_bytes = if let Some(ref lp) = repo.local_repo_path {
+                let p = lp.clone();
+                tokio::task::spawn_blocking(move || measure_local_repo_bytes(&p))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            match list_snapshots(&repo, source).await {
+                Ok(snaps) => {
+                    let _ = tx.send(ArchiveBgEvent::SnapshotsLoaded {
+                        repo_id: repo.id,
+                        source,
+                        snapshots: snaps,
+                        local_bytes,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(ArchiveBgEvent::SnapshotsError {
+                        repo_id: repo.id,
+                        error: e.to_string(),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_sync_gdrive(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        repo: ArchiveRepoConfig,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.job_running = true;
+        self.job_label = format!("Syncing {} -> Google Drive...", repo.name);
+        self.job_progress = 0.25;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rt.spawn(async move {
+            let (ptx, mut prx) = mpsc::unbounded_channel();
+            let fwd_tx = tx.clone();
+            let fwd_ctx = ctx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(ev) = prx.recv().await {
+                    let _ = fwd_tx.send(ArchiveBgEvent::Progress(ev));
+                    fwd_ctx.request_repaint();
+                }
+            });
+            sync_repo_to_gdrive(repo, cancel, ptx).await;
+            let _ = fwd.await;
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_events(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                ArchiveBgEvent::ToolHealthLoaded(h) => {
+                    self.tool_health = h;
+                }
+                ArchiveBgEvent::SnapshotsLoaded {
+                    repo_id,
+                    source,
+                    snapshots,
+                    local_bytes,
+                } => {
+                    if self.selected_repo_id.as_deref() == Some(&repo_id) {
+                        self.loading_snapshots = false;
+                        self.snapshots = snapshots;
+                        self.snapshot_source = source;
+                        if let Some(lb) = local_bytes {
+                            self.local_repo_stats = Some(lb);
+                        }
+                        self.refresh_existing_flags_in_queue();
+                    }
+                }
+                ArchiveBgEvent::SnapshotsError { repo_id, error } => {
+                    if self.selected_repo_id.as_deref() == Some(&repo_id) {
+                        self.loading_snapshots = false;
+                        self.snapshots.clear();
+                        self.push_log(format!("Snapshot load error: {error}"));
+                        actions.push(ArchiveAction::Toast(ToastTone::Warn, error));
+                    }
+                }
+                ArchiveBgEvent::RepoCreated(cfg) => {
+                    self.modal_busy = false;
+                    self.show_new_repo_modal = false;
+                    self.editing_repo_id = None;
+                    let id = cfg.id.clone();
+                    let name = cfg.name.clone();
+                    let source = if cfg.has_local() {
+                        RepoSource::Local
+                    } else {
+                        RepoSource::GoogleDrive
+                    };
+                    self.store.upsert(cfg.clone());
+                    let _ = self.store.save(&paths.archives_file());
+                    self.selected_repo_id = Some(id);
+                    self.snapshot_source = source;
+                    self.loaded_repo_key = None;
+                    actions.push(ArchiveAction::Toast(
+                        ToastTone::Mr,
+                        format!("Saved archive repository '{name}'"),
+                    ));
+                    self.spawn_refresh_snapshots(rt, ctx, cfg, source);
+                }
+                ArchiveBgEvent::ExistingResticImported {
+                    info,
+                    is_remote,
+                    raw_target,
+                    password,
+                    paired_local_or_remote,
+                } => {
+                    self.modal_busy = false;
+                    self.show_import_modal = false;
+                    let (local_path, rclone_remote) = if is_remote {
+                        let lp = paired_local_or_remote.trim();
+                        (
+                            if lp.is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(lp))
+                            },
+                            Some(raw_target.trim().to_string()),
+                        )
+                    } else {
+                        let rr = paired_local_or_remote.trim();
+                        (
+                            Some(PathBuf::from(raw_target.trim())),
+                            if rr.is_empty() {
+                                None
+                            } else {
+                                Some(rr.to_string())
+                            },
+                        )
+                    };
+                    let mut cfg = ArchiveRepoConfig::new(
+                        info.suggested_name.clone(),
+                        info.suggested_project_tag.clone(),
+                        local_path,
+                        password,
+                        rclone_remote,
+                    );
+                    if cfg.rclone_remote.is_none() {
+                        cfg.upload_after_archive = false;
+                    }
+                    let id = cfg.id.clone();
+                    let src = if cfg.has_local() {
+                        RepoSource::Local
+                    } else {
+                        RepoSource::GoogleDrive
+                    };
+                    self.store.upsert(cfg.clone());
+                    let _ = self.store.save(&paths.archives_file());
+                    self.selected_repo_id = Some(id);
+                    self.snapshot_source = src;
+                    self.snapshots = info.snapshots;
+                    self.loaded_repo_key = Some((cfg.id.clone(), src));
+                    if let Some(ref lp) = cfg.local_repo_path {
+                        self.local_repo_stats = Some(measure_local_repo_bytes(lp));
+                    } else {
+                        self.local_repo_stats = None;
+                    }
+                    self.push_log(format!(
+                        "Imported existing Restic repo '{}' ({} snapshots).",
+                        cfg.name, info.snapshot_count
+                    ));
+                    actions.push(ArchiveAction::Toast(
+                        ToastTone::Mr,
+                        format!(
+                            "Imported '{}' ({} snapshots)",
+                            cfg.name, info.snapshot_count
+                        ),
+                    ));
+                }
+                ArchiveBgEvent::WorldFolderImported { cfg, scan_folder } => {
+                    self.modal_busy = false;
+                    self.show_import_modal = false;
+                    let id = cfg.id.clone();
+                    let name = cfg.name.clone();
+                    self.store.upsert(cfg.clone());
+                    let _ = self.store.save(&paths.archives_file());
+                    self.selected_repo_id = Some(id);
+                    self.snapshot_source = RepoSource::Local;
+                    self.sub_tab = ArchiveSubTab::ImportDedup;
+                    self.manual_scan_path = scan_folder.display().to_string();
+                    self.spawn_refresh_snapshots(rt, ctx, cfg, RepoSource::Local);
+                    self.spawn_scan_paths(rt, ctx, vec![scan_folder]);
+                    actions.push(ArchiveAction::Toast(
+                        ToastTone::Mr,
+                        format!("Imported world archive '{name}' & scanning folder..."),
+                    ));
+                }
+                ArchiveBgEvent::ScanFinished {
+                    items,
+                    source_summary,
+                } => {
+                    self.scanning = false;
+                    let count = items.len();
+                    let new_count = items.iter().filter(|i| i.selected).count();
+                    self.queue = items;
+                    self.queue_status_msg = format!(
+                        "Scanned {source_summary}: {count} item(s) found ({new_count} selected new)."
+                    );
+                    self.push_log(self.queue_status_msg.clone());
+                }
+                ArchiveBgEvent::CheckFinished(res) => {
+                    self.job_running = false;
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match res {
+                        Ok(msg) => {
+                            self.push_log(format!("restic check OK:\n{msg}"));
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Mr,
+                                "Repository integrity check passed!".into(),
+                            ));
+                        }
+                        Err(e) => {
+                            self.push_log(format!("restic check FAILED: {e}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, e));
+                        }
+                    }
+                }
+                ArchiveBgEvent::OpError(err) => {
+                    self.modal_busy = false;
+                    self.job_running = false;
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    self.push_log(format!("ERROR: {err}"));
+                    actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                }
+                ArchiveBgEvent::Progress(pev) => match pev {
+                    ArchiveProgressEvent::Stage {
+                        index,
+                        total,
+                        label,
+                        message,
+                    } => {
+                        let frac = if total > 0 {
+                            ((index.saturating_sub(1)) as f32 / total as f32).clamp(0.02, 0.98)
+                        } else {
+                            0.5
+                        };
+                        self.job_progress = frac;
+                        self.job_label = format!("[{index}/{total}] {label}: {message}");
+                        actions.push(ArchiveAction::TaskProgress(Some((
+                            frac,
+                            self.job_label.clone(),
+                        ))));
+                    }
+                    ArchiveProgressEvent::ItemFinished {
+                        index,
+                        total,
+                        label,
+                        mode,
+                        snapshot_id,
+                        raw_bytes,
+                        packed_added,
+                        elapsed_secs,
+                    } => {
+                        let saved_pct = if raw_bytes > 0 {
+                            (1.0 - (packed_added as f64 / raw_bytes as f64)) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let line = format!(
+                            "[{index}/{total}] {label} ({}) -> snap={snapshot_id} | {} -> {} ({saved_pct:.1}% saved) in {elapsed_secs:.1}s",
+                            mode.label(),
+                            fmt_bytes(raw_bytes),
+                            fmt_bytes(packed_added)
+                        );
+                        self.push_log(line);
+                        self.job_progress = if total > 0 {
+                            (index as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        for q in &mut self.queue {
+                            if q.label == label {
+                                q.already_in_repo = true;
+                                q.selected = false;
+                            }
+                        }
+                    }
+                    ArchiveProgressEvent::ItemSkipped {
+                        index,
+                        total,
+                        label,
+                        reason,
+                    } => {
+                        self.push_log(format!("[{index}/{total}] {label} SKIPPED ({reason})"));
+                    }
+                    ArchiveProgressEvent::SyncProgress { line } => {
+                        self.job_label = format!("GDrive: {line}");
+                        actions.push(ArchiveAction::TaskProgress(Some((
+                            0.6,
+                            self.job_label.clone(),
+                        ))));
+                    }
+                    ArchiveProgressEvent::Log(msg) => {
+                        self.push_log(msg);
+                    }
+                    ArchiveProgressEvent::Completed {
+                        processed,
+                        total_raw,
+                        total_packed_added,
+                        cancelled,
+                    } => {
+                        let saved = if total_raw > 0 {
+                            (1.0 - (total_packed_added as f64 / total_raw as f64)) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let msg = if cancelled {
+                            format!(
+                                "Archive paused/cancelled after {processed} item(s): {} -> {} ({saved:.1}% saved).",
+                                fmt_bytes(total_raw),
+                                fmt_bytes(total_packed_added)
+                            )
+                        } else {
+                            format!(
+                                "Archive complete ({processed} snapshot(s)): {} -> {} ({saved:.1}% saved).",
+                                fmt_bytes(total_raw),
+                                fmt_bytes(total_packed_added)
+                            )
+                        };
+                        self.push_log(msg.clone());
+                        if let Some(repo) = self.active_repo().cloned() {
+                            self.spawn_refresh_snapshots(rt, ctx, repo.clone(), self.snapshot_source);
+                            if !cancelled && self.upload_pending_after_job && repo.has_remote() {
+                                self.upload_pending_after_job = false;
+                                self.spawn_sync_gdrive(rt, ctx, repo);
+                                continue;
+                            }
+                        }
+                        self.upload_pending_after_job = false;
+                        self.job_running = false;
+                        self.job_progress = 1.0;
+                        actions.push(ArchiveAction::TaskProgress(None));
+                        actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                    }
+                    ArchiveProgressEvent::SyncCompleted { cancelled } => {
+                        self.job_running = false;
+                        self.job_progress = 1.0;
+                        actions.push(ArchiveAction::TaskProgress(None));
+                        let msg = if cancelled {
+                            "Google Drive sync cancelled (resumable anytime).".to_string()
+                        } else {
+                            "Google Drive sync complete!".to_string()
+                        };
+                        self.push_log(msg.clone());
+                        actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                    }
+                    ArchiveProgressEvent::RebuildFinished {
+                        rebuilt,
+                        output_paths,
+                    } => {
+                        self.job_running = false;
+                        self.job_progress = 1.0;
+                        actions.push(ArchiveAction::TaskProgress(None));
+                        self.last_rebuild_outputs = output_paths;
+                        let msg = format!("Rebuilt {rebuilt} snapshot(s) successfully.");
+                        self.push_log(msg.clone());
+                        actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                    }
+                    ArchiveProgressEvent::Error(err) => {
+                        self.upload_pending_after_job = false;
+                        self.job_running = false;
+                        actions.push(ArchiveAction::TaskProgress(None));
+                        self.push_log(format!("ERROR: {err}"));
+                        actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        profiles: &ProfileStore,
+    ) -> Vec<ArchiveAction> {
+        let mut actions = Vec::new();
+        self.drain_events(rt, ctx, paths, &mut actions);
+
+        if !self.tool_health_requested {
+            self.tool_health_requested = true;
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            rt.spawn(async move {
+                let h = check_tool_health().await;
+                let _ = tx.send(ArchiveBgEvent::ToolHealthLoaded(h));
+                ctx_c.request_repaint();
+            });
+        }
+
+        // Auto-load snapshots when switching repo or source
+        if let Some(repo) = self.active_repo().cloned() {
+            let desired_source = if self.snapshot_source == RepoSource::Local && !repo.has_local()
+            {
+                RepoSource::GoogleDrive
+            } else if self.snapshot_source == RepoSource::GoogleDrive && !repo.has_remote() {
+                RepoSource::Local
+            } else {
+                self.snapshot_source
+            };
+            if desired_source != self.snapshot_source {
+                self.snapshot_source = desired_source;
+            }
+            let key = (repo.id.clone(), self.snapshot_source);
+            if self.loaded_repo_key.as_ref() != Some(&key) && !self.loading_snapshots {
+                self.spawn_refresh_snapshots(rt, ctx, repo, self.snapshot_source);
+            }
+        }
+
+        // Default rebuild destinations
+        if self.rebuild_dest_folder.is_empty() {
+            self.rebuild_dest_folder = paths.root.join("rebuilt_worlds").display().to_string();
+        }
+        if self.rebuild_zip_folder.is_empty() {
+            self.rebuild_zip_folder = paths.root.join("rebuilt_zips").display().to_string();
+        }
+        if self.rebuild_profile_id.is_none() {
+            self.rebuild_profile_id = profiles.profiles.first().map(|p| p.id.clone());
+        }
+
+        // 1. Top Header & Repository Bar
+        self.ui_repo_header(ui, ctx, palette, rt, paths, &mut actions);
+        ui.add_space(8.0);
+
+        if self.active_repo().is_none() {
+            self.ui_empty_state(ui, palette);
+        } else {
+            // Sub-tabs
+            ui.horizontal(|ui| {
+                if theme::term_tab(
+                    ui,
+                    palette,
+                    "01 IMPORT & DEDUPLICATE",
+                    self.sub_tab == ArchiveSubTab::ImportDedup,
+                )
+                .clicked()
+                {
+                    self.sub_tab = ArchiveSubTab::ImportDedup;
+                }
+                ui.add_space(12.0);
+                if theme::term_tab(
+                    ui,
+                    palette,
+                    &format!("02 SNAPSHOTS & REBUILD ({})", self.snapshots.len()),
+                    self.sub_tab == ArchiveSubTab::SnapshotsRebuild,
+                )
+                .clicked()
+                {
+                    self.sub_tab = ArchiveSubTab::SnapshotsRebuild;
+                }
+            });
+            theme::term_divider(ui, palette);
+            ui.add_space(4.0);
+
+            match self.sub_tab {
+                ArchiveSubTab::ImportDedup => {
+                    self.ui_import_dedup_tab(ui, ctx, palette, rt, paths, &mut actions);
+                }
+                ArchiveSubTab::SnapshotsRebuild => {
+                    self.ui_snapshots_rebuild_tab(
+                        ui,
+                        ctx,
+                        palette,
+                        rt,
+                        paths,
+                        profiles,
+                        &mut actions,
+                    );
+                }
+            }
+        }
+
+        if self.show_new_repo_modal {
+            self.ui_repo_modal(ctx, palette, rt, &mut actions);
+        }
+        if self.show_import_modal {
+            self.ui_import_existing_modal(ctx, palette, rt, paths, &mut actions);
+        }
+
+        actions
+    }
+
+    fn ui_repo_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("WORLD ARCHIVES")
+                        .monospace()
+                        .size(14.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.add_space(8.0);
+                if let Some(ref rv) = self.tool_health.restic_version {
+                    let short = rv.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                    theme::term_badge(ui, &short.to_uppercase(), palette.on_focus, palette.mr);
+                } else {
+                    theme::term_badge(ui, "RESTIC MISSING", palette.ink, palette.danger);
+                }
+                if self.tool_health.rclone_version.is_some() {
+                    let remotes_n = self.tool_health.rclone_remotes.len();
+                    theme::term_badge(
+                        ui,
+                        &format!("RCLONE:{remotes_n}"),
+                        palette.on_focus,
+                        palette.player,
+                    );
+                } else {
+                    theme::term_badge(ui, "RCLONE MISSING", palette.ink, palette.warn);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::term_button(ui, palette, "IMPORT EXISTING", ButtonTone::Focus)
+                        .clicked()
+                    {
+                        self.show_import_modal = true;
+                        self.modal_busy = false;
+                    }
+                    if theme::term_button(ui, palette, "+ NEW REPO", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        self.open_new_repo_modal(paths);
+                    }
+                });
+            });
+
+            if !self.store.repos.is_empty() {
+                ui.add_space(6.0);
+                theme::term_divider(ui, palette);
+
+                let active_id = self.selected_repo_id.clone().unwrap_or_default();
+                let active_name = self
+                    .active_repo()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "<select>".into());
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("ACTIVE REPO:")
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.ink_muted),
+                    );
+                    egui::ComboBox::from_id_salt("archive_repo_select")
+                        .selected_text(RichText::new(&active_name).monospace().size(12.0))
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for repo in &self.store.repos {
+                                if ui
+                                    .selectable_label(active_id == repo.id, &repo.name)
+                                    .clicked()
+                                {
+                                    self.selected_repo_id = Some(repo.id.clone());
+                                    self.loaded_repo_key = None;
+                                    self.snapshots.clear();
+                                    self.selected_snapshot_ids.clear();
+                                    self.local_repo_stats = None;
+                                }
+                            }
+                        });
+
+                    if let Some(repo) = self.active_repo().cloned() {
+                        if let Some((bytes, files)) = self.local_repo_stats {
+                            theme::term_badge_bordered(
+                                ui,
+                                &format!("{} · {files} packs", fmt_bytes(bytes)),
+                                palette.ink_dim,
+                                palette.bg,
+                                palette.border_hi,
+                            );
+                        }
+                        if repo.has_remote() {
+                            theme::term_badge_bordered(
+                                ui,
+                                "GDRIVE LINKED",
+                                palette.player,
+                                palette.bg,
+                                palette.player,
+                            );
+                        }
+
+                        if theme::term_button(ui, palette, "REFRESH", ButtonTone::Secondary)
+                            .clicked()
+                            && !self.loading_snapshots
+                        {
+                            self.spawn_refresh_snapshots(rt, ctx, repo.clone(), self.snapshot_source);
+                        }
+                        if theme::term_button(ui, palette, "VERIFY", ButtonTone::Secondary)
+                            .clicked()
+                            && !self.job_running
+                        {
+                            self.job_running = true;
+                            self.job_label = "Running restic check...".into();
+                            let src = self.snapshot_source;
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            let r = repo.clone();
+                            rt.spawn(async move {
+                                let res = check_repo(&r, src).await.map_err(|e| e.to_string());
+                                let _ = tx.send(ArchiveBgEvent::CheckFinished(res));
+                                ctx_c.request_repaint();
+                            });
+                        }
+                        if repo.has_local()
+                            && repo.has_remote()
+                            && theme::term_button(
+                                ui,
+                                palette,
+                                "SYNC TO GDRIVE",
+                                ButtonTone::Bot,
+                            )
+                            .clicked()
+                            && !self.job_running
+                        {
+                            self.spawn_sync_gdrive(rt, ctx, repo.clone());
+                        }
+                        if theme::term_button(ui, palette, "EDIT", ButtonTone::Subtle).clicked() {
+                            self.open_edit_repo_modal(&repo);
+                        }
+                        if theme::term_button(ui, palette, "UNLINK", ButtonTone::Danger)
+                            .on_hover_text(
+                                "Removes this repo from ModsUndBots config only. Never deletes files on disk.",
+                            )
+                            .clicked()
+                        {
+                            self.store.remove(&repo.id);
+                            let _ = self.store.save(&paths.archives_file());
+                            self.selected_repo_id = self.store.repos.first().map(|r| r.id.clone());
+                            self.loaded_repo_key = None;
+                            self.snapshots.clear();
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                format!("Unlinked '{}' (disk files untouched)", repo.name),
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn ui_empty_state(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("NO WORLD ARCHIVE REPOSITORY CONFIGURED")
+                        .monospace()
+                        .size(14.0)
+                        .strong()
+                        .color(palette.focus),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Import an existing Restic repo (local or Google Drive), import an existing folder of Minecraft worlds,\nor create a new deduplicated repository to drop .zip worlds into.",
+                    )
+                    .monospace()
+                    .size(12.0)
+                    .color(palette.ink_dim),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if theme::term_button(
+                        ui,
+                        palette,
+                        "IMPORT EXISTING REPO / WORLDS",
+                        ButtonTone::Cta,
+                    )
+                    .clicked()
+                    {
+                        self.show_import_modal = true;
+                        self.modal_busy = false;
+                    }
+                });
+            });
+            ui.add_space(16.0);
+        });
+    }
+
+    fn ui_import_dedup_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        let Some(repo) = self.active_repo().cloned() else {
+            return;
+        };
+
+        // Drop zone + path scanner
+        theme::term_box(
+            ui,
+            palette.surface,
+            palette.focus,
+            Margin::same(12),
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("DROP .ZIP FILES OR A WORLD FOLDER ANYWHERE IN THIS WINDOW")
+                                .monospace()
+                                .size(12.5)
+                                .strong()
+                                .color(palette.focus),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Auto-detects Minecraft worlds (level.dat / region/*.mca), renders, and extras. Source files are strictly read-only.",
+                            )
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_dim),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref linked) = repo.source_world_folder
+                            && theme::term_button(
+                                ui,
+                                palette,
+                                "RE-SCAN LINKED FOLDER",
+                                ButtonTone::Focus,
+                            )
+                            .clicked()
+                            && !self.scanning
+                        {
+                            let p = linked.clone();
+                            self.manual_scan_path = p.display().to_string();
+                            self.spawn_scan_paths(rt, ctx, vec![p]);
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PATH:")
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.ink_muted),
+                    );
+                    let w = (ui.available_width() - 120.0).max(160.0);
+                    ui.add_sized(
+                        [w, 24.0],
+                        egui::TextEdit::singleline(&mut self.manual_scan_path)
+                            .hint_text(r"e.g. D:\mc_world_archive\bestes_projekt_1_18\worlds")
+                            .font(egui::FontId::monospace(11.5)),
+                    );
+                    let scan_lbl = if self.scanning { "SCANNING..." } else { "SCAN PATH" };
+                    if theme::term_button(ui, palette, scan_lbl, ButtonTone::Secondary).clicked()
+                        && !self.scanning
+                    {
+                        let p = PathBuf::from(self.manual_scan_path.trim().trim_matches('"'));
+                        if p.exists() {
+                            self.spawn_scan_paths(rt, ctx, vec![p]);
+                        } else {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                format!("Path does not exist: {}", p.display()),
+                            ));
+                        }
+                    }
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+
+        // Queue controls + Run bar
+        let selected_count = self.queue.iter().filter(|q| q.selected).count();
+        let selected_bytes: u64 = self
+            .queue
+            .iter()
+            .filter(|q| q.selected)
+            .map(|q| q.total_source_bytes)
+            .sum();
+
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::section_header(
+                    ui,
+                    palette,
+                    &format!("PREVIEW QUEUE ({}/{})", selected_count, self.queue.len()),
+                    palette.ink,
+                );
+                ui.add_space(6.0);
+                if theme::term_button(ui, palette, "SELECT NEW", ButtonTone::Secondary).clicked() {
+                    for q in &mut self.queue {
+                        q.selected = !q.already_in_repo && q.mode != ArchiveItemMode::EmptySkip;
+                    }
+                }
+                if theme::term_button(ui, palette, "ALL", ButtonTone::Subtle).clicked() {
+                    for q in &mut self.queue {
+                        if q.mode != ArchiveItemMode::EmptySkip {
+                            q.selected = true;
+                        }
+                    }
+                }
+                if theme::term_button(ui, palette, "NONE", ButtonTone::Subtle).clicked() {
+                    for q in &mut self.queue {
+                        q.selected = false;
+                    }
+                }
+                if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked()
+                    && !self.job_running
+                {
+                    self.queue.clear();
+                    self.queue_status_msg.clear();
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.job_running {
+                        if theme::term_button(ui, palette, "PAUSE / STOP", ButtonTone::Danger)
+                            .clicked()
+                            && let Some(ref flag) = self.cancel_flag
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                            self.push_log("Stop requested (finishing current item cleanly)...");
+                        }
+                    } else if theme::term_button(
+                        ui,
+                        palette,
+                        &format!(
+                            "START ARCHIVE ({selected_count} · {})",
+                            fmt_bytes(selected_bytes)
+                        ),
+                        ButtonTone::Cta,
+                    )
+                    .clicked()
+                    {
+                        if selected_count == 0 {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                "Select at least one item in the queue.".into(),
+                            ));
+                        } else if !repo.has_local() {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                "Configure a Local Repository path first (EDIT repo).".into(),
+                            ));
+                        } else {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            self.cancel_flag = Some(cancel.clone());
+                            self.job_running = true;
+                            self.job_progress = 0.02;
+                            self.job_label = format!("Starting archive of {selected_count} item(s)...");
+                            self.upload_pending_after_job =
+                                repo.upload_after_archive && repo.has_remote();
+                            let items_clone = self.queue.clone();
+                            let staging = paths.archive_staging_dir();
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            let r_clone = repo.clone();
+                            rt.spawn(async move {
+                                let (ptx, mut prx) = mpsc::unbounded_channel();
+                                let fwd_tx = tx.clone();
+                                let fwd_ctx = ctx_c.clone();
+                                let fwd = tokio::spawn(async move {
+                                    while let Some(ev) = prx.recv().await {
+                                        let _ = fwd_tx.send(ArchiveBgEvent::Progress(ev));
+                                        fwd_ctx.request_repaint();
+                                    }
+                                });
+                                run_archive_queue(r_clone, staging, items_clone, cancel, ptx).await;
+                                let _ = fwd.await;
+                                ctx_c.request_repaint();
+                            });
+                        }
+                    }
+
+                    if repo.has_remote()
+                        && let Some(r_mut) = self.active_repo_mut()
+                    {
+                        if theme::term_toggle(
+                            ui,
+                            palette,
+                            &mut r_mut.upload_after_archive,
+                            "Upload to Google Drive",
+                            palette.player,
+                        )
+                        .changed()
+                        {
+                            let _ = self.store.save(&paths.archives_file());
+                        }
+                    }
+                });
+            });
+
+            if !self.queue_status_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&self.queue_status_msg)
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_dim),
+                );
+            }
+
+            if !self.queue.is_empty() {
+                ui.add_space(4.0);
+                theme::term_search_bar(
+                    ui,
+                    palette,
+                    &mut self.queue_filter,
+                    "/",
+                    "filter queue by day or zip name...",
+                    320.0,
+                );
+                ui.add_space(4.0);
+                let qf = self.queue_filter.trim().to_ascii_lowercase();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("archive_queue_scroll")
+                    .max_height(250.0)
+                    .show(ui, |ui| {
+                        for item in &mut self.queue {
+                            if !qf.is_empty() && !item.label.to_ascii_lowercase().contains(&qf) {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                theme::term_toggle(
+                                    ui,
+                                    palette,
+                                    &mut item.selected,
+                                    "",
+                                    palette.focus,
+                                );
+                                ui.add_sized(
+                                    [130.0, 22.0],
+                                    egui::TextEdit::singleline(&mut item.label)
+                                        .font(egui::FontId::monospace(11.5)),
+                                );
+                                let mode_col = match item.mode {
+                                    ArchiveItemMode::Standard => palette.mr,
+                                    ArchiveItemMode::MultiZip => palette.player,
+                                    ArchiveItemMode::RendersOrExtrasOnly => palette.warn,
+                                    ArchiveItemMode::EmptySkip => palette.ink_muted,
+                                };
+                                theme::term_badge_bordered(
+                                    ui,
+                                    item.mode.label(),
+                                    mode_col,
+                                    palette.bg,
+                                    mode_col,
+                                );
+                                if item.already_in_repo {
+                                    theme::term_badge(
+                                        ui,
+                                        "IN REPO",
+                                        palette.on_focus,
+                                        palette.meta,
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(fmt_bytes(item.total_source_bytes))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.ink_dim),
+                                );
+                                let pzip = item
+                                    .primary_zip
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("-");
+                                let extra_txt = format!(
+                                    "{pzip}  | png:{} extra:{}",
+                                    item.renders.len(),
+                                    item.secondary_world_zips.len()
+                                        + item.non_world_zips.len()
+                                        + item.other_files.len()
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(extra_txt)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(palette.ink_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                    });
+            }
+        });
+
+        ui.add_space(8.0);
+        self.ui_job_log_panel(ui, palette);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ui_snapshots_rebuild_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        profiles: &ProfileStore,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        let Some(repo) = self.active_repo().cloned() else {
+            return;
+        };
+
+        // Top source + filter bar
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("SOURCE:")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_muted),
+                );
+                if repo.has_local()
+                    && theme::term_button(
+                        ui,
+                        palette,
+                        "LOCAL REPO",
+                        if self.snapshot_source == RepoSource::Local {
+                            ButtonTone::Focus
+                        } else {
+                            ButtonTone::Secondary
+                        },
+                    )
+                    .clicked()
+                    && self.snapshot_source != RepoSource::Local
+                {
+                    self.snapshot_source = RepoSource::Local;
+                    self.loaded_repo_key = None;
+                }
+                if repo.has_remote()
+                    && theme::term_button(
+                        ui,
+                        palette,
+                        "GOOGLE DRIVE (rclone)",
+                        if self.snapshot_source == RepoSource::GoogleDrive {
+                            ButtonTone::Focus
+                        } else {
+                            ButtonTone::Secondary
+                        },
+                    )
+                    .clicked()
+                    && self.snapshot_source != RepoSource::GoogleDrive
+                {
+                    self.snapshot_source = RepoSource::GoogleDrive;
+                    self.loaded_repo_key = None;
+                }
+
+                ui.add_space(8.0);
+                theme::term_search_bar(
+                    ui,
+                    palette,
+                    &mut self.snap_search,
+                    "/",
+                    "search day tag or snapshot ID...",
+                    230.0,
+                );
+
+                ui.add_sized(
+                    [150.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.range_input)
+                        .hint_text("e.g. 695-704")
+                        .font(egui::FontId::monospace(11.5)),
+                );
+                if theme::term_button(ui, palette, "SELECT RANGE", ButtonTone::Secondary).clicked()
+                {
+                    self.select_day_range();
+                }
+                if theme::term_button(ui, palette, "CLEAR SEL", ButtonTone::Subtle).clicked() {
+                    self.selected_snapshot_ids.clear();
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        ui.columns(2, |cols| {
+            // Left: Snapshot list
+            theme::term_surface(&mut cols[0], palette, |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_header(
+                    ui,
+                    palette,
+                    &format!(
+                        "SNAPSHOTS ({} · {} selected)",
+                        self.snapshots.len(),
+                        self.selected_snapshot_ids.len()
+                    ),
+                    palette.ink,
+                );
+                ui.add_space(4.0);
+                if self.loading_snapshots {
+                    ui.label(
+                        RichText::new("Loading snapshots from repository...")
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.focus),
+                    );
+                } else if self.snapshots.is_empty() {
+                    ui.label(
+                        RichText::new("No snapshots found yet.")
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.ink_muted),
+                    );
+                } else {
+                    let q = self.snap_search.trim().to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("snapshots_list_scroll")
+                        .max_height(310.0)
+                        .show(ui, |ui| {
+                            for snap in &self.snapshots {
+                                let lbl = snap.display_label();
+                                if !q.is_empty()
+                                    && !lbl.to_ascii_lowercase().contains(&q)
+                                    && !snap.short_id.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                let mut on = self.selected_snapshot_ids.contains(&snap.id);
+                                ui.horizontal(|ui| {
+                                    if theme::term_toggle(ui, palette, &mut on, lbl, palette.focus)
+                                        .changed()
+                                    {
+                                        if on {
+                                            self.selected_snapshot_ids.insert(snap.id.clone());
+                                        } else {
+                                            self.selected_snapshot_ids.remove(&snap.id);
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(&snap.short_id)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(palette.meta),
+                                    );
+                                    let short_time =
+                                        snap.time.get(..19).unwrap_or(&snap.time);
+                                    ui.label(
+                                        RichText::new(short_time)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(palette.ink_muted),
+                                    );
+                                });
+                            }
+                        });
+                }
+            });
+
+            // Right: Rebuild options
+            theme::term_surface(&mut cols[1], palette, |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_header(ui, palette, "REBUILD SELECTED DAYS", palette.focus);
+                ui.add_space(6.0);
+
+                ui.label(
+                    RichText::new("1. CONTENT SCOPE:")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.rebuild_scope,
+                        RebuildScope::WorldOnly,
+                        "World Only (world/)",
+                    );
+                    ui.radio_value(
+                        &mut self.rebuild_scope,
+                        RebuildScope::FullSnapshot,
+                        "Full Snapshot (+ renders & extras)",
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("2. OUTPUT MODE:")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(
+                        &mut self.rebuild_mode,
+                        RebuildModeChoice::Folder,
+                        "Extracted Folder",
+                    );
+                    ui.radio_value(
+                        &mut self.rebuild_mode,
+                        RebuildModeChoice::Zip,
+                        "Export .zip",
+                    );
+                    ui.radio_value(
+                        &mut self.rebuild_mode,
+                        RebuildModeChoice::InstanceSaves,
+                        "Into Instance saves/",
+                    );
+                });
+
+                ui.add_space(6.0);
+                match self.rebuild_mode {
+                    RebuildModeChoice::Folder => {
+                        ui.label(
+                            RichText::new("OUTPUT DIRECTORY:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::TextEdit::singleline(&mut self.rebuild_dest_folder)
+                                .font(egui::FontId::monospace(11.5)),
+                        );
+                    }
+                    RebuildModeChoice::Zip => {
+                        ui.label(
+                            RichText::new("ZIP OUTPUT DIRECTORY:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::TextEdit::singleline(&mut self.rebuild_zip_folder)
+                                .font(egui::FontId::monospace(11.5)),
+                        );
+                    }
+                    RebuildModeChoice::InstanceSaves => {
+                        ui.label(
+                            RichText::new("TARGET MINECRAFT INSTANCE:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        let sel_name = self
+                            .rebuild_profile_id
+                            .as_deref()
+                            .and_then(|id| profiles.get(id))
+                            .map(|p| format!("{} (MC {})", p.name, p.mc_version))
+                            .unwrap_or_else(|| "<no instances>".into());
+                        egui::ComboBox::from_id_salt("rebuild_instance_select")
+                            .selected_text(RichText::new(sel_name).monospace().size(11.5))
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for p in &profiles.profiles {
+                                    let lbl = format!("{} (MC {})", p.name, p.mc_version);
+                                    if ui
+                                        .selectable_label(
+                                            self.rebuild_profile_id.as_deref() == Some(&p.id),
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.rebuild_profile_id = Some(p.id.clone());
+                                    }
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("SAVE NAME PREFIX:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::TextEdit::singleline(&mut self.rebuild_world_prefix)
+                                .font(egui::FontId::monospace(11.5)),
+                        );
+                    }
+                }
+
+                ui.add_space(10.0);
+                let sel_snaps: Vec<ArchiveSnapshot> = self
+                    .snapshots
+                    .iter()
+                    .filter(|s| self.selected_snapshot_ids.contains(&s.id))
+                    .cloned()
+                    .collect();
+
+                ui.horizontal(|ui| {
+                    let btn_lbl = format!("REBUILD SELECTED ({})", sel_snaps.len());
+                    if theme::term_button(ui, palette, &btn_lbl, ButtonTone::Cta).clicked()
+                        && !self.job_running
+                    {
+                        if sel_snaps.is_empty() {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                "Select one or more snapshots on the left.".into(),
+                            ));
+                        } else {
+                            let target_opt = match self.rebuild_mode {
+                                RebuildModeChoice::Folder => Some(RebuildTarget::ExtractToFolder(
+                                    PathBuf::from(self.rebuild_dest_folder.trim()),
+                                )),
+                                RebuildModeChoice::Zip => Some(RebuildTarget::ExportAsZip(
+                                    PathBuf::from(self.rebuild_zip_folder.trim()),
+                                )),
+                                RebuildModeChoice::InstanceSaves => {
+                                    if let Some(ref pid) = self.rebuild_profile_id {
+                                        Some(RebuildTarget::IntoInstanceSaves {
+                                            saves_dir: paths.saves_dir(pid),
+                                            world_name_prefix: self.rebuild_world_prefix.clone(),
+                                        })
+                                    } else {
+                                        actions.push(ArchiveAction::Toast(
+                                            ToastTone::Warn,
+                                            "Create an instance first or choose Folder/.zip."
+                                                .into(),
+                                        ));
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(target) = target_opt {
+                                self.job_running = true;
+                                self.job_progress = 0.05;
+                                self.job_label =
+                                    format!("Rebuilding {} snapshot(s)...", sel_snaps.len());
+                                self.last_rebuild_outputs.clear();
+                                let src = self.snapshot_source;
+                                let scope = self.rebuild_scope;
+                                let staging = paths.archive_staging_dir();
+                                let tx = self.tx.clone();
+                                let ctx_c = ctx.clone();
+                                let r_clone = repo.clone();
+                                rt.spawn(async move {
+                                    let (ptx, mut prx) = mpsc::unbounded_channel();
+                                    let fwd_tx = tx.clone();
+                                    let fwd_ctx = ctx_c.clone();
+                                    let fwd = tokio::spawn(async move {
+                                        while let Some(ev) = prx.recv().await {
+                                            let _ = fwd_tx.send(ArchiveBgEvent::Progress(ev));
+                                            fwd_ctx.request_repaint();
+                                        }
+                                    });
+                                    rebuild_snapshots(
+                                        r_clone, src, sel_snaps, scope, target, staging, ptx,
+                                    )
+                                    .await;
+                                    let _ = fwd.await;
+                                    ctx_c.request_repaint();
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(first_out) = self.last_rebuild_outputs.first().cloned()
+                        && theme::term_button(ui, palette, "OPEN OUTPUT", ButtonTone::Secondary)
+                            .clicked()
+                    {
+                        let dir_to_open = if first_out.is_file() {
+                            first_out.parent().unwrap_or(&first_out).to_path_buf()
+                        } else {
+                            first_out
+                        };
+                        let _ = open_in_file_manager(&dir_to_open);
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        self.ui_job_log_panel(ui, palette);
+    }
+
+    fn ui_job_log_panel(&self, ui: &mut egui::Ui, palette: &Palette) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::section_header(ui, palette, "JOB STATUS & LOG", palette.ink_dim);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.job_running {
+                        theme::term_progress_bar(ui, palette, self.job_progress, 140.0);
+                        ui.label(
+                            RichText::new(&self.job_label)
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.focus),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("archive_job_log_scroll")
+                .max_height(130.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if self.job_logs.is_empty() {
+                        ui.label(
+                            RichText::new("Idle — drop world zips or folders above to get started.")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                    } else {
+                        for line in &self.job_logs {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_dim),
+                            );
+                        }
+                    }
+                });
+        });
+    }
+
+    fn select_day_range(&mut self) {
+        let raw = self.range_input.trim();
+        let parts: Vec<&str> = raw.split(['-', '.', ',']).filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2
+            && let (Ok(a), Ok(b)) = (
+                parts[0].trim_start_matches("Day_").parse::<u64>(),
+                parts[1].trim_start_matches("Day_").parse::<u64>(),
+            )
+        {
+            let lo = a.min(b);
+            let hi = a.max(b);
+            for snap in &self.snapshots {
+                if let Some(ref tag) = snap.day_tag
+                    && let Some(num_str) = tag.strip_prefix("Day_")
+                    && let Ok(n) = num_str.parse::<u64>()
+                    && (lo..=hi).contains(&n)
+                {
+                    self.selected_snapshot_ids.insert(snap.id.clone());
+                }
+            }
+        } else if !raw.is_empty() {
+            let needle = raw.to_ascii_lowercase();
+            for snap in &self.snapshots {
+                if snap.display_label().to_ascii_lowercase().contains(&needle) {
+                    self.selected_snapshot_ids.insert(snap.id.clone());
+                }
+            }
+        }
+    }
+
+    fn open_new_repo_modal(&mut self, paths: &AppPaths) {
+        self.editing_repo_id = None;
+        self.form_name.clear();
+        self.form_project_tag.clear();
+        self.form_local_path = paths.root.join("restic_repos").join("my_world").display().to_string();
+        self.form_password.clear();
+        self.form_rclone_remote.clear();
+        self.form_staging_dir.clear();
+        self.form_min_free_gb = "50".to_string();
+        self.form_source_folder.clear();
+        self.modal_busy = false;
+        self.show_new_repo_modal = true;
+    }
+
+    fn open_edit_repo_modal(&mut self, repo: &ArchiveRepoConfig) {
+        self.editing_repo_id = Some(repo.id.clone());
+        self.form_name = repo.name.clone();
+        self.form_project_tag = repo.project_tag.clone();
+        self.form_local_path = repo
+            .local_repo_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.form_password = repo.password.clone();
+        self.form_rclone_remote = repo.rclone_remote.clone().unwrap_or_default();
+        self.form_staging_dir = repo
+            .staging_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.form_min_free_gb = format!("{}", repo.min_free_gb);
+        self.form_source_folder = repo
+            .source_world_folder
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.modal_busy = false;
+        self.show_new_repo_modal = true;
+    }
+
+    fn ui_repo_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        let title = if self.editing_repo_id.is_some() {
+            "EDIT ARCHIVE REPOSITORY"
+        } else {
+            "NEW ARCHIVE REPOSITORY"
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(RichText::new("NAME").monospace().size(11.0).color(palette.ink_muted));
+                ui.add_sized([470.0, 24.0], egui::TextEdit::singleline(&mut self.form_name));
+
+                ui.label(RichText::new("PROJECT TAG").monospace().size(11.0).color(palette.ink_muted));
+                ui.add_sized([470.0, 24.0], egui::TextEdit::singleline(&mut self.form_project_tag));
+
+                ui.label(RichText::new("LOCAL RESTIC REPO PATH").monospace().size(11.0).color(palette.ink_muted));
+                ui.add_sized([470.0, 24.0], egui::TextEdit::singleline(&mut self.form_local_path));
+
+                ui.label(RichText::new("RESTIC PASSWORD").monospace().size(11.0).color(palette.ink_muted));
+                ui.add_sized(
+                    [470.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.form_password).password(true),
+                );
+
+                ui.label(RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional)").monospace().size(11.0).color(palette.ink_muted));
+                ui.add_sized(
+                    [470.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.form_rclone_remote)
+                        .hint_text("e.g. gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo"),
+                );
+
+                ui.label(RichText::new("LINKED SOURCE WORLD FOLDER (optional)").monospace().size(11.0).color(palette.ink_muted));
+                ui.add_sized(
+                    [470.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.form_source_folder)
+                        .hint_text(r"e.g. D:\mc_world_archive\bestes_projekt_1_18\worlds"),
+                );
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("MIN FREE GB").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized([120.0, 24.0], egui::TextEdit::singleline(&mut self.form_min_free_gb));
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("CUSTOM STAGING DIR (optional)").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized([340.0, 24.0], egui::TextEdit::singleline(&mut self.form_staging_dir));
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary).clicked() {
+                        self.show_new_repo_modal = false;
+                    }
+                    let save_lbl = if self.modal_busy { "SAVING..." } else { "SAVE & INIT" };
+                    if theme::term_button(ui, palette, save_lbl, ButtonTone::Cta).clicked()
+                        && !self.modal_busy
+                    {
+                        let name = self.form_name.trim().to_string();
+                        let pass = self.form_password.clone();
+                        if name.is_empty() || pass.is_empty() {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                "Name and password are required.".into(),
+                            ));
+                        } else {
+                            let tag = if self.form_project_tag.trim().is_empty() {
+                                name.clone()
+                            } else {
+                                self.form_project_tag.trim().to_string()
+                            };
+                            let local_opt = {
+                                let t = self.form_local_path.trim().trim_matches('"');
+                                if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+                            };
+                            let remote_opt = {
+                                let t = self.form_rclone_remote.trim();
+                                if t.is_empty() { None } else { Some(t.to_string()) }
+                            };
+                            let mut cfg = if let Some(ref eid) = self.editing_repo_id
+                                && let Some(existing) = self.store.get(eid)
+                            {
+                                let mut c = existing.clone();
+                                c.name = name;
+                                c.project_tag = tag;
+                                c.local_repo_path = local_opt.clone();
+                                c.password = pass.clone();
+                                c.rclone_remote = remote_opt;
+                                c
+                            } else {
+                                ArchiveRepoConfig::new(
+                                    name,
+                                    tag,
+                                    local_opt.clone(),
+                                    pass.clone(),
+                                    remote_opt,
+                                )
+                            };
+                            cfg.staging_dir = {
+                                let t = self.form_staging_dir.trim().trim_matches('"');
+                                if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+                            };
+                            cfg.source_world_folder = {
+                                let t = self.form_source_folder.trim().trim_matches('"');
+                                if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+                            };
+                            cfg.min_free_gb = self.form_min_free_gb.trim().parse().unwrap_or(50.0);
+
+                            self.modal_busy = true;
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            rt.spawn(async move {
+                                if let Some(ref lp) = local_opt
+                                    && let Err(e) = init_local_repo(lp, &pass).await
+                                {
+                                    let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                    ctx_c.request_repaint();
+                                    return;
+                                }
+                                let _ = tx.send(ArchiveBgEvent::RepoCreated(cfg));
+                                ctx_c.request_repaint();
+                            });
+                        }
+                    }
+                });
+            });
+    }
+
+    fn ui_import_existing_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        egui::Window::new("IMPORT EXISTING REPO OR WORLD ARCHIVE")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.horizontal(|ui| {
+                    if theme::term_tab(
+                        ui,
+                        palette,
+                        "FROM RESTIC REPO (LOCAL / GDRIVE)",
+                        self.import_modal_tab == ImportModalTab::FromResticRepo,
+                    )
+                    .clicked()
+                    {
+                        self.import_modal_tab = ImportModalTab::FromResticRepo;
+                    }
+                    ui.add_space(12.0);
+                    if theme::term_tab(
+                        ui,
+                        palette,
+                        "FROM EXISTING WORLD FOLDER",
+                        self.import_modal_tab == ImportModalTab::FromWorldFolder,
+                    )
+                    .clicked()
+                    {
+                        self.import_modal_tab = ImportModalTab::FromWorldFolder;
+                    }
+                });
+                theme::term_divider(ui, palette);
+                ui.add_space(4.0);
+
+                match self.import_modal_tab {
+                    ImportModalTab::FromResticRepo => {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.imp_restic_is_remote,
+                                false,
+                                "Local Restic Folder",
+                            );
+                            ui.radio_value(
+                                &mut self.imp_restic_is_remote,
+                                true,
+                                "Google Drive (rclone remote)",
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let target_lbl = if self.imp_restic_is_remote {
+                            "RCLONE REMOTE PATH:"
+                        } else {
+                            "LOCAL RESTIC REPO PATH:"
+                        };
+                        let hint = if self.imp_restic_is_remote {
+                            "gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo"
+                        } else {
+                            r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"
+                        };
+                        ui.label(RichText::new(target_lbl).monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_restic_target).hint_text(hint),
+                        );
+
+                        ui.label(RichText::new("RESTIC PASSWORD:").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_restic_password).password(true),
+                        );
+
+                        let pair_lbl = if self.imp_restic_is_remote {
+                            "OPTIONAL LOCAL MIRROR PATH (blank = remote-only):"
+                        } else {
+                            "OPTIONAL GOOGLE DRIVE REMOTE (for syncing):"
+                        };
+                        ui.label(RichText::new(pair_lbl).monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_restic_pair),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.show_import_modal = false;
+                            }
+                            let lbl = if self.modal_busy {
+                                "VALIDATING..."
+                            } else {
+                                "VALIDATE & IMPORT"
+                            };
+                            if theme::term_button(ui, palette, lbl, ButtonTone::Cta).clicked()
+                                && !self.modal_busy
+                            {
+                                let target = self.imp_restic_target.trim().trim_matches('"').to_string();
+                                let pass = self.imp_restic_password.clone();
+                                let is_remote = self.imp_restic_is_remote;
+                                let pair = self.imp_restic_pair.trim().trim_matches('"').to_string();
+                                if target.is_empty() || pass.is_empty() {
+                                    actions.push(ArchiveAction::Toast(
+                                        ToastTone::Warn,
+                                        "Repo path/remote and password are required.".into(),
+                                    ));
+                                } else {
+                                    self.modal_busy = true;
+                                    let tx = self.tx.clone();
+                                    let ctx_c = ctx.clone();
+                                    rt.spawn(async move {
+                                        match import_existing_restic_repo(&target, is_remote, &pass)
+                                            .await
+                                        {
+                                            Ok(info) => {
+                                                let _ = tx.send(
+                                                    ArchiveBgEvent::ExistingResticImported {
+                                                        info,
+                                                        is_remote,
+                                                        raw_target: target,
+                                                        password: pass,
+                                                        paired_local_or_remote: pair,
+                                                    },
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                            }
+                                        }
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    ImportModalTab::FromWorldFolder => {
+                        ui.label(
+                            RichText::new("EXISTING WORLD ARCHIVE FOLDER (read-only source):")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_world_folder)
+                                .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\worlds"),
+                        );
+
+                        ui.label(RichText::new("PROJECT NAME:").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_world_repo_name)
+                                .hint_text("bestes_projekt_1_18"),
+                        );
+
+                        ui.label(RichText::new("LOCAL RESTIC REPO PATH (created or attached):").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_world_repo_path)
+                                .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"),
+                        );
+
+                        ui.label(RichText::new("RESTIC PASSWORD:").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_world_password).password(true),
+                        );
+
+                        ui.label(RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional):").monospace().size(11.0).color(palette.ink_muted));
+                        ui.add_sized(
+                            [510.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_world_rclone)
+                                .hint_text("gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo"),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.show_import_modal = false;
+                            }
+                            let lbl = if self.modal_busy {
+                                "IMPORTING..."
+                            } else {
+                                "IMPORT & SCAN WORLDS"
+                            };
+                            if theme::term_button(ui, palette, lbl, ButtonTone::Cta).clicked()
+                                && !self.modal_busy
+                            {
+                                let wf = PathBuf::from(
+                                    self.imp_world_folder.trim().trim_matches('"'),
+                                );
+                                let pass = self.imp_world_password.clone();
+                                if !wf.is_dir() || pass.is_empty() {
+                                    actions.push(ArchiveAction::Toast(
+                                        ToastTone::Warn,
+                                        "Valid world folder and password are required.".into(),
+                                    ));
+                                } else {
+                                    let derived_name = if self.imp_world_repo_name.trim().is_empty()
+                                    {
+                                        wf.parent()
+                                            .and_then(|p| p.file_name())
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("world_archive")
+                                            .to_string()
+                                    } else {
+                                        self.imp_world_repo_name.trim().to_string()
+                                    };
+                                    let repo_path = if self.imp_world_repo_path.trim().is_empty() {
+                                        paths.root.join("restic_repos").join(&derived_name)
+                                    } else {
+                                        PathBuf::from(
+                                            self.imp_world_repo_path.trim().trim_matches('"'),
+                                        )
+                                    };
+                                    let rclone_opt = {
+                                        let t = self.imp_world_rclone.trim();
+                                        if t.is_empty() {
+                                            None
+                                        } else {
+                                            Some(t.to_string())
+                                        }
+                                    };
+                                    let mut cfg = ArchiveRepoConfig::new(
+                                        derived_name.clone(),
+                                        derived_name,
+                                        Some(repo_path.clone()),
+                                        pass.clone(),
+                                        rclone_opt,
+                                    );
+                                    cfg.source_world_folder = Some(wf.clone());
+                                    if cfg.rclone_remote.is_none() {
+                                        cfg.upload_after_archive = false;
+                                    }
+
+                                    self.modal_busy = true;
+                                    let tx = self.tx.clone();
+                                    let ctx_c = ctx.clone();
+                                    rt.spawn(async move {
+                                        if let Err(e) = init_local_repo(&repo_path, &pass).await {
+                                            let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                        } else {
+                                            let _ = tx.send(ArchiveBgEvent::WorldFolderImported {
+                                                cfg,
+                                                scan_folder: wf,
+                                            });
+                                        }
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
+}
