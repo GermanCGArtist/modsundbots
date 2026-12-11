@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,20 @@ enum RebuildModeChoice {
     Folder,
     Zip,
     InstanceSaves,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPickTarget {
+    ManualScanFolder,
+    NewRepoLocalPath,
+    NewRepoSourceFolder,
+    NewRepoStagingDir,
+    ImportResticLocalPath,
+    ImportResticPairLocalPath,
+    ImportWorldFolder,
+    ImportWorldRepoPath,
+    RebuildDestFolder,
+    RebuildZipFolder,
 }
 
 pub enum ArchiveAction {
@@ -76,6 +90,10 @@ enum ArchiveBgEvent {
         source_summary: String,
     },
     CheckFinished(Result<String, String>),
+    FolderPicked {
+        target: FolderPickTarget,
+        path: PathBuf,
+    },
     Progress(ArchiveProgressEvent),
     OpError(String),
 }
@@ -110,9 +128,8 @@ pub struct ArchiveViewState {
     pub job_progress: f32,
     pub job_done_items: usize,
     pub job_total_items: usize,
-    pub item_phase: String,
-    pub item_progress: f32,
-    pub item_detail: String,
+    pub restic_active: Option<(String, f32, String)>,
+    pub unzip_active: BTreeMap<String, (f32, String)>,
     pub upload_pending_after_job: bool,
     pub console_drawer_open: bool,
     pub job_logs: VecDeque<String>,
@@ -199,9 +216,8 @@ impl ArchiveViewState {
             job_progress: 0.0,
             job_done_items: 0,
             job_total_items: 0,
-            item_phase: String::new(),
-            item_progress: 0.0,
-            item_detail: String::new(),
+            restic_active: None,
+            unzip_active: BTreeMap::new(),
             upload_pending_after_job: false,
             console_drawer_open: true,
             job_logs: VecDeque::with_capacity(500),
@@ -403,6 +419,39 @@ impl ArchiveViewState {
         });
     }
 
+    fn spawn_pick_folder(
+        &self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        target: FolderPickTarget,
+        initial_dir: &str,
+    ) {
+        let trimmed = initial_dir.trim().trim_matches('"');
+        let start = if !trimmed.is_empty() && PathBuf::from(trimmed).is_dir() {
+            Some(PathBuf::from(trimmed))
+        } else {
+            None
+        };
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let picked = tokio::task::spawn_blocking(move || {
+                let mut dlg = rfd::FileDialog::new().set_title("Select Folder");
+                if let Some(dir) = start {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.pick_folder()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(path) = picked {
+                let _ = tx.send(ArchiveBgEvent::FolderPicked { target, path });
+                ctx_c.request_repaint();
+            }
+        });
+    }
+
     fn spawn_sync_gdrive(
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
@@ -415,11 +464,16 @@ impl ArchiveViewState {
         self.pause_flag = None;
         self.job_paused = false;
         self.job_running = true;
+        self.job_done_items = 0;
+        self.job_total_items = 0;
         self.job_label = format!("Syncing {} -> Google Drive...", repo.name);
-        self.job_progress = 0.25;
-        self.item_phase = "RCLONE".to_string();
-        self.item_progress = 0.25;
-        self.item_detail = "Uploading pack files to Google Drive...".to_string();
+        self.job_progress = 0.1;
+        self.unzip_active.clear();
+        self.restic_active = Some((
+            "RCLONE SYNC".to_string(),
+            0.1,
+            "Uploading pack files to Google Drive...".to_string(),
+        ));
         let tools_dir = paths.tools_dir();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -615,6 +669,8 @@ impl ArchiveViewState {
                 ArchiveBgEvent::CheckFinished(res) => {
                     self.job_running = false;
                     self.job_paused = false;
+                    self.restic_active = None;
+                    self.unzip_active.clear();
                     actions.push(ArchiveAction::TaskProgress(None));
                     match res {
                         Ok(msg) => {
@@ -630,12 +686,42 @@ impl ArchiveViewState {
                         }
                     }
                 }
+                ArchiveBgEvent::FolderPicked { target, path } => {
+                    let s = path.display().to_string();
+                    match target {
+                        FolderPickTarget::ManualScanFolder => {
+                            self.manual_scan_path = s;
+                            self.spawn_scan_paths(rt, ctx, vec![path]);
+                        }
+                        FolderPickTarget::NewRepoLocalPath => self.form_local_path = s,
+                        FolderPickTarget::NewRepoSourceFolder => self.form_source_folder = s,
+                        FolderPickTarget::NewRepoStagingDir => self.form_staging_dir = s,
+                        FolderPickTarget::ImportResticLocalPath => self.imp_restic_target = s,
+                        FolderPickTarget::ImportResticPairLocalPath => self.imp_restic_pair = s,
+                        FolderPickTarget::ImportWorldFolder => {
+                            self.imp_world_folder = s;
+                            if self.imp_world_repo_name.trim().is_empty()
+                                && let Some(name) = path
+                                    .parent()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                            {
+                                self.imp_world_repo_name = name.to_string();
+                            }
+                        }
+                        FolderPickTarget::ImportWorldRepoPath => self.imp_world_repo_path = s,
+                        FolderPickTarget::RebuildDestFolder => self.rebuild_dest_folder = s,
+                        FolderPickTarget::RebuildZipFolder => self.rebuild_zip_folder = s,
+                    }
+                }
                 ArchiveBgEvent::OpError(err) => {
                     self.installing_tool = None;
                     self.gdrive_busy = false;
                     self.modal_busy = false;
                     self.job_running = false;
                     self.job_paused = false;
+                    self.restic_active = None;
+                    self.unzip_active.clear();
                     actions.push(ArchiveAction::TaskProgress(None));
                     self.push_log(format!("ERROR: {err}"));
                     actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
@@ -648,8 +734,22 @@ impl ArchiveViewState {
                         message,
                     } => {
                         self.job_total_items = total;
-                        self.job_label = format!("[{index}/{total}] {label}: {message}");
-                        self.push_log(self.job_label.clone());
+                        if message.starts_with("Deduplicating") {
+                            self.unzip_active.remove(&label);
+                            self.job_label = format!("[{index}/{total}] {message}");
+                            self.restic_active =
+                                Some((format!("RESTIC {label}"), 0.0, "Scanning files...".into()));
+                        } else if message.starts_with("Restoring") {
+                            self.job_label = format!("[{index}/{total}] {message}");
+                            self.restic_active = Some((
+                                format!("RESTORE {label}"),
+                                0.15,
+                                "Restoring from repository...".into(),
+                            ));
+                        } else if self.restic_active.is_none() {
+                            self.job_label = format!("[{index}/{total}] {message}");
+                        }
+                        self.push_log(format!("[{index}/{total}] {label}: {message}"));
                         actions.push(ArchiveAction::TaskProgress(Some((
                             self.job_progress,
                             self.job_label.clone(),
@@ -661,13 +761,25 @@ impl ArchiveViewState {
                         percent,
                         detail,
                     } => {
-                        self.item_phase = format!("{phase} {label}");
-                        self.item_progress = percent.clamp(0.0, 1.0);
-                        self.item_detail = detail;
-                        if self.job_total_items > 0 {
-                            let base = self.job_done_items as f32 / self.job_total_items as f32;
-                            let slice = 1.0 / self.job_total_items as f32;
-                            self.job_progress = (base + slice * self.item_progress).clamp(0.0, 0.99);
+                        let p = percent.clamp(0.0, 1.0);
+                        if phase == "UNZIP" {
+                            if p >= 1.0 {
+                                self.unzip_active.remove(&label);
+                            } else {
+                                self.unzip_active.insert(label, (p, detail));
+                            }
+                        } else {
+                            // RESTIC / RESTORE / ZIP — drives overall monotonic progress!
+                            self.restic_active = Some((format!("{phase} {label}"), p, detail));
+                            if self.job_total_items > 0 {
+                                let base =
+                                    self.job_done_items as f32 / self.job_total_items as f32;
+                                let slice = 1.0 / self.job_total_items as f32;
+                                let candidate = (base + slice * p).clamp(0.0, 0.99);
+                                if candidate > self.job_progress {
+                                    self.job_progress = candidate;
+                                }
+                            }
                         }
                     }
                     ArchiveProgressEvent::ItemFinished {
@@ -692,6 +804,8 @@ impl ArchiveViewState {
                             fmt_bytes(packed_added)
                         );
                         self.push_log(line);
+                        self.unzip_active.remove(&label);
+                        self.restic_active = None;
                         self.job_done_items = self.job_done_items.max(index);
                         self.job_total_items = total;
                         self.job_progress = if total > 0 {
@@ -699,7 +813,6 @@ impl ArchiveViewState {
                         } else {
                             1.0
                         };
-                        self.item_progress = 1.0;
                         for q in &mut self.queue {
                             if q.label == label {
                                 q.already_in_repo = true;
@@ -713,14 +826,14 @@ impl ArchiveViewState {
                         label,
                         reason,
                     } => {
+                        self.unzip_active.remove(&label);
                         self.job_done_items = self.job_done_items.max(index);
                         self.job_total_items = total;
                         self.push_log(format!("[{index}/{total}] {label} SKIPPED ({reason})"));
                     }
                     ArchiveProgressEvent::SyncProgress { line } => {
                         self.job_label = format!("GDrive: {line}");
-                        self.item_phase = "RCLONE SYNC".to_string();
-                        self.item_detail = line;
+                        self.restic_active = Some(("RCLONE SYNC".to_string(), 0.5, line));
                         actions.push(ArchiveAction::TaskProgress(Some((
                             0.6,
                             self.job_label.clone(),
@@ -757,6 +870,8 @@ impl ArchiveViewState {
                             )
                         };
                         self.push_log(msg.clone());
+                        self.restic_active = None;
+                        self.unzip_active.clear();
                         if let Some(repo) = self.active_repo().cloned() {
                             self.spawn_refresh_snapshots(
                                 rt,
@@ -782,6 +897,8 @@ impl ArchiveViewState {
                         self.job_running = false;
                         self.job_paused = false;
                         self.job_progress = 1.0;
+                        self.restic_active = None;
+                        self.unzip_active.clear();
                         actions.push(ArchiveAction::TaskProgress(None));
                         let msg = if cancelled {
                             "Google Drive sync stopped (resumable anytime).".to_string()
@@ -798,6 +915,8 @@ impl ArchiveViewState {
                         self.job_running = false;
                         self.job_paused = false;
                         self.job_progress = 1.0;
+                        self.restic_active = None;
+                        self.unzip_active.clear();
                         actions.push(ArchiveAction::TaskProgress(None));
                         self.last_rebuild_outputs = output_paths;
                         let msg = format!("Rebuilt {rebuilt} snapshot(s) successfully.");
@@ -808,6 +927,8 @@ impl ArchiveViewState {
                         self.upload_pending_after_job = false;
                         self.job_running = false;
                         self.job_paused = false;
+                        self.restic_active = None;
+                        self.unzip_active.clear();
                         actions.push(ArchiveAction::TaskProgress(None));
                         self.push_log(format!("ERROR: {err}"));
                         actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
@@ -826,9 +947,6 @@ impl ArchiveViewState {
         paths: &AppPaths,
         profiles: &ProfileStore,
     ) -> Vec<ArchiveAction> {
-        // Enable selecting and copying text everywhere inside 08 ARCHIVES.
-        ui.style_mut().interaction.selectable_labels = true;
-
         let mut actions = Vec::new();
         self.drain_events(rt, ctx, paths, &mut actions);
 
@@ -1138,11 +1256,16 @@ impl ArchiveViewState {
                         {
                             self.job_running = true;
                             self.job_paused = false;
+                            self.job_done_items = 0;
+                            self.job_total_items = 0;
                             self.job_progress = 0.35;
                             self.job_label = "Running restic check...".into();
-                            self.item_phase = "VERIFY".into();
-                            self.item_progress = 0.5;
-                            self.item_detail = "Checking repository pack integrity...".into();
+                            self.unzip_active.clear();
+                            self.restic_active = Some((
+                                "VERIFY".into(),
+                                0.5,
+                                "Checking repository pack integrity...".into(),
+                            ));
                             self.push_log("Running restic check...");
                             let src = self.snapshot_source;
                             let tools_dir = paths.tools_dir();
@@ -1233,6 +1356,56 @@ impl ArchiveViewState {
         });
     }
 
+    fn render_labeled_bar(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        left_label: &str,
+        right_stat: &str,
+        frac: f32,
+        fill_col: Color32,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(left_label)
+                    .monospace()
+                    .size(11.0)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(right_stat)
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_dim),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+        let w = ui.available_width().max(80.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            p.rect_filled(rect, egui::CornerRadius::ZERO, palette.bg);
+            let clamped = frac.clamp(0.0, 1.0);
+            if clamped > 0.0 {
+                let fill_rect = egui::Rect::from_min_size(
+                    rect.min,
+                    egui::vec2((rect.width() * clamped).max(2.0), rect.height()),
+                );
+                p.rect_filled(fill_rect, egui::CornerRadius::ZERO, fill_col);
+            }
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0_f32, palette.border_hi),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
     fn ui_active_job_banner(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         theme::term_box(
             ui,
@@ -1257,13 +1430,26 @@ impl ArchiveViewState {
                         palette.mr
                     };
                     theme::term_badge(ui, status_txt, palette.on_focus, status_col);
-                    ui.label(
-                        RichText::new(&self.job_label)
-                            .monospace()
-                            .size(12.0)
-                            .strong()
-                            .color(palette.ink),
+
+                    let btn_reserve = if self.pause_flag.is_some() { 135.0 } else { 65.0 };
+                    let lbl_w = (ui.available_width() - btn_reserve).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(lbl_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.job_label)
+                                        .monospace()
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.ink),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::term_button(ui, palette, "STOP", ButtonTone::Danger).clicked()
                             && let Some(ref flag) = self.cancel_flag
@@ -1298,39 +1484,51 @@ impl ArchiveViewState {
                 });
 
                 ui.add_space(6.0);
-                // Overall batch progress bar
                 let overall_pct = (self.job_progress * 100.0).round() as u32;
-                let overall_txt = if self.job_total_items > 0 {
+                let overall_stat = if self.job_total_items > 0 {
                     format!(
-                        "OVERALL: {}/{} ({overall_pct}%)",
+                        "{}/{} items · {overall_pct}%",
                         self.job_done_items, self.job_total_items
                     )
                 } else {
-                    format!("OVERALL: {overall_pct}%")
+                    format!("{overall_pct}%")
                 };
-                ui.add(
-                    egui::ProgressBar::new(self.job_progress.clamp(0.0, 1.0))
-                        .text(RichText::new(overall_txt).monospace().size(11.0))
-                        .desired_width(ui.available_width())
-                        .fill(if self.job_paused {
-                            palette.warn
-                        } else {
-                            palette.focus
-                        }),
+                Self::render_labeled_bar(
+                    ui,
+                    palette,
+                    "OVERALL",
+                    &overall_stat,
+                    self.job_progress,
+                    if self.job_paused {
+                        palette.warn
+                    } else {
+                        palette.focus
+                    },
                 );
 
-                if !self.item_phase.is_empty() || !self.item_detail.is_empty() {
-                    ui.add_space(4.0);
-                    let item_pct = (self.item_progress * 100.0).round() as u32;
-                    let item_txt = format!(
-                        "{} ({item_pct}%): {}",
-                        self.item_phase, self.item_detail
+                if let Some((ref label, pct, ref detail)) = self.restic_active {
+                    ui.add_space(5.0);
+                    let pct_i = (pct * 100.0).round() as u32;
+                    Self::render_labeled_bar(
+                        ui,
+                        palette,
+                        label,
+                        &format!("{pct_i}% · {detail}"),
+                        pct,
+                        palette.mr,
                     );
-                    ui.add(
-                        egui::ProgressBar::new(self.item_progress.clamp(0.0, 1.0))
-                            .text(RichText::new(item_txt).monospace().size(10.5))
-                            .desired_width(ui.available_width())
-                            .fill(palette.mr),
+                }
+
+                for (day, (pct, detail)) in &self.unzip_active {
+                    ui.add_space(4.0);
+                    let pct_i = (pct * 100.0).round() as u32;
+                    Self::render_labeled_bar(
+                        ui,
+                        palette,
+                        &format!("UNZIP {day}"),
+                        &format!("{pct_i}% · {detail}"),
+                        *pct,
+                        palette.player,
                     );
                 }
             },
@@ -1402,13 +1600,24 @@ impl ArchiveViewState {
                             .size(11.5)
                             .color(palette.ink_muted),
                     );
-                    let w = (ui.available_width() - 120.0).max(160.0);
+                    let w = (ui.available_width() - 210.0).max(120.0);
                     ui.add_sized(
                         [w, 24.0],
                         egui::TextEdit::singleline(&mut self.manual_scan_path)
                             .hint_text(r"e.g. D:\mc_world_archive\bestes_projekt_1_18\worlds")
                             .font(egui::FontId::monospace(11.5)),
                     );
+                    if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                        .on_hover_text("Pick a folder using Windows Explorer")
+                        .clicked()
+                    {
+                        self.spawn_pick_folder(
+                            rt,
+                            ctx,
+                            FolderPickTarget::ManualScanFolder,
+                            &self.manual_scan_path,
+                        );
+                    }
                     let scan_lbl = if self.scanning { "SCANNING..." } else { "SCAN PATH" };
                     if theme::term_button(ui, palette, scan_lbl, ButtonTone::Secondary).clicked()
                         && !self.scanning
@@ -1545,12 +1754,15 @@ impl ArchiveViewState {
                             self.job_running = true;
                             self.job_done_items = 0;
                             self.job_total_items = selected_count;
-                            self.job_progress = 0.01;
+                            self.job_progress = 0.0;
                             self.job_label =
                                 format!("Starting archive of {selected_count} item(s)...");
-                            self.item_phase = "STARTING".into();
-                            self.item_progress = 0.0;
-                            self.item_detail = "Preparing pipeline...".into();
+                            self.unzip_active.clear();
+                            self.restic_active = Some((
+                                "STARTING".into(),
+                                0.0,
+                                "Preparing pipeline...".into(),
+                            ));
                             self.upload_pending_after_job =
                                 repo.upload_after_archive && repo.has_remote();
                             let items_clone = self.queue.clone();
@@ -1921,11 +2133,24 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::TextEdit::singleline(&mut self.rebuild_dest_folder)
-                                .font(egui::FontId::monospace(11.5)),
-                        );
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 80.0).max(120.0);
+                            ui.add_sized(
+                                [w, 24.0],
+                                egui::TextEdit::singleline(&mut self.rebuild_dest_folder)
+                                    .font(egui::FontId::monospace(11.5)),
+                            );
+                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.spawn_pick_folder(
+                                    rt,
+                                    ctx,
+                                    FolderPickTarget::RebuildDestFolder,
+                                    &self.rebuild_dest_folder,
+                                );
+                            }
+                        });
                     }
                     RebuildModeChoice::Zip => {
                         ui.label(
@@ -1934,11 +2159,24 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::TextEdit::singleline(&mut self.rebuild_zip_folder)
-                                .font(egui::FontId::monospace(11.5)),
-                        );
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 80.0).max(120.0);
+                            ui.add_sized(
+                                [w, 24.0],
+                                egui::TextEdit::singleline(&mut self.rebuild_zip_folder)
+                                    .font(egui::FontId::monospace(11.5)),
+                            );
+                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.spawn_pick_folder(
+                                    rt,
+                                    ctx,
+                                    FolderPickTarget::RebuildZipFolder,
+                                    &self.rebuild_zip_folder,
+                                );
+                            }
+                        });
                     }
                     RebuildModeChoice::InstanceSaves => {
                         ui.label(
@@ -2037,9 +2275,12 @@ impl ArchiveViewState {
                                 self.job_progress = 0.05;
                                 self.job_label =
                                     format!("Rebuilding {} snapshot(s)...", sel_snaps.len());
-                                self.item_phase = "RESTORE".into();
-                                self.item_progress = 0.05;
-                                self.item_detail = "Starting restic restore...".into();
+                                self.unzip_active.clear();
+                                self.restic_active = Some((
+                                    "RESTORE".into(),
+                                    0.05,
+                                    "Starting restic restore...".into(),
+                                ));
                                 self.last_rebuild_outputs.clear();
                                 let src = self.snapshot_source;
                                 let scope = self.rebuild_scope;
@@ -2344,7 +2585,6 @@ impl ArchiveViewState {
             .default_width(510.0)
             .show(ctx, |ui| {
                 ui.set_width(490.0);
-                ui.style_mut().interaction.selectable_labels = true;
 
                 ui.label(RichText::new("NAME").monospace().size(11.0).color(palette.ink_muted));
                 ui.add_sized([480.0, 24.0], egui::TextEdit::singleline(&mut self.form_name));
@@ -2366,10 +2606,17 @@ impl ArchiveViewState {
                         .size(11.0)
                         .color(palette.ink_muted),
                 );
-                ui.add_sized(
-                    [480.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.form_local_path),
-                );
+                ui.horizontal(|ui| {
+                    ui.add_sized([400.0, 24.0], egui::TextEdit::singleline(&mut self.form_local_path));
+                    if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary).clicked() {
+                        self.spawn_pick_folder(
+                            rt,
+                            ctx,
+                            FolderPickTarget::NewRepoLocalPath,
+                            &self.form_local_path,
+                        );
+                    }
+                });
 
                 let pw_matches = Self::render_password_pair(
                     ui,
@@ -2400,11 +2647,21 @@ impl ArchiveViewState {
                         .size(11.0)
                         .color(palette.ink_muted),
                 );
-                ui.add_sized(
-                    [480.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.form_source_folder)
-                        .hint_text(r"e.g. D:\mc_world_archive\bestes_projekt_1_18\worlds"),
-                );
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [400.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.form_source_folder)
+                            .hint_text(r"e.g. D:\mc_world_archive\bestes_projekt_1_18\worlds"),
+                    );
+                    if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary).clicked() {
+                        self.spawn_pick_folder(
+                            rt,
+                            ctx,
+                            FolderPickTarget::NewRepoSourceFolder,
+                            &self.form_source_folder,
+                        );
+                    }
+                });
 
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -2415,7 +2672,7 @@ impl ArchiveViewState {
                                 .color(palette.ink_muted),
                         );
                         ui.add_sized(
-                            [120.0, 24.0],
+                            [105.0, 24.0],
                             egui::TextEdit::singleline(&mut self.form_min_free_gb),
                         );
                     });
@@ -2426,10 +2683,22 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [350.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.form_staging_dir),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [290.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.form_staging_dir),
+                            );
+                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.spawn_pick_folder(
+                                    rt,
+                                    ctx,
+                                    FolderPickTarget::NewRepoStagingDir,
+                                    &self.form_staging_dir,
+                                );
+                            }
+                        });
                     });
                 });
 
@@ -2548,7 +2817,6 @@ impl ArchiveViewState {
             .default_width(550.0)
             .show(ctx, |ui| {
                 ui.set_width(530.0);
-                ui.style_mut().interaction.selectable_labels = true;
 
                 ui.horizontal(|ui| {
                     if theme::term_tab(
@@ -2607,10 +2875,31 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [520.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_restic_target).hint_text(hint),
-                        );
+                        if !self.imp_restic_is_remote {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [440.0, 24.0],
+                                    egui::TextEdit::singleline(&mut self.imp_restic_target)
+                                        .hint_text(hint),
+                                );
+                                if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                    .clicked()
+                                {
+                                    self.spawn_pick_folder(
+                                        rt,
+                                        ctx,
+                                        FolderPickTarget::ImportResticLocalPath,
+                                        &self.imp_restic_target,
+                                    );
+                                }
+                            });
+                        } else {
+                            ui.add_sized(
+                                [520.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.imp_restic_target)
+                                    .hint_text(hint),
+                            );
+                        }
 
                         ui.horizontal(|ui| {
                             ui.label(
@@ -2648,10 +2937,29 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [520.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_restic_pair),
-                        );
+                        if self.imp_restic_is_remote {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [440.0, 24.0],
+                                    egui::TextEdit::singleline(&mut self.imp_restic_pair),
+                                );
+                                if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                    .clicked()
+                                {
+                                    self.spawn_pick_folder(
+                                        rt,
+                                        ctx,
+                                        FolderPickTarget::ImportResticPairLocalPath,
+                                        &self.imp_restic_pair,
+                                    );
+                                }
+                            });
+                        } else {
+                            ui.add_sized(
+                                [520.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.imp_restic_pair),
+                            );
+                        }
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
@@ -2719,11 +3027,23 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [520.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_world_folder)
-                                .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\worlds"),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [440.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.imp_world_folder)
+                                    .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\worlds"),
+                            );
+                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.spawn_pick_folder(
+                                    rt,
+                                    ctx,
+                                    FolderPickTarget::ImportWorldFolder,
+                                    &self.imp_world_folder,
+                                );
+                            }
+                        });
 
                         ui.label(
                             RichText::new("PROJECT NAME:")
@@ -2743,11 +3063,23 @@ impl ArchiveViewState {
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
-                        ui.add_sized(
-                            [520.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_world_repo_path)
-                                .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [440.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.imp_world_repo_path)
+                                    .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"),
+                            );
+                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.spawn_pick_folder(
+                                    rt,
+                                    ctx,
+                                    FolderPickTarget::ImportWorldRepoPath,
+                                    &self.imp_world_repo_path,
+                                );
+                            }
+                        });
 
                         let pw_matches = Self::render_password_pair(
                             ui,
@@ -2876,7 +3208,6 @@ impl ArchiveViewState {
             .default_width(500.0)
             .show(ctx, |ui| {
                 ui.set_width(480.0);
-                ui.style_mut().interaction.selectable_labels = true;
 
                 ui.label(
                     RichText::new(
