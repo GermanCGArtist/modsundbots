@@ -3,14 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eframe::egui::{self, Margin, RichText};
+use eframe::egui::{self, Color32, Margin, RichText};
 use mub_core::{
     AppPaths, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
     ArchiveRepoStore, ArchiveSnapshot, ImportedResticInfo, ProfileStore, RebuildScope,
-    RebuildTarget, RepoSource, ToolHealth, check_repo, check_tool_health,
-    import_existing_restic_repo, init_local_repo, list_snapshots, measure_local_repo_bytes,
-    open_in_file_manager, rebuild_snapshots, run_archive_queue, scan_dropped_paths,
-    sync_repo_to_gdrive,
+    RebuildTarget, RepoSource, ToolHealth, check_repo, check_tool_health, connect_google_drive,
+    import_existing_restic_repo, init_local_repo, install_rclone_tool, install_restic_tool,
+    list_snapshots, measure_local_repo_bytes, open_in_file_manager, rebuild_snapshots,
+    run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +21,7 @@ use crate::theme::{self, ButtonTone, Palette};
 pub enum ArchiveSubTab {
     ImportDedup,
     SnapshotsRebuild,
+    Console,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,11 @@ pub enum ArchiveAction {
 
 enum ArchiveBgEvent {
     ToolHealthLoaded(ToolHealth),
+    ToolInstalled {
+        tool: &'static str,
+        path: PathBuf,
+    },
+    GDriveConnected(String),
     SnapshotsLoaded {
         repo_id: String,
         source: RepoSource,
@@ -81,6 +87,7 @@ pub struct ArchiveViewState {
 
     pub tool_health: ToolHealth,
     tool_health_requested: bool,
+    installing_tool: Option<&'static str>,
 
     // Snapshots cache for active repo
     pub snapshot_source: RepoSource,
@@ -96,12 +103,20 @@ pub struct ArchiveViewState {
     pub queue_filter: String,
     pub queue_status_msg: String,
 
-    // Active background job
+    // Active background job + live streaming progress
     pub job_running: bool,
+    pub job_paused: bool,
     pub job_label: String,
     pub job_progress: f32,
+    pub job_done_items: usize,
+    pub job_total_items: usize,
+    pub item_phase: String,
+    pub item_progress: f32,
+    pub item_detail: String,
     pub upload_pending_after_job: bool,
+    pub console_drawer_open: bool,
     pub job_logs: VecDeque<String>,
+    pause_flag: Option<Arc<AtomicBool>>,
     cancel_flag: Option<Arc<AtomicBool>>,
 
     // Snapshots & Rebuild state
@@ -116,17 +131,19 @@ pub struct ArchiveViewState {
     pub rebuild_world_prefix: String,
     pub last_rebuild_outputs: Vec<PathBuf>,
 
-    // Modals: New Repo / Edit Repo / Import Existing
+    // Modals: New/Edit Repo, Import Existing, Connect GDrive
     show_new_repo_modal: bool,
     editing_repo_id: Option<String>,
     form_name: String,
     form_project_tag: String,
     form_local_path: String,
     form_password: String,
+    form_password_confirm: String,
     form_rclone_remote: String,
     form_staging_dir: String,
     form_min_free_gb: String,
     form_source_folder: String,
+    show_password: bool,
 
     show_import_modal: bool,
     import_modal_tab: ImportModalTab,
@@ -138,8 +155,16 @@ pub struct ArchiveViewState {
     imp_world_repo_name: String,
     imp_world_repo_path: String,
     imp_world_password: String,
+    imp_world_password_confirm: String,
     imp_world_rclone: String,
     modal_busy: bool,
+
+    show_gdrive_modal: bool,
+    gdrive_remote_name: String,
+    gdrive_client_id: String,
+    gdrive_client_secret: String,
+    gdrive_show_advanced: bool,
+    gdrive_busy: bool,
 
     tx: mpsc::UnboundedSender<ArchiveBgEvent>,
     rx: mpsc::UnboundedReceiver<ArchiveBgEvent>,
@@ -157,6 +182,7 @@ impl ArchiveViewState {
             sub_tab: ArchiveSubTab::ImportDedup,
             tool_health: ToolHealth::default(),
             tool_health_requested: false,
+            installing_tool: None,
             snapshot_source: RepoSource::Local,
             snapshots: Vec::new(),
             loading_snapshots: false,
@@ -168,10 +194,18 @@ impl ArchiveViewState {
             queue_filter: String::new(),
             queue_status_msg: String::new(),
             job_running: false,
+            job_paused: false,
             job_label: String::new(),
             job_progress: 0.0,
+            job_done_items: 0,
+            job_total_items: 0,
+            item_phase: String::new(),
+            item_progress: 0.0,
+            item_detail: String::new(),
             upload_pending_after_job: false,
-            job_logs: VecDeque::with_capacity(200),
+            console_drawer_open: true,
+            job_logs: VecDeque::with_capacity(500),
+            pause_flag: None,
             cancel_flag: None,
             snap_search: String::new(),
             selected_snapshot_ids: HashSet::new(),
@@ -189,10 +223,12 @@ impl ArchiveViewState {
             form_project_tag: String::new(),
             form_local_path: String::new(),
             form_password: String::new(),
+            form_password_confirm: String::new(),
             form_rclone_remote: String::new(),
             form_staging_dir: String::new(),
             form_min_free_gb: "50".to_string(),
             form_source_folder: String::new(),
+            show_password: false,
             show_import_modal: false,
             import_modal_tab: ImportModalTab::FromResticRepo,
             imp_restic_is_remote: false,
@@ -203,18 +239,33 @@ impl ArchiveViewState {
             imp_world_repo_name: String::new(),
             imp_world_repo_path: String::new(),
             imp_world_password: String::new(),
+            imp_world_password_confirm: String::new(),
             imp_world_rclone: String::new(),
             modal_busy: false,
+            show_gdrive_modal: false,
+            gdrive_remote_name: "gdrive".to_string(),
+            gdrive_client_id: String::new(),
+            gdrive_client_secret: String::new(),
+            gdrive_show_advanced: false,
+            gdrive_busy: false,
             tx,
             rx,
         }
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
-        if self.job_logs.len() >= 250 {
+        if self.job_logs.len() >= 500 {
             self.job_logs.pop_front();
         }
         self.job_logs.push_back(msg.into());
+    }
+
+    fn console_text(&self) -> String {
+        if self.job_logs.is_empty() {
+            "Idle — drop world zips or folders above to get started.".to_string()
+        } else {
+            self.job_logs.iter().cloned().collect::<Vec<_>>().join("\n")
+        }
     }
 
     fn active_repo(&self) -> Option<&ArchiveRepoConfig> {
@@ -283,10 +334,9 @@ impl ArchiveViewState {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rt.spawn(async move {
-            let items =
-                tokio::task::spawn_blocking(move || scan_dropped_paths(&paths, &existing))
-                    .await
-                    .unwrap_or_default();
+            let items = tokio::task::spawn_blocking(move || scan_dropped_paths(&paths, &existing))
+                .await
+                .unwrap_or_default();
             let _ = tx.send(ArchiveBgEvent::ScanFinished {
                 items,
                 source_summary: summary,
@@ -295,15 +345,33 @@ impl ArchiveViewState {
         });
     }
 
+    fn spawn_refresh_tool_health(
+        &self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+    ) {
+        let tools_dir = paths.tools_dir();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let h = check_tool_health(&tools_dir).await;
+            let _ = tx.send(ArchiveBgEvent::ToolHealthLoaded(h));
+            ctx_c.request_repaint();
+        });
+    }
+
     fn spawn_refresh_snapshots(
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
         ctx: &egui::Context,
+        paths: &AppPaths,
         repo: ArchiveRepoConfig,
         source: RepoSource,
     ) {
         self.loading_snapshots = true;
         self.loaded_repo_key = Some((repo.id.clone(), source));
+        let tools_dir = paths.tools_dir();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rt.spawn(async move {
@@ -315,7 +383,7 @@ impl ArchiveViewState {
             } else {
                 None
             };
-            match list_snapshots(&repo, source).await {
+            match list_snapshots(&tools_dir, &repo, source).await {
                 Ok(snaps) => {
                     let _ = tx.send(ArchiveBgEvent::SnapshotsLoaded {
                         repo_id: repo.id,
@@ -339,13 +407,20 @@ impl ArchiveViewState {
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
         ctx: &egui::Context,
+        paths: &AppPaths,
         repo: ArchiveRepoConfig,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
+        self.pause_flag = None;
+        self.job_paused = false;
         self.job_running = true;
         self.job_label = format!("Syncing {} -> Google Drive...", repo.name);
         self.job_progress = 0.25;
+        self.item_phase = "RCLONE".to_string();
+        self.item_progress = 0.25;
+        self.item_detail = "Uploading pack files to Google Drive...".to_string();
+        let tools_dir = paths.tools_dir();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rt.spawn(async move {
@@ -358,7 +433,7 @@ impl ArchiveViewState {
                     fwd_ctx.request_repaint();
                 }
             });
-            sync_repo_to_gdrive(repo, cancel, ptx).await;
+            sync_repo_to_gdrive(tools_dir, repo, cancel, ptx).await;
             let _ = fwd.await;
             ctx.request_repaint();
         });
@@ -375,6 +450,21 @@ impl ArchiveViewState {
             match ev {
                 ArchiveBgEvent::ToolHealthLoaded(h) => {
                     self.tool_health = h;
+                }
+                ArchiveBgEvent::ToolInstalled { tool, path } => {
+                    self.installing_tool = None;
+                    let msg = format!("Installed {tool} at {}", path.display());
+                    self.push_log(msg.clone());
+                    actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                    self.spawn_refresh_tool_health(rt, ctx, paths);
+                }
+                ArchiveBgEvent::GDriveConnected(remote) => {
+                    self.gdrive_busy = false;
+                    self.show_gdrive_modal = false;
+                    let msg = format!("Connected Google Drive remote '{remote}'");
+                    self.push_log(msg.clone());
+                    actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                    self.spawn_refresh_tool_health(rt, ctx, paths);
                 }
                 ArchiveBgEvent::SnapshotsLoaded {
                     repo_id,
@@ -420,7 +510,7 @@ impl ArchiveViewState {
                         ToastTone::Mr,
                         format!("Saved archive repository '{name}'"),
                     ));
-                    self.spawn_refresh_snapshots(rt, ctx, cfg, source);
+                    self.spawn_refresh_snapshots(rt, ctx, paths, cfg, source);
                 }
                 ArchiveBgEvent::ExistingResticImported {
                     info,
@@ -502,7 +592,7 @@ impl ArchiveViewState {
                     self.snapshot_source = RepoSource::Local;
                     self.sub_tab = ArchiveSubTab::ImportDedup;
                     self.manual_scan_path = scan_folder.display().to_string();
-                    self.spawn_refresh_snapshots(rt, ctx, cfg, RepoSource::Local);
+                    self.spawn_refresh_snapshots(rt, ctx, paths, cfg, RepoSource::Local);
                     self.spawn_scan_paths(rt, ctx, vec![scan_folder]);
                     actions.push(ArchiveAction::Toast(
                         ToastTone::Mr,
@@ -524,6 +614,7 @@ impl ArchiveViewState {
                 }
                 ArchiveBgEvent::CheckFinished(res) => {
                     self.job_running = false;
+                    self.job_paused = false;
                     actions.push(ArchiveAction::TaskProgress(None));
                     match res {
                         Ok(msg) => {
@@ -540,8 +631,11 @@ impl ArchiveViewState {
                     }
                 }
                 ArchiveBgEvent::OpError(err) => {
+                    self.installing_tool = None;
+                    self.gdrive_busy = false;
                     self.modal_busy = false;
                     self.job_running = false;
+                    self.job_paused = false;
                     actions.push(ArchiveAction::TaskProgress(None));
                     self.push_log(format!("ERROR: {err}"));
                     actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
@@ -553,17 +647,28 @@ impl ArchiveViewState {
                         label,
                         message,
                     } => {
-                        let frac = if total > 0 {
-                            ((index.saturating_sub(1)) as f32 / total as f32).clamp(0.02, 0.98)
-                        } else {
-                            0.5
-                        };
-                        self.job_progress = frac;
+                        self.job_total_items = total;
                         self.job_label = format!("[{index}/{total}] {label}: {message}");
+                        self.push_log(self.job_label.clone());
                         actions.push(ArchiveAction::TaskProgress(Some((
-                            frac,
+                            self.job_progress,
                             self.job_label.clone(),
                         ))));
+                    }
+                    ArchiveProgressEvent::ItemProgress {
+                        label,
+                        phase,
+                        percent,
+                        detail,
+                    } => {
+                        self.item_phase = format!("{phase} {label}");
+                        self.item_progress = percent.clamp(0.0, 1.0);
+                        self.item_detail = detail;
+                        if self.job_total_items > 0 {
+                            let base = self.job_done_items as f32 / self.job_total_items as f32;
+                            let slice = 1.0 / self.job_total_items as f32;
+                            self.job_progress = (base + slice * self.item_progress).clamp(0.0, 0.99);
+                        }
                     }
                     ArchiveProgressEvent::ItemFinished {
                         index,
@@ -587,11 +692,14 @@ impl ArchiveViewState {
                             fmt_bytes(packed_added)
                         );
                         self.push_log(line);
+                        self.job_done_items = self.job_done_items.max(index);
+                        self.job_total_items = total;
                         self.job_progress = if total > 0 {
-                            (index as f32 / total as f32).clamp(0.0, 1.0)
+                            (self.job_done_items as f32 / total as f32).clamp(0.0, 1.0)
                         } else {
                             1.0
                         };
+                        self.item_progress = 1.0;
                         for q in &mut self.queue {
                             if q.label == label {
                                 q.already_in_repo = true;
@@ -605,14 +713,21 @@ impl ArchiveViewState {
                         label,
                         reason,
                     } => {
+                        self.job_done_items = self.job_done_items.max(index);
+                        self.job_total_items = total;
                         self.push_log(format!("[{index}/{total}] {label} SKIPPED ({reason})"));
                     }
                     ArchiveProgressEvent::SyncProgress { line } => {
                         self.job_label = format!("GDrive: {line}");
+                        self.item_phase = "RCLONE SYNC".to_string();
+                        self.item_detail = line;
                         actions.push(ArchiveAction::TaskProgress(Some((
                             0.6,
                             self.job_label.clone(),
                         ))));
+                    }
+                    ArchiveProgressEvent::Paused(p) => {
+                        self.job_paused = p;
                     }
                     ArchiveProgressEvent::Log(msg) => {
                         self.push_log(msg);
@@ -630,7 +745,7 @@ impl ArchiveViewState {
                         };
                         let msg = if cancelled {
                             format!(
-                                "Archive paused/cancelled after {processed} item(s): {} -> {} ({saved:.1}% saved).",
+                                "Archive stopped after {processed} item(s): {} -> {} ({saved:.1}% saved).",
                                 fmt_bytes(total_raw),
                                 fmt_bytes(total_packed_added)
                             )
@@ -643,25 +758,33 @@ impl ArchiveViewState {
                         };
                         self.push_log(msg.clone());
                         if let Some(repo) = self.active_repo().cloned() {
-                            self.spawn_refresh_snapshots(rt, ctx, repo.clone(), self.snapshot_source);
+                            self.spawn_refresh_snapshots(
+                                rt,
+                                ctx,
+                                paths,
+                                repo.clone(),
+                                self.snapshot_source,
+                            );
                             if !cancelled && self.upload_pending_after_job && repo.has_remote() {
                                 self.upload_pending_after_job = false;
-                                self.spawn_sync_gdrive(rt, ctx, repo);
+                                self.spawn_sync_gdrive(rt, ctx, paths, repo);
                                 continue;
                             }
                         }
                         self.upload_pending_after_job = false;
                         self.job_running = false;
+                        self.job_paused = false;
                         self.job_progress = 1.0;
                         actions.push(ArchiveAction::TaskProgress(None));
                         actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
                     }
                     ArchiveProgressEvent::SyncCompleted { cancelled } => {
                         self.job_running = false;
+                        self.job_paused = false;
                         self.job_progress = 1.0;
                         actions.push(ArchiveAction::TaskProgress(None));
                         let msg = if cancelled {
-                            "Google Drive sync cancelled (resumable anytime).".to_string()
+                            "Google Drive sync stopped (resumable anytime).".to_string()
                         } else {
                             "Google Drive sync complete!".to_string()
                         };
@@ -673,6 +796,7 @@ impl ArchiveViewState {
                         output_paths,
                     } => {
                         self.job_running = false;
+                        self.job_paused = false;
                         self.job_progress = 1.0;
                         actions.push(ArchiveAction::TaskProgress(None));
                         self.last_rebuild_outputs = output_paths;
@@ -683,6 +807,7 @@ impl ArchiveViewState {
                     ArchiveProgressEvent::Error(err) => {
                         self.upload_pending_after_job = false;
                         self.job_running = false;
+                        self.job_paused = false;
                         actions.push(ArchiveAction::TaskProgress(None));
                         self.push_log(format!("ERROR: {err}"));
                         actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
@@ -701,21 +826,17 @@ impl ArchiveViewState {
         paths: &AppPaths,
         profiles: &ProfileStore,
     ) -> Vec<ArchiveAction> {
+        // Enable selecting and copying text everywhere inside 08 ARCHIVES.
+        ui.style_mut().interaction.selectable_labels = true;
+
         let mut actions = Vec::new();
         self.drain_events(rt, ctx, paths, &mut actions);
 
         if !self.tool_health_requested {
             self.tool_health_requested = true;
-            let tx = self.tx.clone();
-            let ctx_c = ctx.clone();
-            rt.spawn(async move {
-                let h = check_tool_health().await;
-                let _ = tx.send(ArchiveBgEvent::ToolHealthLoaded(h));
-                ctx_c.request_repaint();
-            });
+            self.spawn_refresh_tool_health(rt, ctx, paths);
         }
 
-        // Auto-load snapshots when switching repo or source
         if let Some(repo) = self.active_repo().cloned() {
             let desired_source = if self.snapshot_source == RepoSource::Local && !repo.has_local()
             {
@@ -730,11 +851,10 @@ impl ArchiveViewState {
             }
             let key = (repo.id.clone(), self.snapshot_source);
             if self.loaded_repo_key.as_ref() != Some(&key) && !self.loading_snapshots {
-                self.spawn_refresh_snapshots(rt, ctx, repo, self.snapshot_source);
+                self.spawn_refresh_snapshots(rt, ctx, paths, repo, self.snapshot_source);
             }
         }
 
-        // Default rebuild destinations
         if self.rebuild_dest_folder.is_empty() {
             self.rebuild_dest_folder = paths.root.join("rebuilt_worlds").display().to_string();
         }
@@ -745,9 +865,9 @@ impl ArchiveViewState {
             self.rebuild_profile_id = profiles.profiles.first().map(|p| p.id.clone());
         }
 
-        // 1. Top Header & Repository Bar
+        // 1. Top Repository & Tool Bar
         self.ui_repo_header(ui, ctx, palette, rt, paths, &mut actions);
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         if self.active_repo().is_none() {
             self.ui_empty_state(ui, palette);
@@ -775,9 +895,26 @@ impl ArchiveViewState {
                 {
                     self.sub_tab = ArchiveSubTab::SnapshotsRebuild;
                 }
+                ui.add_space(12.0);
+                if theme::term_tab(
+                    ui,
+                    palette,
+                    &format!("03 CONSOLE ({})", self.job_logs.len()),
+                    self.sub_tab == ArchiveSubTab::Console,
+                )
+                .clicked()
+                {
+                    self.sub_tab = ArchiveSubTab::Console;
+                }
             });
             theme::term_divider(ui, palette);
             ui.add_space(4.0);
+
+            // Always-visible live progress & Pause/Resume/Stop banner when a job is active
+            if self.job_running {
+                self.ui_active_job_banner(ui, palette);
+                ui.add_space(6.0);
+            }
 
             match self.sub_tab {
                 ArchiveSubTab::ImportDedup => {
@@ -794,14 +931,20 @@ impl ArchiveViewState {
                         &mut actions,
                     );
                 }
+                ArchiveSubTab::Console => {
+                    self.ui_full_console_tab(ui, ctx, palette, &mut actions);
+                }
             }
         }
 
         if self.show_new_repo_modal {
-            self.ui_repo_modal(ctx, palette, rt, &mut actions);
+            self.ui_repo_modal(ctx, palette, rt, paths, &mut actions);
         }
         if self.show_import_modal {
             self.ui_import_existing_modal(ctx, palette, rt, paths, &mut actions);
+        }
+        if self.show_gdrive_modal {
+            self.ui_connect_gdrive_modal(ctx, palette, rt, paths, &mut actions);
         }
 
         actions
@@ -818,7 +961,7 @@ impl ArchiveViewState {
     ) {
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("WORLD ARCHIVES")
                         .monospace()
@@ -826,13 +969,41 @@ impl ArchiveViewState {
                         .strong()
                         .color(palette.ink),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if let Some(ref rv) = self.tool_health.restic_version {
                     let short = rv.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
                     theme::term_badge(ui, &short.to_uppercase(), palette.on_focus, palette.mr);
                 } else {
-                    theme::term_badge(ui, "RESTIC MISSING", palette.ink, palette.danger);
+                    let lbl = if self.installing_tool == Some("restic") {
+                        "INSTALLING RESTIC..."
+                    } else {
+                        "INSTALL RESTIC"
+                    };
+                    if theme::term_button(ui, palette, lbl, ButtonTone::Warn).clicked()
+                        && self.installing_tool.is_none()
+                    {
+                        self.installing_tool = Some("restic");
+                        self.push_log("Downloading official restic binary into shared/tools/...");
+                        let td = paths.tools_dir();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        rt.spawn(async move {
+                            match install_restic_tool(&td).await {
+                                Ok(p) => {
+                                    let _ = tx.send(ArchiveBgEvent::ToolInstalled {
+                                        tool: "restic",
+                                        path: p,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                }
+                            }
+                            ctx_c.request_repaint();
+                        });
+                    }
                 }
+
                 if self.tool_health.rclone_version.is_some() {
                     let remotes_n = self.tool_health.rclone_remotes.len();
                     theme::term_badge(
@@ -842,7 +1013,34 @@ impl ArchiveViewState {
                         palette.player,
                     );
                 } else {
-                    theme::term_badge(ui, "RCLONE MISSING", palette.ink, palette.warn);
+                    let lbl = if self.installing_tool == Some("rclone") {
+                        "INSTALLING RCLONE..."
+                    } else {
+                        "INSTALL RCLONE"
+                    };
+                    if theme::term_button(ui, palette, lbl, ButtonTone::Warn).clicked()
+                        && self.installing_tool.is_none()
+                    {
+                        self.installing_tool = Some("rclone");
+                        self.push_log("Downloading official rclone binary into shared/tools/...");
+                        let td = paths.tools_dir();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        rt.spawn(async move {
+                            match install_rclone_tool(&td).await {
+                                Ok(p) => {
+                                    let _ = tx.send(ArchiveBgEvent::ToolInstalled {
+                                        tool: "rclone",
+                                        path: p,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                }
+                            }
+                            ctx_c.request_repaint();
+                        });
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -856,6 +1054,13 @@ impl ArchiveViewState {
                         .clicked()
                     {
                         self.open_new_repo_modal(paths);
+                    }
+                    if theme::term_button(ui, palette, "CONNECT GDRIVE", ButtonTone::Bot)
+                        .on_hover_text("1-click browser sign-in to Google Drive via rclone")
+                        .clicked()
+                    {
+                        self.gdrive_busy = false;
+                        self.show_gdrive_modal = true;
                     }
                 });
             });
@@ -919,20 +1124,35 @@ impl ArchiveViewState {
                             .clicked()
                             && !self.loading_snapshots
                         {
-                            self.spawn_refresh_snapshots(rt, ctx, repo.clone(), self.snapshot_source);
+                            self.spawn_refresh_snapshots(
+                                rt,
+                                ctx,
+                                paths,
+                                repo.clone(),
+                                self.snapshot_source,
+                            );
                         }
                         if theme::term_button(ui, palette, "VERIFY", ButtonTone::Secondary)
                             .clicked()
                             && !self.job_running
                         {
                             self.job_running = true;
+                            self.job_paused = false;
+                            self.job_progress = 0.35;
                             self.job_label = "Running restic check...".into();
+                            self.item_phase = "VERIFY".into();
+                            self.item_progress = 0.5;
+                            self.item_detail = "Checking repository pack integrity...".into();
+                            self.push_log("Running restic check...");
                             let src = self.snapshot_source;
+                            let tools_dir = paths.tools_dir();
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
                             let r = repo.clone();
                             rt.spawn(async move {
-                                let res = check_repo(&r, src).await.map_err(|e| e.to_string());
+                                let res = check_repo(&tools_dir, &r, src)
+                                    .await
+                                    .map_err(|e| e.to_string());
                                 let _ = tx.send(ArchiveBgEvent::CheckFinished(res));
                                 ctx_c.request_repaint();
                             });
@@ -948,7 +1168,7 @@ impl ArchiveViewState {
                             .clicked()
                             && !self.job_running
                         {
-                            self.spawn_sync_gdrive(rt, ctx, repo.clone());
+                            self.spawn_sync_gdrive(rt, ctx, paths, repo.clone());
                         }
                         if theme::term_button(ui, palette, "EDIT", ButtonTone::Subtle).clicked() {
                             self.open_edit_repo_modal(&repo);
@@ -978,7 +1198,7 @@ impl ArchiveViewState {
     fn ui_empty_state(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
-            ui.add_space(16.0);
+            ui.add_space(20.0);
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("NO WORLD ARCHIVE REPOSITORY CONFIGURED")
@@ -996,23 +1216,125 @@ impl ArchiveViewState {
                     .size(12.0)
                     .color(palette.ink_dim),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if theme::term_button(
-                        ui,
-                        palette,
-                        "IMPORT EXISTING REPO / WORLDS",
-                        ButtonTone::Cta,
-                    )
-                    .clicked()
-                    {
-                        self.show_import_modal = true;
-                        self.modal_busy = false;
-                    }
-                });
+                ui.add_space(14.0);
+                if theme::term_button(
+                    ui,
+                    palette,
+                    "IMPORT EXISTING REPO / WORLDS",
+                    ButtonTone::Cta,
+                )
+                .clicked()
+                {
+                    self.show_import_modal = true;
+                    self.modal_busy = false;
+                }
             });
-            ui.add_space(16.0);
+            ui.add_space(20.0);
         });
+    }
+
+    fn ui_active_job_banner(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        theme::term_box(
+            ui,
+            palette.raised,
+            if self.job_paused {
+                palette.warn
+            } else {
+                palette.focus
+            },
+            Margin::same(10),
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let status_txt = if self.job_paused {
+                        "PAUSED"
+                    } else {
+                        "RUNNING"
+                    };
+                    let status_col = if self.job_paused {
+                        palette.warn
+                    } else {
+                        palette.mr
+                    };
+                    theme::term_badge(ui, status_txt, palette.on_focus, status_col);
+                    ui.label(
+                        RichText::new(&self.job_label)
+                            .monospace()
+                            .size(12.0)
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::term_button(ui, palette, "STOP", ButtonTone::Danger).clicked()
+                            && let Some(ref flag) = self.cancel_flag
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                            if let Some(ref pf) = self.pause_flag {
+                                pf.store(false, Ordering::Relaxed);
+                            }
+                            self.job_paused = false;
+                            self.push_log("Stop requested (finishing current safe step)...");
+                        }
+                        if self.pause_flag.is_some() {
+                            let (lbl, tone) = if self.job_paused {
+                                ("RESUME", ButtonTone::Cta)
+                            } else {
+                                ("PAUSE", ButtonTone::Warn)
+                            };
+                            if theme::term_button(ui, palette, lbl, tone).clicked()
+                                && let Some(ref pf) = self.pause_flag
+                            {
+                                let next = !self.job_paused;
+                                pf.store(next, Ordering::Relaxed);
+                                self.job_paused = next;
+                                self.push_log(if next {
+                                    "Job PAUSED by user."
+                                } else {
+                                    "Job RESUMED by user."
+                                });
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                // Overall batch progress bar
+                let overall_pct = (self.job_progress * 100.0).round() as u32;
+                let overall_txt = if self.job_total_items > 0 {
+                    format!(
+                        "OVERALL: {}/{} ({overall_pct}%)",
+                        self.job_done_items, self.job_total_items
+                    )
+                } else {
+                    format!("OVERALL: {overall_pct}%")
+                };
+                ui.add(
+                    egui::ProgressBar::new(self.job_progress.clamp(0.0, 1.0))
+                        .text(RichText::new(overall_txt).monospace().size(11.0))
+                        .desired_width(ui.available_width())
+                        .fill(if self.job_paused {
+                            palette.warn
+                        } else {
+                            palette.focus
+                        }),
+                );
+
+                if !self.item_phase.is_empty() || !self.item_detail.is_empty() {
+                    ui.add_space(4.0);
+                    let item_pct = (self.item_progress * 100.0).round() as u32;
+                    let item_txt = format!(
+                        "{} ({item_pct}%): {}",
+                        self.item_phase, self.item_detail
+                    );
+                    ui.add(
+                        egui::ProgressBar::new(self.item_progress.clamp(0.0, 1.0))
+                            .text(RichText::new(item_txt).monospace().size(10.5))
+                            .desired_width(ui.available_width())
+                            .fill(palette.mr),
+                    );
+                }
+            },
+        );
     }
 
     fn ui_import_dedup_tab(
@@ -1033,7 +1355,7 @@ impl ArchiveViewState {
             ui,
             palette.surface,
             palette.focus,
-            Margin::same(12),
+            Margin::same(10),
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1105,7 +1427,7 @@ impl ArchiveViewState {
             },
         );
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         // Queue controls + Run bar
         let selected_count = self.queue.iter().filter(|q| q.selected).count();
@@ -1115,6 +1437,9 @@ impl ArchiveViewState {
             .filter(|q| q.selected)
             .map(|q| q.total_source_bytes)
             .sum();
+
+        let drawer_h = if self.console_drawer_open { 175.0 } else { 36.0 };
+        let queue_scroll_h = (ui.available_height() - drawer_h - 115.0).clamp(110.0, 340.0);
 
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
@@ -1150,25 +1475,56 @@ impl ArchiveViewState {
                     self.queue_status_msg.clear();
                 }
 
+                // Parallel unzip worker selector
+                if let Some(r_mut) = self.active_repo_mut() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("UNZIP WORKERS:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    let worker_lbl = if r_mut.unzip_workers == 0 {
+                        "AUTO".to_string()
+                    } else {
+                        format!("{}x", r_mut.unzip_workers)
+                    };
+                    let mut changed = false;
+                    egui::ComboBox::from_id_salt("archive_unzip_workers")
+                        .selected_text(RichText::new(worker_lbl).monospace().size(11.5))
+                        .width(68.0)
+                        .show_ui(ui, |ui| {
+                            for (val, txt) in [
+                                (0u8, "AUTO (SSD space-aware)"),
+                                (1, "1x (Lowest SSD usage)"),
+                                (2, "2x (Pipeline)"),
+                                (3, "3x (Fast NVMe)"),
+                                (4, "4x (Max)"),
+                            ] {
+                                if ui.selectable_label(r_mut.unzip_workers == val, txt).clicked()
+                                {
+                                    r_mut.unzip_workers = val;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if changed {
+                        let _ = self.store.save(&paths.archives_file());
+                    }
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.job_running {
-                        if theme::term_button(ui, palette, "PAUSE / STOP", ButtonTone::Danger)
-                            .clicked()
-                            && let Some(ref flag) = self.cancel_flag
-                        {
-                            flag.store(true, Ordering::Relaxed);
-                            self.push_log("Stop requested (finishing current item cleanly)...");
-                        }
-                    } else if theme::term_button(
-                        ui,
-                        palette,
-                        &format!(
-                            "START ARCHIVE ({selected_count} · {})",
-                            fmt_bytes(selected_bytes)
-                        ),
-                        ButtonTone::Cta,
-                    )
-                    .clicked()
+                    if !self.job_running
+                        && theme::term_button(
+                            ui,
+                            palette,
+                            &format!(
+                                "START ARCHIVE ({selected_count} · {})",
+                                fmt_bytes(selected_bytes)
+                            ),
+                            ButtonTone::Cta,
+                        )
+                        .clicked()
                     {
                         if selected_count == 0 {
                             actions.push(ArchiveAction::Toast(
@@ -1181,14 +1537,24 @@ impl ArchiveViewState {
                                 "Configure a Local Repository path first (EDIT repo).".into(),
                             ));
                         } else {
+                            let pause = Arc::new(AtomicBool::new(false));
                             let cancel = Arc::new(AtomicBool::new(false));
+                            self.pause_flag = Some(pause.clone());
                             self.cancel_flag = Some(cancel.clone());
+                            self.job_paused = false;
                             self.job_running = true;
-                            self.job_progress = 0.02;
-                            self.job_label = format!("Starting archive of {selected_count} item(s)...");
+                            self.job_done_items = 0;
+                            self.job_total_items = selected_count;
+                            self.job_progress = 0.01;
+                            self.job_label =
+                                format!("Starting archive of {selected_count} item(s)...");
+                            self.item_phase = "STARTING".into();
+                            self.item_progress = 0.0;
+                            self.item_detail = "Preparing pipeline...".into();
                             self.upload_pending_after_job =
                                 repo.upload_after_archive && repo.has_remote();
                             let items_clone = self.queue.clone();
+                            let tools_dir = paths.tools_dir();
                             let staging = paths.archive_staging_dir();
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
@@ -1203,7 +1569,16 @@ impl ArchiveViewState {
                                         fwd_ctx.request_repaint();
                                     }
                                 });
-                                run_archive_queue(r_clone, staging, items_clone, cancel, ptx).await;
+                                run_archive_queue(
+                                    r_clone,
+                                    tools_dir,
+                                    staging,
+                                    items_clone,
+                                    pause,
+                                    cancel,
+                                    ptx,
+                                )
+                                .await;
                                 let _ = fwd.await;
                                 ctx_c.request_repaint();
                             });
@@ -1253,7 +1628,7 @@ impl ArchiveViewState {
 
                 egui::ScrollArea::vertical()
                     .id_salt("archive_queue_scroll")
-                    .max_height(250.0)
+                    .max_height(queue_scroll_h)
                     .show(ui, |ui| {
                         for item in &mut self.queue {
                             if !qf.is_empty() && !item.label.to_ascii_lowercase().contains(&qf) {
@@ -1327,8 +1702,8 @@ impl ArchiveViewState {
             }
         });
 
-        ui.add_space(8.0);
-        self.ui_job_log_panel(ui, palette);
+        ui.add_space(6.0);
+        self.ui_console_drawer(ui, ctx, palette, actions);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1346,7 +1721,6 @@ impl ArchiveViewState {
             return;
         };
 
-        // Top source + filter bar
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1417,10 +1791,11 @@ impl ArchiveViewState {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        let drawer_h = if self.console_drawer_open { 165.0 } else { 36.0 };
+        let list_h = (ui.available_height() - drawer_h - 60.0).clamp(140.0, 320.0);
 
         ui.columns(2, |cols| {
-            // Left: Snapshot list
             theme::term_surface(&mut cols[0], palette, |ui| {
                 ui.set_width(ui.available_width());
                 theme::section_header(
@@ -1452,7 +1827,7 @@ impl ArchiveViewState {
                     let q = self.snap_search.trim().to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("snapshots_list_scroll")
-                        .max_height(310.0)
+                        .max_height(list_h)
                         .show(ui, |ui| {
                             for snap in &self.snapshots {
                                 let lbl = snap.display_label();
@@ -1479,8 +1854,7 @@ impl ArchiveViewState {
                                             .size(11.0)
                                             .color(palette.meta),
                                     );
-                                    let short_time =
-                                        snap.time.get(..19).unwrap_or(&snap.time);
+                                    let short_time = snap.time.get(..19).unwrap_or(&snap.time);
                                     ui.label(
                                         RichText::new(short_time)
                                             .monospace()
@@ -1493,7 +1867,6 @@ impl ArchiveViewState {
                 }
             });
 
-            // Right: Rebuild options
             theme::term_surface(&mut cols[1], palette, |ui| {
                 ui.set_width(ui.available_width());
                 theme::section_header(ui, palette, "REBUILD SELECTED DAYS", palette.focus);
@@ -1531,11 +1904,7 @@ impl ArchiveViewState {
                         RebuildModeChoice::Folder,
                         "Extracted Folder",
                     );
-                    ui.radio_value(
-                        &mut self.rebuild_mode,
-                        RebuildModeChoice::Zip,
-                        "Export .zip",
-                    );
+                    ui.radio_value(&mut self.rebuild_mode, RebuildModeChoice::Zip, "Export .zip");
                     ui.radio_value(
                         &mut self.rebuild_mode,
                         RebuildModeChoice::InstanceSaves,
@@ -1659,13 +2028,22 @@ impl ArchiveViewState {
                                 }
                             };
                             if let Some(target) = target_opt {
+                                self.pause_flag = None;
+                                self.cancel_flag = None;
+                                self.job_paused = false;
                                 self.job_running = true;
+                                self.job_done_items = 0;
+                                self.job_total_items = sel_snaps.len();
                                 self.job_progress = 0.05;
                                 self.job_label =
                                     format!("Rebuilding {} snapshot(s)...", sel_snaps.len());
+                                self.item_phase = "RESTORE".into();
+                                self.item_progress = 0.05;
+                                self.item_detail = "Starting restic restore...".into();
                                 self.last_rebuild_outputs.clear();
                                 let src = self.snapshot_source;
                                 let scope = self.rebuild_scope;
+                                let tools_dir = paths.tools_dir();
                                 let staging = paths.archive_staging_dir();
                                 let tx = self.tx.clone();
                                 let ctx_c = ctx.clone();
@@ -1681,7 +2059,8 @@ impl ArchiveViewState {
                                         }
                                     });
                                     rebuild_snapshots(
-                                        r_clone, src, sel_snaps, scope, target, staging, ptx,
+                                        tools_dir, r_clone, src, sel_snaps, scope, target, staging,
+                                        ptx,
                                     )
                                     .await;
                                     let _ = fwd.await;
@@ -1706,50 +2085,108 @@ impl ArchiveViewState {
             });
         });
 
-        ui.add_space(8.0);
-        self.ui_job_log_panel(ui, palette);
+        ui.add_space(6.0);
+        self.ui_console_drawer(ui, ctx, palette, actions);
     }
 
-    fn ui_job_log_panel(&self, ui: &mut egui::Ui, palette: &Palette) {
+    fn ui_console_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                theme::section_header(ui, palette, "JOB STATUS & LOG", palette.ink_dim);
+                let arrow = if self.console_drawer_open { "▼" } else { "▲" };
+                if theme::term_button(
+                    ui,
+                    palette,
+                    &format!("{arrow} LIVE CONSOLE ({})", self.job_logs.len()),
+                    ButtonTone::Subtle,
+                )
+                .clicked()
+                {
+                    self.console_drawer_open = !self.console_drawer_open;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.job_running {
-                        theme::term_progress_bar(ui, palette, self.job_progress, 140.0);
-                        ui.label(
-                            RichText::new(&self.job_label)
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.focus),
-                        );
+                    if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                        self.job_logs.clear();
+                    }
+                    if theme::term_button(ui, palette, "COPY LOG", ButtonTone::Secondary).clicked()
+                    {
+                        ctx.copy_text(self.console_text());
+                        actions.push(ArchiveAction::Toast(
+                            ToastTone::Focus,
+                            "Copied archive console log to clipboard".into(),
+                        ));
                     }
                 });
             });
-            ui.add_space(4.0);
+
+            if self.console_drawer_open {
+                ui.add_space(4.0);
+                let mut buf = self.console_text();
+                egui::ScrollArea::vertical()
+                    .id_salt("archive_console_drawer_scroll")
+                    .max_height(120.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 116.0],
+                            egui::TextEdit::multiline(&mut buf)
+                                .font(egui::FontId::monospace(11.0))
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+            }
+        });
+    }
+
+    fn ui_full_console_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::section_header(
+                    ui,
+                    palette,
+                    &format!("LIVE ARCHIVE CONSOLE ({} lines)", self.job_logs.len()),
+                    palette.focus,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                        self.job_logs.clear();
+                    }
+                    if theme::term_button(ui, palette, "COPY ALL", ButtonTone::Focus).clicked() {
+                        ctx.copy_text(self.console_text());
+                        actions.push(ArchiveAction::Toast(
+                            ToastTone::Focus,
+                            "Copied full console log to clipboard".into(),
+                        ));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let avail_h = (ui.available_height() - 16.0).max(200.0);
+            let mut buf = self.console_text();
             egui::ScrollArea::vertical()
-                .id_salt("archive_job_log_scroll")
-                .max_height(130.0)
+                .id_salt("archive_full_console_scroll")
+                .max_height(avail_h)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    if self.job_logs.is_empty() {
-                        ui.label(
-                            RichText::new("Idle — drop world zips or folders above to get started.")
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.ink_muted),
-                        );
-                    } else {
-                        for line in &self.job_logs {
-                            ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(palette.ink_dim),
-                            );
-                        }
-                    }
+                    ui.add_sized(
+                        [ui.available_width(), avail_h - 4.0],
+                        egui::TextEdit::multiline(&mut buf)
+                            .font(egui::FontId::monospace(11.5))
+                            .desired_width(f32::INFINITY),
+                    );
                 });
         });
     }
@@ -1788,12 +2225,19 @@ impl ArchiveViewState {
         self.editing_repo_id = None;
         self.form_name.clear();
         self.form_project_tag.clear();
-        self.form_local_path = paths.root.join("restic_repos").join("my_world").display().to_string();
+        self.form_local_path = paths
+            .root
+            .join("restic_repos")
+            .join("my_world")
+            .display()
+            .to_string();
         self.form_password.clear();
+        self.form_password_confirm.clear();
         self.form_rclone_remote.clear();
         self.form_staging_dir.clear();
         self.form_min_free_gb = "50".to_string();
         self.form_source_folder.clear();
+        self.show_password = false;
         self.modal_busy = false;
         self.show_new_repo_modal = true;
     }
@@ -1808,6 +2252,7 @@ impl ArchiveViewState {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         self.form_password = repo.password.clone();
+        self.form_password_confirm = repo.password.clone();
         self.form_rclone_remote = repo.rclone_remote.clone().unwrap_or_default();
         self.form_staging_dir = repo
             .staging_dir
@@ -1820,8 +2265,63 @@ impl ArchiveViewState {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        self.show_password = false;
         self.modal_busy = false;
         self.show_new_repo_modal = true;
+    }
+
+    fn render_password_pair(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        label: &str,
+        confirm_label: &str,
+        pw: &mut String,
+        pw_confirm: &mut String,
+        show: &mut bool,
+        width: f32,
+    ) -> bool {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(label)
+                    .monospace()
+                    .size(11.0)
+                    .color(palette.ink_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let eye_lbl = if *show { "HIDE" } else { "SHOW" };
+                if theme::term_button(ui, palette, eye_lbl, ButtonTone::Subtle).clicked() {
+                    *show = !*show;
+                }
+            });
+        });
+        ui.add_sized(
+            [width, 24.0],
+            egui::TextEdit::singleline(pw).password(!*show),
+        );
+
+        ui.label(
+            RichText::new(confirm_label)
+                .monospace()
+                .size(11.0)
+                .color(palette.ink_muted),
+        );
+        ui.add_sized(
+            [width, 24.0],
+            egui::TextEdit::singleline(pw_confirm).password(!*show),
+        );
+
+        let matches = !pw.is_empty() && pw == pw_confirm;
+        if !pw.is_empty() || !pw_confirm.is_empty() {
+            let (msg, col): (&str, Color32) = if pw.is_empty() {
+                ("Enter a password", palette.warn)
+            } else if pw == pw_confirm {
+                ("✓ Passwords match", palette.mr)
+            } else {
+                ("✗ Passwords do not match", palette.danger)
+            };
+            ui.label(RichText::new(msg).monospace().size(11.0).color(col));
+        }
+        matches
     }
 
     fn ui_repo_modal(
@@ -1829,6 +2329,7 @@ impl ArchiveViewState {
         ctx: &egui::Context,
         palette: &Palette,
         rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
         actions: &mut Vec<ArchiveAction>,
     ) {
         let title = if self.editing_repo_id.is_some() {
@@ -1840,46 +2341,95 @@ impl ArchiveViewState {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(500.0)
+            .default_width(510.0)
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(490.0);
+                ui.style_mut().interaction.selectable_labels = true;
+
                 ui.label(RichText::new("NAME").monospace().size(11.0).color(palette.ink_muted));
-                ui.add_sized([470.0, 24.0], egui::TextEdit::singleline(&mut self.form_name));
+                ui.add_sized([480.0, 24.0], egui::TextEdit::singleline(&mut self.form_name));
 
-                ui.label(RichText::new("PROJECT TAG").monospace().size(11.0).color(palette.ink_muted));
-                ui.add_sized([470.0, 24.0], egui::TextEdit::singleline(&mut self.form_project_tag));
-
-                ui.label(RichText::new("LOCAL RESTIC REPO PATH").monospace().size(11.0).color(palette.ink_muted));
-                ui.add_sized([470.0, 24.0], egui::TextEdit::singleline(&mut self.form_local_path));
-
-                ui.label(RichText::new("RESTIC PASSWORD").monospace().size(11.0).color(palette.ink_muted));
+                ui.label(
+                    RichText::new("PROJECT TAG")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
                 ui.add_sized(
-                    [470.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.form_password).password(true),
+                    [480.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.form_project_tag),
                 );
 
-                ui.label(RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional)").monospace().size(11.0).color(palette.ink_muted));
+                ui.label(
+                    RichText::new("LOCAL RESTIC REPO PATH")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
                 ui.add_sized(
-                    [470.0, 24.0],
+                    [480.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.form_local_path),
+                );
+
+                let pw_matches = Self::render_password_pair(
+                    ui,
+                    palette,
+                    "RESTIC PASSWORD (required by Restic)",
+                    "CONFIRM PASSWORD (type twice)",
+                    &mut self.form_password,
+                    &mut self.form_password_confirm,
+                    &mut self.show_password,
+                    480.0,
+                );
+
+                ui.label(
+                    RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional)")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
+                ui.add_sized(
+                    [480.0, 24.0],
                     egui::TextEdit::singleline(&mut self.form_rclone_remote)
                         .hint_text("e.g. gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo"),
                 );
 
-                ui.label(RichText::new("LINKED SOURCE WORLD FOLDER (optional)").monospace().size(11.0).color(palette.ink_muted));
+                ui.label(
+                    RichText::new("LINKED SOURCE WORLD FOLDER (optional)")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
                 ui.add_sized(
-                    [470.0, 24.0],
+                    [480.0, 24.0],
                     egui::TextEdit::singleline(&mut self.form_source_folder)
                         .hint_text(r"e.g. D:\mc_world_archive\bestes_projekt_1_18\worlds"),
                 );
 
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("MIN FREE GB").monospace().size(11.0).color(palette.ink_muted));
-                        ui.add_sized([120.0, 24.0], egui::TextEdit::singleline(&mut self.form_min_free_gb));
+                        ui.label(
+                            RichText::new("MIN FREE GB")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [120.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.form_min_free_gb),
+                        );
                     });
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("CUSTOM STAGING DIR (optional)").monospace().size(11.0).color(palette.ink_muted));
-                        ui.add_sized([340.0, 24.0], egui::TextEdit::singleline(&mut self.form_staging_dir));
+                        ui.label(
+                            RichText::new("CUSTOM STAGING DIR (optional)")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [350.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.form_staging_dir),
+                        );
                     });
                 });
 
@@ -1888,16 +2438,20 @@ impl ArchiveViewState {
                     if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary).clicked() {
                         self.show_new_repo_modal = false;
                     }
-                    let save_lbl = if self.modal_busy { "SAVING..." } else { "SAVE & INIT" };
+                    let save_lbl = if self.modal_busy {
+                        "SAVING..."
+                    } else {
+                        "SAVE & INIT"
+                    };
                     if theme::term_button(ui, palette, save_lbl, ButtonTone::Cta).clicked()
                         && !self.modal_busy
                     {
                         let name = self.form_name.trim().to_string();
                         let pass = self.form_password.clone();
-                        if name.is_empty() || pass.is_empty() {
+                        if name.is_empty() || !pw_matches {
                             actions.push(ArchiveAction::Toast(
                                 ToastTone::Warn,
-                                "Name and password are required.".into(),
+                                "Name is required and both password fields must match.".into(),
                             ));
                         } else {
                             let tag = if self.form_project_tag.trim().is_empty() {
@@ -1907,11 +2461,19 @@ impl ArchiveViewState {
                             };
                             let local_opt = {
                                 let t = self.form_local_path.trim().trim_matches('"');
-                                if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(PathBuf::from(t))
+                                }
                             };
                             let remote_opt = {
                                 let t = self.form_rclone_remote.trim();
-                                if t.is_empty() { None } else { Some(t.to_string()) }
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
                             };
                             let mut cfg = if let Some(ref eid) = self.editing_repo_id
                                 && let Some(existing) = self.store.get(eid)
@@ -1934,20 +2496,29 @@ impl ArchiveViewState {
                             };
                             cfg.staging_dir = {
                                 let t = self.form_staging_dir.trim().trim_matches('"');
-                                if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(PathBuf::from(t))
+                                }
                             };
                             cfg.source_world_folder = {
                                 let t = self.form_source_folder.trim().trim_matches('"');
-                                if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(PathBuf::from(t))
+                                }
                             };
                             cfg.min_free_gb = self.form_min_free_gb.trim().parse().unwrap_or(50.0);
 
                             self.modal_busy = true;
+                            let tools_dir = paths.tools_dir();
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
                             rt.spawn(async move {
                                 if let Some(ref lp) = local_opt
-                                    && let Err(e) = init_local_repo(lp, &pass).await
+                                    && let Err(e) = init_local_repo(&tools_dir, lp, &pass).await
                                 {
                                     let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
                                     ctx_c.request_repaint();
@@ -1974,9 +2545,11 @@ impl ArchiveViewState {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(540.0)
+            .default_width(550.0)
             .show(ctx, |ui| {
-                ui.set_width(520.0);
+                ui.set_width(530.0);
+                ui.style_mut().interaction.selectable_labels = true;
+
                 ui.horizontal(|ui| {
                     if theme::term_tab(
                         ui,
@@ -2028,16 +2601,40 @@ impl ArchiveViewState {
                         } else {
                             r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"
                         };
-                        ui.label(RichText::new(target_lbl).monospace().size(11.0).color(palette.ink_muted));
+                        ui.label(
+                            RichText::new(target_lbl)
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
                         ui.add_sized(
-                            [510.0, 24.0],
+                            [520.0, 24.0],
                             egui::TextEdit::singleline(&mut self.imp_restic_target).hint_text(hint),
                         );
 
-                        ui.label(RichText::new("RESTIC PASSWORD:").monospace().size(11.0).color(palette.ink_muted));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("RESTIC PASSWORD:")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let eye_lbl = if self.show_password { "HIDE" } else { "SHOW" };
+                                    if theme::term_button(ui, palette, eye_lbl, ButtonTone::Subtle)
+                                        .clicked()
+                                    {
+                                        self.show_password = !self.show_password;
+                                    }
+                                },
+                            );
+                        });
                         ui.add_sized(
-                            [510.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_restic_password).password(true),
+                            [520.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_restic_password)
+                                .password(!self.show_password),
                         );
 
                         let pair_lbl = if self.imp_restic_is_remote {
@@ -2045,9 +2642,14 @@ impl ArchiveViewState {
                         } else {
                             "OPTIONAL GOOGLE DRIVE REMOTE (for syncing):"
                         };
-                        ui.label(RichText::new(pair_lbl).monospace().size(11.0).color(palette.ink_muted));
+                        ui.label(
+                            RichText::new(pair_lbl)
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
                         ui.add_sized(
-                            [510.0, 24.0],
+                            [520.0, 24.0],
                             egui::TextEdit::singleline(&mut self.imp_restic_pair),
                         );
 
@@ -2066,10 +2668,12 @@ impl ArchiveViewState {
                             if theme::term_button(ui, palette, lbl, ButtonTone::Cta).clicked()
                                 && !self.modal_busy
                             {
-                                let target = self.imp_restic_target.trim().trim_matches('"').to_string();
+                                let target =
+                                    self.imp_restic_target.trim().trim_matches('"').to_string();
                                 let pass = self.imp_restic_password.clone();
                                 let is_remote = self.imp_restic_is_remote;
-                                let pair = self.imp_restic_pair.trim().trim_matches('"').to_string();
+                                let pair =
+                                    self.imp_restic_pair.trim().trim_matches('"').to_string();
                                 if target.is_empty() || pass.is_empty() {
                                     actions.push(ArchiveAction::Toast(
                                         ToastTone::Warn,
@@ -2077,11 +2681,14 @@ impl ArchiveViewState {
                                     ));
                                 } else {
                                     self.modal_busy = true;
+                                    let tools_dir = paths.tools_dir();
                                     let tx = self.tx.clone();
                                     let ctx_c = ctx.clone();
                                     rt.spawn(async move {
-                                        match import_existing_restic_repo(&target, is_remote, &pass)
-                                            .await
+                                        match import_existing_restic_repo(
+                                            &tools_dir, &target, is_remote, &pass,
+                                        )
+                                        .await
                                         {
                                             Ok(info) => {
                                                 let _ = tx.send(
@@ -2095,7 +2702,8 @@ impl ArchiveViewState {
                                                 );
                                             }
                                             Err(e) => {
-                                                let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                                let _ =
+                                                    tx.send(ArchiveBgEvent::OpError(e.to_string()));
                                             }
                                         }
                                         ctx_c.request_repaint();
@@ -2112,36 +2720,57 @@ impl ArchiveViewState {
                                 .color(palette.ink_muted),
                         );
                         ui.add_sized(
-                            [510.0, 24.0],
+                            [520.0, 24.0],
                             egui::TextEdit::singleline(&mut self.imp_world_folder)
                                 .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\worlds"),
                         );
 
-                        ui.label(RichText::new("PROJECT NAME:").monospace().size(11.0).color(palette.ink_muted));
+                        ui.label(
+                            RichText::new("PROJECT NAME:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
                         ui.add_sized(
-                            [510.0, 24.0],
+                            [520.0, 24.0],
                             egui::TextEdit::singleline(&mut self.imp_world_repo_name)
                                 .hint_text("bestes_projekt_1_18"),
                         );
 
-                        ui.label(RichText::new("LOCAL RESTIC REPO PATH (created or attached):").monospace().size(11.0).color(palette.ink_muted));
+                        ui.label(
+                            RichText::new("LOCAL RESTIC REPO PATH (created or attached):")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
                         ui.add_sized(
-                            [510.0, 24.0],
+                            [520.0, 24.0],
                             egui::TextEdit::singleline(&mut self.imp_world_repo_path)
                                 .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"),
                         );
 
-                        ui.label(RichText::new("RESTIC PASSWORD:").monospace().size(11.0).color(palette.ink_muted));
-                        ui.add_sized(
-                            [510.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_world_password).password(true),
+                        let pw_matches = Self::render_password_pair(
+                            ui,
+                            palette,
+                            "RESTIC PASSWORD (required by Restic):",
+                            "CONFIRM PASSWORD (type twice):",
+                            &mut self.imp_world_password,
+                            &mut self.imp_world_password_confirm,
+                            &mut self.show_password,
+                            520.0,
                         );
 
-                        ui.label(RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional):").monospace().size(11.0).color(palette.ink_muted));
+                        ui.label(
+                            RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional):")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
                         ui.add_sized(
-                            [510.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.imp_world_rclone)
-                                .hint_text("gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo"),
+                            [520.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_world_rclone).hint_text(
+                                "gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo",
+                            ),
                         );
 
                         ui.add_space(10.0);
@@ -2163,10 +2792,11 @@ impl ArchiveViewState {
                                     self.imp_world_folder.trim().trim_matches('"'),
                                 );
                                 let pass = self.imp_world_password.clone();
-                                if !wf.is_dir() || pass.is_empty() {
+                                if !wf.is_dir() || !pw_matches {
                                     actions.push(ArchiveAction::Toast(
                                         ToastTone::Warn,
-                                        "Valid world folder and password are required.".into(),
+                                        "Valid world folder and matching passwords are required."
+                                            .into(),
                                     ));
                                 } else {
                                     let derived_name = if self.imp_world_repo_name.trim().is_empty()
@@ -2207,10 +2837,13 @@ impl ArchiveViewState {
                                     }
 
                                     self.modal_busy = true;
+                                    let tools_dir = paths.tools_dir();
                                     let tx = self.tx.clone();
                                     let ctx_c = ctx.clone();
                                     rt.spawn(async move {
-                                        if let Err(e) = init_local_repo(&repo_path, &pass).await {
+                                        if let Err(e) =
+                                            init_local_repo(&tools_dir, &repo_path, &pass).await
+                                        {
                                             let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
                                         } else {
                                             let _ = tx.send(ArchiveBgEvent::WorldFolderImported {
@@ -2225,6 +2858,144 @@ impl ArchiveViewState {
                         });
                     }
                 }
+            });
+    }
+
+    fn ui_connect_gdrive_modal(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        egui::Window::new("CONNECT GOOGLE DRIVE (1-CLICK OAUTH)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.style_mut().interaction.selectable_labels = true;
+
+                ui.label(
+                    RichText::new(
+                        "Opens your browser directly to Google Sign-In and saves the rclone remote automatically. Installs rclone first if missing.",
+                    )
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.ink_dim),
+                );
+                ui.add_space(6.0);
+
+                ui.label(
+                    RichText::new("REMOTE NAME:")
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_muted),
+                );
+                ui.add_sized(
+                    [470.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.gdrive_remote_name).hint_text("gdrive"),
+                );
+
+                ui.add_space(4.0);
+                if theme::term_toggle(
+                    ui,
+                    palette,
+                    &mut self.gdrive_show_advanced,
+                    "Advanced: Use Own Google Cloud Client ID / Secret (optional)",
+                    palette.focus,
+                )
+                .changed()
+                {}
+
+                if self.gdrive_show_advanced {
+                    ui.label(
+                        RichText::new("CLIENT ID:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    ui.add_sized(
+                        [470.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.gdrive_client_id),
+                    );
+                    ui.label(
+                        RichText::new("CLIENT SECRET:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    ui.add_sized(
+                        [470.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.gdrive_client_secret).password(true),
+                    );
+                }
+
+                if !self.tool_health.rclone_remotes.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Existing remotes: {}",
+                            self.tool_health.rclone_remotes.join(", ")
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.mr),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary).clicked() {
+                        self.show_gdrive_modal = false;
+                    }
+                    let btn_lbl = if self.gdrive_busy {
+                        "WAITING FOR BROWSER SIGN-IN..."
+                    } else {
+                        "SIGN IN IN BROWSER"
+                    };
+                    if theme::term_button(ui, palette, btn_lbl, ButtonTone::Cta).clicked()
+                        && !self.gdrive_busy
+                    {
+                        let rname = self.gdrive_remote_name.trim().to_string();
+                        if rname.is_empty() {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                "Remote name cannot be empty.".into(),
+                            ));
+                        } else {
+                            self.gdrive_busy = true;
+                            self.push_log(format!(
+                                "Starting Google Drive browser OAuth for remote '{rname}'..."
+                            ));
+                            let tools_dir = paths.tools_dir();
+                            let cid = self.gdrive_client_id.clone();
+                            let csec = self.gdrive_client_secret.clone();
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            rt.spawn(async move {
+                                match connect_google_drive(
+                                    &tools_dir,
+                                    &rname,
+                                    Some(&cid),
+                                    Some(&csec),
+                                )
+                                .await
+                                {
+                                    Ok(remote) => {
+                                        let _ = tx.send(ArchiveBgEvent::GDriveConnected(remote));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                    }
+                                }
+                                ctx_c.request_repaint();
+                            });
+                        }
+                    }
+                });
             });
     }
 }

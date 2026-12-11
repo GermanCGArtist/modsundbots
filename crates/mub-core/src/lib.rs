@@ -22,8 +22,9 @@ pub use archive::{
     ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig, ArchiveRepoStore,
     ArchiveSnapshot, ImportedResticInfo, RebuildScope, RebuildTarget, RepoSource, ToolHealth,
     available_disk_bytes, check_repo, check_tool_health, compare_day_labels,
-    import_existing_restic_repo, init_local_repo, list_snapshots, measure_local_repo_bytes,
-    rebuild_snapshots, run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
+    connect_google_drive, import_existing_restic_repo, init_local_repo, install_rclone_tool,
+    install_restic_tool, list_snapshots, measure_local_repo_bytes, rebuild_snapshots,
+    resolve_tool_binary, run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
 };
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,

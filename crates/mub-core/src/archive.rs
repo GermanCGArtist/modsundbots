@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -39,6 +39,9 @@ pub struct ArchiveRepoConfig {
     /// Optional linked existing source folder (e.g. `D:\mc_world_archive\...\worlds`) for 1-click re-scan.
     #[serde(default)]
     pub source_world_folder: Option<PathBuf>,
+    /// Unzip concurrency: `0` = Auto (2 if staging has >50 GB free, else 1), or `1..=4` manual.
+    #[serde(default)]
+    pub unzip_workers: u8,
     pub created_at: DateTime<Utc>,
 }
 
@@ -72,6 +75,7 @@ impl ArchiveRepoConfig {
             staging_dir: None,
             min_free_gb: 50.0,
             source_world_folder: None,
+            unzip_workers: 0,
             created_at: Utc::now(),
         }
     }
@@ -101,7 +105,9 @@ impl ArchiveRepoConfig {
                 .filter(|s| !s.is_empty())
                 .map(normalize_rclone_repo_target)
                 .ok_or_else(|| {
-                    MubError::Launch("No Google Drive rclone remote configured for this archive.".into())
+                    MubError::Launch(
+                        "No Google Drive rclone remote configured for this archive.".into(),
+                    )
                 }),
         }
     }
@@ -268,6 +274,12 @@ pub enum ArchiveProgressEvent {
         label: String,
         message: String,
     },
+    ItemProgress {
+        label: String,
+        phase: String,
+        percent: f32,
+        detail: String,
+    },
     ItemFinished {
         index: usize,
         total: usize,
@@ -287,6 +299,7 @@ pub enum ArchiveProgressEvent {
     SyncProgress {
         line: String,
     },
+    Paused(bool),
     Log(String),
     Completed {
         processed: usize,
@@ -318,10 +331,25 @@ pub fn strip_rclone_prefix(remote: &str) -> &str {
     trimmed.strip_prefix("rclone:").unwrap_or(trimmed)
 }
 
+/// Resolve a CLI tool binary (`restic` or `rclone`), preferring ModsUndBots's `shared/tools/`
+/// directory and falling back to the system `PATH`.
+pub fn resolve_tool_binary(name: &str, tools_dir: &Path) -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let managed = tools_dir.join(&bin_name);
+    if managed.is_file() {
+        managed
+    } else {
+        PathBuf::from(bin_name)
+    }
+}
+
 fn configure_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
-        // CREATE_NO_WINDOW = 0x08000000
         cmd.creation_flags(0x0800_0000);
     }
     #[cfg(not(windows))]
@@ -330,25 +358,29 @@ fn configure_no_window(cmd: &mut Command) {
     }
 }
 
-fn restic_command(repo_target: &str, password: &str) -> Command {
-    let mut cmd = Command::new("restic");
+fn restic_command(tools_dir: &Path, repo_target: &str, password: &str) -> Command {
+    let bin = resolve_tool_binary("restic", tools_dir);
+    let mut cmd = Command::new(bin);
     configure_no_window(&mut cmd);
     cmd.arg("-r").arg(repo_target);
     cmd.env("RESTIC_PASSWORD", password);
     cmd
 }
 
-fn rclone_command() -> Command {
-    let mut cmd = Command::new("rclone");
+fn rclone_command(tools_dir: &Path) -> Command {
+    let bin = resolve_tool_binary("rclone", tools_dir);
+    let mut cmd = Command::new(bin);
     configure_no_window(&mut cmd);
     cmd
 }
 
-/// Check if `restic` and `rclone` are available on PATH and list configured rclone remotes.
-pub async fn check_tool_health() -> ToolHealth {
+/// Check if `restic` and `rclone` are available (managed in `tools_dir` or on PATH)
+/// and list configured rclone remotes.
+pub async fn check_tool_health(tools_dir: &Path) -> ToolHealth {
     let mut health = ToolHealth::default();
 
-    let mut rc = Command::new("restic");
+    let restic_bin = resolve_tool_binary("restic", tools_dir);
+    let mut rc = Command::new(restic_bin);
     configure_no_window(&mut rc);
     rc.arg("version");
     if let Ok(out) = rc.output().await
@@ -358,7 +390,7 @@ pub async fn check_tool_health() -> ToolHealth {
         health.restic_version = s.lines().next().map(|l| l.trim().to_string());
     }
 
-    let mut rclone_ver = rclone_command();
+    let mut rclone_ver = rclone_command(tools_dir);
     rclone_ver.arg("version");
     if let Ok(out) = rclone_ver.output().await
         && out.status.success()
@@ -367,7 +399,7 @@ pub async fn check_tool_health() -> ToolHealth {
         health.rclone_version = s.lines().next().map(|l| l.trim().to_string());
     }
 
-    let mut rclone_rem = rclone_command();
+    let mut rclone_rem = rclone_command(tools_dir);
     rclone_rem.arg("listremotes");
     if let Ok(out) = rclone_rem.output().await
         && out.status.success()
@@ -383,8 +415,291 @@ pub async fn check_tool_health() -> ToolHealth {
     health
 }
 
+#[derive(Debug, Deserialize)]
+struct GhLatestRelease {
+    tag_name: String,
+    assets: Vec<GhReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn extract_binary_from_zip_bytes(bytes: &[u8], expected_bin: &str, dest_path: &Path) -> Result<()> {
+    let cursor = io::Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let fname = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if fname.eq_ignore_ascii_case(expected_bin) {
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = File::create(dest_path)?;
+            io::copy(&mut entry, &mut out)?;
+            set_executable_permission(dest_path)?;
+            return Ok(());
+        }
+    }
+    Err(MubError::Download(format!(
+        "Downloaded zip did not contain '{expected_bin}'"
+    )))
+}
+
+fn set_executable_permission(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Download and install the official `restic` binary into `tools_dir`.
+pub async fn install_restic_tool(tools_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(tools_dir)?;
+    let client = reqwest::Client::builder()
+        .user_agent("ModsUndBots")
+        .build()?;
+    let rel: GhLatestRelease = client
+        .get("https://api.github.com/repos/restic/restic/releases/latest")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "windows_amd64.zip",
+        ("windows", "aarch64") => "windows_arm64.zip",
+        ("macos", "aarch64") => "darwin_arm64.bz2",
+        ("macos", "x86_64") => "darwin_amd64.bz2",
+        ("linux", "x86_64") => "linux_amd64.bz2",
+        ("linux", "aarch64") => "linux_arm64.bz2",
+        (os, arch) => {
+            return Err(MubError::Launch(format!(
+                "Unsupported platform for auto-installing restic: {os}/{arch}"
+            )));
+        }
+    };
+
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(suffix))
+        .ok_or_else(|| {
+            MubError::Download(format!(
+                "No restic asset matching '{suffix}' in release {}",
+                rel.tag_name
+            ))
+        })?;
+
+    let bytes = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let bin_name = if cfg!(windows) { "restic.exe" } else { "restic" };
+    let dest = tools_dir.join(bin_name);
+
+    if asset.name.ends_with(".zip") {
+        let dest_c = dest.clone();
+        tokio::task::spawn_blocking(move || extract_binary_from_zip_bytes(&bytes, bin_name, &dest_c))
+            .await
+            .map_err(|e| MubError::Launch(e.to_string()))??;
+    } else if asset.name.ends_with(".bz2") {
+        let bz_path = tools_dir.join(format!("restic_{}.bz2", Uuid::new_v4()));
+        fs::write(&bz_path, &bytes)?;
+        let out = Command::new("bunzip2")
+            .arg("-f")
+            .arg(&bz_path)
+            .output()
+            .await
+            .map_err(|e| MubError::Launch(format!("Failed to run bunzip2: {e}")))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&bz_path);
+            return Err(MubError::Launch(format!(
+                "bunzip2 failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let decompressed = bz_path.with_extension("");
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&decompressed, &dest)?;
+        set_executable_permission(&dest)?;
+    }
+
+    let check = Command::new(&dest)
+        .arg("version")
+        .output()
+        .await
+        .map_err(|e| MubError::Launch(format!("Installed restic failed to run: {e}")))?;
+    if !check.status.success() {
+        return Err(MubError::Launch("Installed restic returned non-zero on version".into()));
+    }
+    Ok(dest)
+}
+
+/// Download and install the official `rclone` binary into `tools_dir`.
+pub async fn install_rclone_tool(tools_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(tools_dir)?;
+    let client = reqwest::Client::builder()
+        .user_agent("ModsUndBots")
+        .build()?;
+    let rel: GhLatestRelease = client
+        .get("https://api.github.com/repos/rclone/rclone/releases/latest")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "windows-amd64.zip",
+        ("windows", "aarch64") => "windows-arm64.zip",
+        ("macos", "aarch64") => "osx-arm64.zip",
+        ("macos", "x86_64") => "osx-amd64.zip",
+        ("linux", "x86_64") => "linux-amd64.zip",
+        ("linux", "aarch64") => "linux-arm64.zip",
+        (os, arch) => {
+            return Err(MubError::Launch(format!(
+                "Unsupported platform for auto-installing rclone: {os}/{arch}"
+            )));
+        }
+    };
+
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(suffix))
+        .ok_or_else(|| {
+            MubError::Download(format!(
+                "No rclone asset matching '{suffix}' in release {}",
+                rel.tag_name
+            ))
+        })?;
+
+    let bytes = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let bin_name = if cfg!(windows) { "rclone.exe" } else { "rclone" };
+    let dest = tools_dir.join(bin_name);
+    let dest_c = dest.clone();
+    tokio::task::spawn_blocking(move || extract_binary_from_zip_bytes(&bytes, bin_name, &dest_c))
+        .await
+        .map_err(|e| MubError::Launch(e.to_string()))??;
+
+    let check = Command::new(&dest)
+        .arg("version")
+        .output()
+        .await
+        .map_err(|e| MubError::Launch(format!("Installed rclone failed to run: {e}")))?;
+    if !check.status.success() {
+        return Err(MubError::Launch("Installed rclone returned non-zero on version".into()));
+    }
+    Ok(dest)
+}
+
+/// One-click Google Drive OAuth setup via `rclone config create <remote_name> drive`.
+/// Auto-installs `rclone` into `tools_dir` if missing, opens the browser directly for sign-in,
+/// and verifies the remote was saved.
+pub async fn connect_google_drive(
+    tools_dir: &Path,
+    remote_name: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> Result<String> {
+    let clean_name = sanitize_tag(remote_name.trim().trim_end_matches(':'));
+    if clean_name.is_empty() {
+        return Err(MubError::Auth("Remote name cannot be empty.".into()));
+    }
+
+    let health = check_tool_health(tools_dir).await;
+    if health.rclone_version.is_none() {
+        install_rclone_tool(tools_dir).await?;
+    }
+
+    let mut cmd = rclone_command(tools_dir);
+    cmd.args([
+        "config",
+        "create",
+        &clean_name,
+        "drive",
+        "scope=drive",
+        "config_is_local=true",
+    ]);
+    if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("client_id={cid}"));
+    }
+    if let Some(csec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("client_secret={csec}"));
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MubError::Auth(format!("Failed to start rclone OAuth: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // Answer "y\n" if rclone prompts on shared client_id notice or browser confirmation.
+        let _ = stdin.write_all(b"y\nn\n").await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output())
+        .await
+        .map_err(|_| MubError::Auth("Google Drive sign-in timed out after 5 minutes.".into()))?
+        .map_err(|e| MubError::Auth(format!("rclone OAuth wait failed: {e}")))?;
+
+    if !wait_res.status.success() {
+        let stderr = String::from_utf8_lossy(&wait_res.stderr);
+        let stdout = String::from_utf8_lossy(&wait_res.stdout);
+        return Err(MubError::Auth(format!(
+            "Google Drive sign-in failed: {stderr} {stdout}"
+        )));
+    }
+
+    let updated = check_tool_health(tools_dir).await;
+    let expected = format!("{clean_name}:");
+    if !updated.rclone_remotes.iter().any(|r| r == &expected) {
+        return Err(MubError::Auth(format!(
+            "OAuth completed but remote '{expected}' was not found in rclone listremotes."
+        )));
+    }
+    Ok(expected)
+}
+
 /// Initialize a new local Restic repository if `config` does not yet exist.
-pub async fn init_local_repo(path: &Path, password: &str) -> Result<()> {
+pub async fn init_local_repo(tools_dir: &Path, path: &Path, password: &str) -> Result<()> {
     if password.is_empty() {
         return Err(MubError::Launch(
             "Restic requires a non-empty repository password.".into(),
@@ -394,7 +709,7 @@ pub async fn init_local_repo(path: &Path, password: &str) -> Result<()> {
     if path.join("config").is_file() {
         return Ok(());
     }
-    let out = restic_command(&path.to_string_lossy(), password)
+    let out = restic_command(tools_dir, &path.to_string_lossy(), password)
         .arg("init")
         .output()
         .await
@@ -411,6 +726,7 @@ pub async fn init_local_repo(path: &Path, password: &str) -> Result<()> {
 
 /// Validate and inspect an existing Restic repository (either local path or `rclone:...` remote).
 pub async fn import_existing_restic_repo(
+    tools_dir: &Path,
     raw_target: &str,
     is_remote: bool,
     password: &str,
@@ -436,7 +752,7 @@ pub async fn import_existing_restic_repo(
         trimmed.to_string()
     };
 
-    let snapshots = list_snapshots_target(&repo_target, password).await?;
+    let snapshots = list_snapshots_target(tools_dir, &repo_target, password).await?;
 
     let mut project_counts: HashMap<String, usize> = HashMap::new();
     for s in &snapshots {
@@ -491,18 +807,20 @@ struct RawResticSnapshot {
 
 /// List snapshots in the configured repository (Local or Google Drive).
 pub async fn list_snapshots(
+    tools_dir: &Path,
     cfg: &ArchiveRepoConfig,
     source: RepoSource,
 ) -> Result<Vec<ArchiveSnapshot>> {
     let target = cfg.target_for(source)?;
-    list_snapshots_target(&target, &cfg.password).await
+    list_snapshots_target(tools_dir, &target, &cfg.password).await
 }
 
 pub async fn list_snapshots_target(
+    tools_dir: &Path,
     repo_target: &str,
     password: &str,
 ) -> Result<Vec<ArchiveSnapshot>> {
-    let out = restic_command(repo_target, password)
+    let out = restic_command(tools_dir, repo_target, password)
         .args(["snapshots", "--json"])
         .output()
         .await
@@ -551,9 +869,13 @@ pub async fn list_snapshots_target(
     Ok(snaps)
 }
 
-pub async fn check_repo(cfg: &ArchiveRepoConfig, source: RepoSource) -> Result<String> {
+pub async fn check_repo(
+    tools_dir: &Path,
+    cfg: &ArchiveRepoConfig,
+    source: RepoSource,
+) -> Result<String> {
     let target = cfg.target_for(source)?;
-    let out = restic_command(&target, &cfg.password)
+    let out = restic_command(tools_dir, &target, &cfg.password)
         .arg("check")
         .output()
         .await
@@ -561,7 +883,9 @@ pub async fn check_repo(cfg: &ArchiveRepoConfig, source: RepoSource) -> Result<S
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
-        return Err(MubError::Launch(format!("restic check failed: {stderr}\n{stdout}")));
+        return Err(MubError::Launch(format!(
+            "restic check failed: {stderr}\n{stdout}"
+        )));
     }
     Ok(format!("{stdout}\n{stderr}").trim().to_string())
 }
@@ -622,11 +946,7 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
                 &mut total_free,
             )
         };
-        if ok != 0 {
-            Some(free_avail)
-        } else {
-            None
-        }
+        if ok != 0 { Some(free_avail) } else { None }
     }
     #[cfg(not(windows))]
     {
@@ -683,6 +1003,18 @@ fn sanitize_filename(raw: &str) -> String {
         "snapshot".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+fn fmt_bytes_short(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{} KB", bytes / 1024)
     }
 }
 
@@ -749,10 +1081,7 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn classify_day_dir(
-    day_dir: &Path,
-    existing_day_tags: &HashSet<String>,
-) -> ArchiveQueueItem {
+fn classify_day_dir(day_dir: &Path, existing_day_tags: &HashSet<String>) -> ArchiveQueueItem {
     let label = day_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -809,11 +1138,7 @@ fn classify_day_dir(
 
     world_zips.sort_by(|a, b| b.1.cmp(&a.1));
     let primary_zip = world_zips.first().map(|(p, _)| p.clone());
-    let secondary_world_zips: Vec<PathBuf> = world_zips
-        .into_iter()
-        .skip(1)
-        .map(|(p, _)| p)
-        .collect();
+    let secondary_world_zips: Vec<PathBuf> = world_zips.into_iter().skip(1).map(|(p, _)| p).collect();
 
     let mut fallback_world_dir = None;
     if primary_zip.is_none() {
@@ -846,7 +1171,8 @@ fn classify_day_dir(
 
     let mut total_source_bytes = 0u64;
     if let Some(ref pz) = primary_zip {
-        total_source_bytes = total_source_bytes.saturating_add(fs::metadata(pz).map(|m| m.len()).unwrap_or(0));
+        total_source_bytes =
+            total_source_bytes.saturating_add(fs::metadata(pz).map(|m| m.len()).unwrap_or(0));
     } else if let Some(ref fd) = fallback_world_dir {
         total_source_bytes = total_source_bytes.saturating_add(dir_size_bytes(fd));
     }
@@ -856,7 +1182,8 @@ fn classify_day_dir(
         .chain(pngs.iter())
         .chain(other_files.iter())
     {
-        total_source_bytes = total_source_bytes.saturating_add(fs::metadata(f).map(|m| m.len()).unwrap_or(0));
+        total_source_bytes =
+            total_source_bytes.saturating_add(fs::metadata(f).map(|m| m.len()).unwrap_or(0));
     }
 
     let already_in_repo = existing_day_tags.contains(&label);
@@ -880,10 +1207,7 @@ fn classify_day_dir(
     }
 }
 
-fn item_from_single_zip(
-    zip_path: &Path,
-    existing_day_tags: &HashSet<String>,
-) -> ArchiveQueueItem {
+fn item_from_single_zip(zip_path: &Path, existing_day_tags: &HashSet<String>) -> ArchiveQueueItem {
     let stem = zip_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -902,7 +1226,11 @@ fn item_from_single_zip(
         (ArchiveItemMode::Standard, Some(zip_path.to_path_buf()), Vec::new())
     } else {
         notes.push("zip does not contain level.dat or region/".to_string());
-        (ArchiveItemMode::RendersOrExtrasOnly, None, vec![zip_path.to_path_buf()])
+        (
+            ArchiveItemMode::RendersOrExtrasOnly,
+            None,
+            vec![zip_path.to_path_buf()],
+        )
     };
     let already_in_repo = existing_day_tags.contains(&stem);
     let selected = !already_in_repo && is_world;
@@ -950,7 +1278,6 @@ pub fn scan_dropped_paths(
             continue;
         }
 
-        // Check subdirectories for Day_* structure or sub-folders containing zips/worlds.
         let mut day_subdirs: Vec<PathBuf> = Vec::new();
         let mut top_zips: Vec<PathBuf> = Vec::new();
         let mut has_direct_world =
@@ -991,7 +1318,8 @@ pub fn scan_dropped_paths(
             let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let is_single_day_dir = parse_day_number(dir_name).is_some();
 
-            if is_single_day_dir || (top_zips.len() <= 1 && (has_direct_world || !top_zips.is_empty()))
+            if is_single_day_dir
+                || (top_zips.len() <= 1 && (has_direct_world || !top_zips.is_empty()))
             {
                 if seen_keys.insert(path.clone()) {
                     items.push(classify_day_dir(path, existing_day_tags));
@@ -1013,13 +1341,24 @@ pub fn scan_dropped_paths(
     items
 }
 
-/// Safely clear ONLY a dedicated staging directory.
+fn is_safe_staging_dir(dir: &Path) -> bool {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == "archive_stage" || name == "_staging" || name.starts_with("mub_archive_stage") {
+        return true;
+    }
+    if name.starts_with("slot_")
+        && let Some(parent_name) = dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+    {
+        return parent_name == "archive_stage"
+            || parent_name == "_staging"
+            || parent_name.starts_with("mub_archive_stage");
+    }
+    false
+}
+
+/// Safely clear ONLY a dedicated staging directory (or `slot_*` child inside one).
 pub fn clean_staging_dir(staging_dir: &Path) -> Result<()> {
-    let name = staging_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if name != "archive_stage" && name != "_staging" && !name.starts_with("mub_archive_stage") {
+    if !is_safe_staging_dir(staging_dir) {
         return Err(MubError::Launch(format!(
             "Refusing to clean unexpected staging path: {}",
             staging_dir.display()
@@ -1032,12 +1371,52 @@ pub fn clean_staging_dir(staging_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+fn remove_staging_slot(slot_dir: &Path) -> Result<()> {
+    if !is_safe_staging_dir(slot_dir) {
+        return Err(MubError::Launch(format!(
+            "Refusing to remove unexpected staging slot: {}",
+            slot_dir.display()
+        )));
+    }
+    if slot_dir.exists() {
+        fs::remove_dir_all(slot_dir)?;
+    }
+    Ok(())
+}
+
+fn safe_extract_zip_with_progress(
+    zip_path: &Path,
+    dest_dir: &Path,
+    label: &str,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    progress_tx: Option<&mpsc::UnboundedSender<ArchiveProgressEvent>>,
+) -> Result<()> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
     fs::create_dir_all(dest_dir)?;
 
+    let total_bytes: u64 = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|e| e.size()))
+        .sum::<u64>()
+        .max(1);
+
+    let mut done_bytes = 0u64;
+    let start = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut buf = vec![0u8; 256 * 1024];
+
     for i in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MubError::Launch("Cancelled during zip extraction".into()));
+        }
+        while pause.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MubError::Launch("Cancelled while paused".into()));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+
         let mut entry = archive.by_index(i)?;
         let Some(rel_path) = entry.enclosed_name() else {
             continue;
@@ -1045,13 +1424,57 @@ fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
         let out_path = dest_dir.join(rel_path);
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out_file = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            continue;
         }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&out_path)?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MubError::Launch("Cancelled during zip extraction".into()));
+            }
+            while pause.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MubError::Launch("Cancelled while paused".into()));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out_file.write_all(&buf[..n])?;
+            done_bytes = done_bytes.saturating_add(n as u64);
+
+            if let Some(tx) = progress_tx
+                && last_emit.elapsed() >= Duration::from_millis(200)
+            {
+                last_emit = Instant::now();
+                let pct = (done_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
+                let elapsed = start.elapsed().as_secs_f64().max(0.05);
+                let mb_s = (done_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                let _ = tx.send(ArchiveProgressEvent::ItemProgress {
+                    label: label.to_string(),
+                    phase: "UNZIP".to_string(),
+                    percent: pct,
+                    detail: format!(
+                        "{} / {} · {mb_s:.0} MB/s",
+                        fmt_bytes_short(done_bytes),
+                        fmt_bytes_short(total_bytes)
+                    ),
+                });
+            }
+        }
+    }
+
+    if let Some(tx) = progress_tx {
+        let _ = tx.send(ArchiveProgressEvent::ItemProgress {
+            label: label.to_string(),
+            phase: "UNZIP".to_string(),
+            percent: 1.0,
+            detail: format!("Extracted {}", fmt_bytes_short(done_bytes)),
+        });
     }
     Ok(())
 }
@@ -1135,16 +1558,29 @@ fn format_mtime_str(path: &Path) -> String {
         .unwrap_or_else(|| Local::now().format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
-fn stage_queue_item(item: &ArchiveQueueItem, staging_dir: &Path) -> Result<String> {
-    clean_staging_dir(staging_dir)?;
+fn stage_queue_item(
+    item: &ArchiveQueueItem,
+    slot_dir: &Path,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    progress_tx: Option<&mpsc::UnboundedSender<ArchiveProgressEvent>>,
+) -> Result<String> {
+    clean_staging_dir(slot_dir)?;
 
-    let world_dest = staging_dir.join("world");
-    let renders_dest = staging_dir.join("renders");
-    let extras_dest = staging_dir.join("extras");
+    let world_dest = slot_dir.join("world");
+    let renders_dest = slot_dir.join("renders");
+    let extras_dest = slot_dir.join("extras");
 
     if let Some(ref pz) = item.primary_zip {
-        let raw_extract = staging_dir.join("_raw_extract");
-        safe_extract_zip(pz, &raw_extract)?;
+        let raw_extract = slot_dir.join("_raw_extract");
+        safe_extract_zip_with_progress(
+            pz,
+            &raw_extract,
+            &item.label,
+            pause,
+            cancel,
+            progress_tx,
+        )?;
         let unwrapped = unwrap_single_dir(&raw_extract);
         if unwrapped == raw_extract {
             move_or_copy_dir(&raw_extract, &world_dest)?;
@@ -1157,8 +1593,15 @@ fn stage_queue_item(item: &ArchiveQueueItem, staging_dir: &Path) -> Result<Strin
     }
 
     for (idx, sz) in item.secondary_world_zips.iter().enumerate() {
-        let sec_raw = staging_dir.join(format!("_sec_raw_{idx}"));
-        safe_extract_zip(sz, &sec_raw)?;
+        let sec_raw = slot_dir.join(format!("_sec_raw_{idx}"));
+        safe_extract_zip_with_progress(
+            sz,
+            &sec_raw,
+            &item.label,
+            pause,
+            cancel,
+            None,
+        )?;
         let unwrapped = unwrap_single_dir(&sec_raw);
         let stem = sz
             .file_stem()
@@ -1213,11 +1656,7 @@ fn stage_queue_item(item: &ArchiveQueueItem, staging_dir: &Path) -> Result<Strin
         mode: item.mode.label(),
         snapshot_time: &ts_str,
         primary_zip: item.primary_zip.as_deref().map(zip_meta),
-        secondary_world_zips: item
-            .secondary_world_zips
-            .iter()
-            .map(|p| zip_meta(p))
-            .collect(),
+        secondary_world_zips: item.secondary_world_zips.iter().map(|p| zip_meta(p)).collect(),
         non_world_zips: item.non_world_zips.iter().map(|p| zip_meta(p)).collect(),
         renders: item
             .renders
@@ -1232,15 +1671,25 @@ fn stage_queue_item(item: &ArchiveQueueItem, staging_dir: &Path) -> Result<Strin
         notes: &item.notes,
     };
     let meta_json = serde_json::to_string_pretty(&meta)?;
-    fs::write(staging_dir.join("metadata.json"), meta_json)?;
+    fs::write(slot_dir.join("metadata.json"), meta_json)?;
 
     Ok(ts_str)
 }
 
 #[derive(Debug, Deserialize)]
-struct ResticBackupSummary {
+struct ResticJsonMsg {
     #[serde(default)]
     message_type: String,
+    #[serde(default)]
+    percent_done: f64,
+    #[serde(default)]
+    bytes_done: u64,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    files_done: u64,
+    #[serde(default)]
+    total_files: u64,
     #[serde(default)]
     snapshot_id: String,
     #[serde(default)]
@@ -1251,12 +1700,136 @@ struct ResticBackupSummary {
     data_added_packed: u64,
 }
 
-/// Run `restic backup` on all selected queue items sequentially (resumable, free-space guarded,
-/// cancellable between items). Never touches source files.
+async fn run_restic_backup_streaming(
+    tools_dir: &Path,
+    local_repo: &Path,
+    password: &str,
+    slot_dir: &Path,
+    project_tag: &str,
+    label: &str,
+    ts_str: &str,
+    progress_tx: &mpsc::UnboundedSender<ArchiveProgressEvent>,
+) -> Result<(String, u64, u64)> {
+    let mut cmd = restic_command(tools_dir, &local_repo.to_string_lossy(), password);
+    cmd.current_dir(slot_dir)
+        .args([
+            "backup",
+            ".",
+            "--compression",
+            "auto",
+            "--tag",
+            &format!("project:{}", sanitize_tag(project_tag)),
+            "--tag",
+            &format!("day:{label}"),
+            "--time",
+            ts_str,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MubError::Launch(format!("Failed to spawn restic: {e}")))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let tx_err = progress_tx.clone();
+    let err_task = tokio::spawn(async move {
+        let mut captured = String::new();
+        if let Some(se) = stderr {
+            let mut lines = BufReader::new(se).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim();
+                if !t.is_empty() {
+                    captured.push_str(t);
+                    captured.push('\n');
+                    let _ = tx_err.send(ArchiveProgressEvent::Log(format!("[restic] {t}")));
+                }
+            }
+        }
+        captured
+    });
+
+    let tx_out = progress_tx.clone();
+    let label_owned = label.to_string();
+    let out_task = tokio::spawn(async move {
+        let mut summary: Option<ResticJsonMsg> = None;
+        let mut raw_tail = String::new();
+        if let Some(so) = stdout {
+            let mut lines = BufReader::new(so).lines();
+            let mut last_status = Instant::now() - Duration::from_secs(1);
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with('{')
+                    && let Ok(msg) = serde_json::from_str::<ResticJsonMsg>(t)
+                {
+                    if msg.message_type == "status" {
+                        if last_status.elapsed() >= Duration::from_millis(200) {
+                            last_status = Instant::now();
+                            let _ = tx_out.send(ArchiveProgressEvent::ItemProgress {
+                                label: label_owned.clone(),
+                                phase: "RESTIC".to_string(),
+                                percent: (msg.percent_done as f32).clamp(0.0, 1.0),
+                                detail: format!(
+                                    "{} / {} · {}/{} files",
+                                    fmt_bytes_short(msg.bytes_done),
+                                    fmt_bytes_short(msg.total_bytes),
+                                    msg.files_done,
+                                    msg.total_files
+                                ),
+                            });
+                        }
+                    } else if msg.message_type == "summary" {
+                        summary = Some(msg);
+                    }
+                } else {
+                    raw_tail.push_str(t);
+                    raw_tail.push('\n');
+                }
+            }
+        }
+        (summary, raw_tail)
+    });
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| MubError::Launch(format!("restic wait failed: {e}")))?;
+    let err_txt = err_task.await.unwrap_or_default();
+    let (summary_opt, out_tail) = out_task.await.unwrap_or((None, String::new()));
+
+    if !status.success() {
+        return Err(MubError::Launch(format!(
+            "restic backup failed on {label} ({status}): {err_txt} {out_tail}"
+        )));
+    }
+
+    if let Some(s) = summary_opt {
+        let packed = if s.data_added_packed > 0 {
+            s.data_added_packed
+        } else {
+            s.data_added
+        };
+        let snap_id: String = s.snapshot_id.chars().take(8).collect();
+        Ok((snap_id, s.total_bytes_processed, packed))
+    } else {
+        Ok(("ok".to_string(), 0, 0))
+    }
+}
+
+/// Run `restic backup` on all selected queue items with producer-consumer parallel unzipping,
+/// live streaming progress, pause/resume support, and disk free-space guards.
 pub async fn run_archive_queue(
     cfg: ArchiveRepoConfig,
+    tools_dir: PathBuf,
     default_staging: PathBuf,
     items: Vec<ArchiveQueueItem>,
+    pause: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
@@ -1279,7 +1852,7 @@ pub async fn run_archive_queue(
         return;
     };
 
-    if let Err(e) = init_local_repo(&local_repo, &cfg.password).await {
+    if let Err(e) = init_local_repo(&tools_dir, &local_repo, &cfg.password).await {
         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
             "Failed to initialize repository: {e}"
         )));
@@ -1287,31 +1860,188 @@ pub async fn run_archive_queue(
     }
 
     let staging_dir = cfg.effective_staging_dir(&default_staging);
+    if let Err(e) = clean_staging_dir(&staging_dir) {
+        let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
+        return;
+    }
+
+    let effective_workers: usize = if cfg.unzip_workers == 0 {
+        let free = available_disk_bytes(&staging_dir).unwrap_or(0);
+        if free > 50 * 1024 * 1024 * 1024 { 2 } else { 1 }
+    } else {
+        (cfg.unzip_workers as usize).clamp(1, 4)
+    };
+
+    let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+        "Pipeline started: {total} item(s), unzip_workers={effective_workers}, staging={}",
+        staging_dir.display()
+    )));
+
+    struct PreparedSlot {
+        index: usize,
+        item: ArchiveQueueItem,
+        slot_dir: PathBuf,
+        ts_str: String,
+        elapsed_extract: f64,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    let sem = Arc::new(Semaphore::new(effective_workers));
+    let (slot_tx, mut slot_rx) =
+        mpsc::channel::<tokio::task::JoinHandle<Result<Option<PreparedSlot>>>>(effective_workers);
+
+    let staging_prod = staging_dir.clone();
+    let pause_prod = Arc::clone(&pause);
+    let cancel_prod = Arc::clone(&cancel);
+    let ptx_prod = progress_tx.clone();
+
+    let producer = tokio::spawn(async move {
+        for (idx_zero, item) in selected.into_iter().enumerate() {
+            let index = idx_zero + 1;
+            if cancel_prod.load(Ordering::Relaxed) {
+                break;
+            }
+            while pause_prod.load(Ordering::Relaxed) {
+                if cancel_prod.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if cancel_prod.load(Ordering::Relaxed) {
+                break;
+            }
+
+            if item.mode == ArchiveItemMode::EmptySkip {
+                let handle = tokio::spawn(async move { Ok(None) });
+                let _ = ptx_prod.send(ArchiveProgressEvent::ItemSkipped {
+                    index,
+                    total,
+                    label: item.label,
+                    reason: "empty directory".into(),
+                });
+                if slot_tx.send(handle).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
+
+            // Backpressure guard: wait for staging drive space if multiple slots are active.
+            let needed_bytes = item
+                .total_source_bytes
+                .saturating_mul(3)
+                .saturating_div(2)
+                .saturating_add(15 * 1024 * 1024 * 1024);
+            loop {
+                if cancel_prod.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(free_b) = available_disk_bytes(&staging_prod) else {
+                    break;
+                };
+                if free_b >= needed_bytes || sem.available_permits() + 1 >= effective_workers {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+
+            if cancel_prod.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let slot_dir = staging_prod.join(format!("slot_{index}"));
+            let pause_w = Arc::clone(&pause_prod);
+            let cancel_w = Arc::clone(&cancel_prod);
+            let ptx_w = ptx_prod.clone();
+            let handle = tokio::spawn(async move {
+                let _ = ptx_w.send(ArchiveProgressEvent::Stage {
+                    index,
+                    total,
+                    label: item.label.clone(),
+                    message: format!("Extracting {}...", item.label),
+                });
+                let t0 = Instant::now();
+                let item_c = item.clone();
+                let slot_c = slot_dir.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    stage_queue_item(&item_c, &slot_c, &pause_w, &cancel_w, Some(&ptx_w))
+                })
+                .await
+                .map_err(|e| MubError::Launch(format!("Extract task panicked: {e}")))?;
+                match res {
+                    Ok(ts_str) => Ok(Some(PreparedSlot {
+                        index,
+                        item,
+                        slot_dir,
+                        ts_str,
+                        elapsed_extract: t0.elapsed().as_secs_f64(),
+                        _permit: permit,
+                    })),
+                    Err(e) => {
+                        let _ = remove_staging_slot(&slot_dir);
+                        Err(e)
+                    }
+                }
+            });
+
+            if slot_tx.send(handle).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut processed = 0usize;
     let mut total_raw = 0u64;
     let mut total_packed_added = 0u64;
     let mut was_cancelled = false;
 
-    for (idx_zero, item) in selected.into_iter().enumerate() {
+    while let Some(handle) = slot_rx.recv().await {
         if cancel.load(Ordering::Relaxed) {
             was_cancelled = true;
             break;
         }
-        let index = idx_zero + 1;
+        let prepared = match handle.await {
+            Ok(Ok(Some(p))) => p,
+            Ok(Ok(None)) => continue,
+            Ok(Err(e)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    was_cancelled = true;
+                    break;
+                }
+                let _ = clean_staging_dir(&staging_dir);
+                let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
+                return;
+            }
+            Err(e) => {
+                let _ = clean_staging_dir(&staging_dir);
+                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                    "Extraction join error: {e}"
+                )));
+                return;
+            }
+        };
 
-        if item.mode == ArchiveItemMode::EmptySkip {
-            let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
-                index,
-                total,
-                label: item.label,
-                reason: "empty directory".into(),
-            });
-            continue;
+        // Respect pause before starting Restic commit
+        while pause.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if was_cancelled || cancel.load(Ordering::Relaxed) {
+            let _ = remove_staging_slot(&prepared.slot_dir);
+            was_cancelled = true;
+            break;
         }
 
         if let Some(free_bytes) = available_disk_bytes(&local_repo) {
             let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             if free_gb < cfg.min_free_gb {
+                let _ = remove_staging_slot(&prepared.slot_dir);
                 let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                     "Paused: free space at {} is {free_gb:.1} GB (below min_free_gb={:.1} GB).",
                     local_repo.display(),
@@ -1322,150 +2052,71 @@ pub async fn run_archive_queue(
         }
 
         let _ = progress_tx.send(ArchiveProgressEvent::Stage {
-            index,
+            index: prepared.index,
             total,
-            label: item.label.clone(),
-            message: format!("Extracting & staging {}...", item.label),
+            label: prepared.item.label.clone(),
+            message: format!("Deduplicating {} with Restic...", prepared.item.label),
         });
 
-        let item_start = Instant::now();
-        let item_for_stage = item.clone();
-        let staging_for_task = staging_dir.clone();
-        let stage_res =
-            tokio::task::spawn_blocking(move || stage_queue_item(&item_for_stage, &staging_for_task))
-                .await;
+        let restic_start = Instant::now();
+        let res = run_restic_backup_streaming(
+            &tools_dir,
+            &local_repo,
+            &cfg.password,
+            &prepared.slot_dir,
+            &cfg.project_tag,
+            &prepared.item.label,
+            &prepared.ts_str,
+            &progress_tx,
+        )
+        .await;
 
-        let ts_str = match stage_res {
-            Ok(Ok(ts)) => ts,
-            Ok(Err(e)) => {
-                let _ = clean_staging_dir(&staging_dir);
-                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                    "Staging {} failed: {e}",
-                    item.label
-                )));
-                return;
-            }
+        let _ = remove_staging_slot(&prepared.slot_dir);
+
+        let (snap_id, raw_bytes, packed_added) = match res {
+            Ok(vals) => vals,
             Err(e) => {
                 let _ = clean_staging_dir(&staging_dir);
-                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                    "Staging task panicked on {}: {e}",
-                    item.label
-                )));
+                let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                 return;
             }
         };
 
-        if cancel.load(Ordering::Relaxed) {
-            let _ = clean_staging_dir(&staging_dir);
-            was_cancelled = true;
-            break;
-        }
-
-        let _ = progress_tx.send(ArchiveProgressEvent::Stage {
-            index,
-            total,
-            label: item.label.clone(),
-            message: format!("Deduplicating {} with Restic...", item.label),
-        });
-
-        let project_tag = format!("project:{}", sanitize_tag(&cfg.project_tag));
-        let day_tag = format!("day:{}", item.label);
-        let out = restic_command(&local_repo.to_string_lossy(), &cfg.password)
-            .current_dir(&staging_dir)
-            .args([
-                "backup",
-                ".",
-                "--compression",
-                "auto",
-                "--tag",
-                &project_tag,
-                "--tag",
-                &day_tag,
-                "--time",
-                &ts_str,
-                "--json",
-            ])
-            .output()
-            .await;
-
-        let _ = clean_staging_dir(&staging_dir);
-
-        let out = match out {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                    "Failed to launch restic on {}: {e}",
-                    item.label
-                )));
-                return;
-            }
-        };
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                "restic backup failed on {}: {stderr} {stdout}",
-                item.label
-            )));
-            return;
-        }
-
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut summary: Option<ResticBackupSummary> = None;
-        for line in stdout.lines() {
-            let t = line.trim();
-            if !t.starts_with('{') {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<ResticBackupSummary>(t)
-                && parsed.message_type == "summary"
-            {
-                summary = Some(parsed);
-            }
-        }
-
-        let (snap_id, raw_bytes, packed_added) = if let Some(s) = summary {
-            let packed = if s.data_added_packed > 0 {
-                s.data_added_packed
-            } else {
-                s.data_added
-            };
-            (
-                s.snapshot_id.chars().take(8).collect::<String>(),
-                s.total_bytes_processed,
-                packed,
-            )
+        let raw_final = if raw_bytes > 0 {
+            raw_bytes
         } else {
-            ("ok".into(), item.total_source_bytes, 0)
+            prepared.item.total_source_bytes
         };
-
         processed += 1;
-        total_raw = total_raw.saturating_add(raw_bytes);
+        total_raw = total_raw.saturating_add(raw_final);
         total_packed_added = total_packed_added.saturating_add(packed_added);
 
         let _ = progress_tx.send(ArchiveProgressEvent::ItemFinished {
-            index,
+            index: prepared.index,
             total,
-            label: item.label,
-            mode: item.mode,
+            label: prepared.item.label,
+            mode: prepared.item.mode,
             snapshot_id: snap_id,
-            raw_bytes,
+            raw_bytes: raw_final,
             packed_added,
-            elapsed_secs: item_start.elapsed().as_secs_f64(),
+            elapsed_secs: prepared.elapsed_extract + restic_start.elapsed().as_secs_f64(),
         });
     }
+
+    let _ = producer.await;
+    let _ = clean_staging_dir(&staging_dir);
 
     let _ = progress_tx.send(ArchiveProgressEvent::Completed {
         processed,
         total_raw,
         total_packed_added,
-        cancelled: was_cancelled,
+        cancelled: was_cancelled || cancel.load(Ordering::Relaxed),
     });
 }
 
 /// Sync the local Restic repository up to Google Drive via `rclone copy` (non-destructive).
 pub async fn sync_repo_to_gdrive(
+    tools_dir: PathBuf,
     cfg: ArchiveRepoConfig,
     cancel: Arc<AtomicBool>,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
@@ -1476,7 +2127,11 @@ pub async fn sync_repo_to_gdrive(
         ));
         return;
     };
-    let Some(remote_raw) = cfg.rclone_remote.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    let Some(remote_raw) = cfg
+        .rclone_remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     else {
         let _ = progress_tx.send(ArchiveProgressEvent::Error(
             "Cannot sync: no Google Drive rclone remote configured.".into(),
@@ -1491,7 +2146,7 @@ pub async fn sync_repo_to_gdrive(
         remote
     )));
 
-    let mut cmd = rclone_command();
+    let mut cmd = rclone_command(&tools_dir);
     cmd.args([
         "copy",
         &local_repo.to_string_lossy(),
@@ -1533,6 +2188,7 @@ pub async fn sync_repo_to_gdrive(
                     let _ = tx_err.send(ArchiveProgressEvent::SyncProgress {
                         line: t.to_string(),
                     });
+                    let _ = tx_err.send(ArchiveProgressEvent::Log(format!("[rclone] {t}")));
                 }
             }
         }
@@ -1556,7 +2212,7 @@ pub async fn sync_repo_to_gdrive(
                 }
                 break;
             }
-            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
             Err(e) => {
                 let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                     "rclone wait failed: {e}"
@@ -1626,6 +2282,7 @@ fn unique_child_dir(parent: &Path, base_name: &str) -> PathBuf {
 
 /// Rebuild one or more snapshots from Local or Google Drive into a folder, a `.zip`, or an instance's `saves/`.
 pub async fn rebuild_snapshots(
+    tools_dir: PathBuf,
     cfg: ArchiveRepoConfig,
     source: RepoSource,
     snapshots: Vec<ArchiveSnapshot>,
@@ -1655,6 +2312,12 @@ pub async fn rebuild_snapshots(
             label: label.clone(),
             message: format!("Restoring {} ({})...", label, snap.short_id),
         });
+        let _ = progress_tx.send(ArchiveProgressEvent::ItemProgress {
+            label: label.clone(),
+            phase: "RESTORE".to_string(),
+            percent: 0.2,
+            detail: format!("restic restore {}", snap.short_id),
+        });
 
         match &target {
             RebuildTarget::ExtractToFolder(dest_root) => {
@@ -1666,13 +2329,19 @@ pub async fn rebuild_snapshots(
                     )));
                     return;
                 }
-                let mut cmd = restic_command(&repo_target, &cfg.password);
+                let mut cmd = restic_command(&tools_dir, &repo_target, &cfg.password);
                 cmd.args(["restore", &snap.id, "--target", &out_dir.to_string_lossy()]);
                 if scope == RebuildScope::WorldOnly {
                     cmd.args(["--include", "/world"]);
                 }
                 match cmd.output().await {
-                    Ok(o) if o.status.success() => output_paths.push(out_dir),
+                    Ok(o) if o.status.success() => {
+                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                            "Restored {label} -> {}",
+                            out_dir.display()
+                        )));
+                        output_paths.push(out_dir);
+                    }
                     Ok(o) => {
                         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                             "restic restore failed on {label}: {}",
@@ -1699,7 +2368,7 @@ pub async fn rebuild_snapshots(
                     return;
                 }
 
-                let mut cmd = restic_command(&repo_target, &cfg.password);
+                let mut cmd = restic_command(&tools_dir, &repo_target, &cfg.password);
                 cmd.args([
                     "restore",
                     &snap.id,
@@ -1728,21 +2397,22 @@ pub async fn rebuild_snapshots(
                     }
                 }
 
-                let zip_source = if scope == RebuildScope::WorldOnly && restore_dir.join("world").is_dir() {
-                    restore_dir.join("world")
-                } else {
-                    restore_dir.clone()
-                };
+                let zip_source =
+                    if scope == RebuildScope::WorldOnly && restore_dir.join("world").is_dir() {
+                        restore_dir.join("world")
+                    } else {
+                        restore_dir.clone()
+                    };
                 let mut zip_path = dest_dir.join(format!("{label}.zip"));
                 if zip_path.exists() {
                     zip_path = dest_dir.join(format!("{label}_{}.zip", snap.short_id));
                 }
 
-                let _ = progress_tx.send(ArchiveProgressEvent::Stage {
-                    index,
-                    total,
+                let _ = progress_tx.send(ArchiveProgressEvent::ItemProgress {
                     label: label.clone(),
-                    message: format!("Compressing {}...", zip_path.display()),
+                    phase: "ZIP".to_string(),
+                    percent: 0.7,
+                    detail: format!("Compressing {}", zip_path.display()),
                 });
 
                 let zp_clone = zip_path.clone();
@@ -1751,7 +2421,13 @@ pub async fn rebuild_snapshots(
                 let _ = clean_staging_dir(&staging_dir);
 
                 match z_res {
-                    Ok(Ok(())) => output_paths.push(zip_path),
+                    Ok(Ok(())) => {
+                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                            "Exported zip -> {}",
+                            zip_path.display()
+                        )));
+                        output_paths.push(zip_path);
+                    }
                     Ok(Err(e)) => {
                         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                             "Failed to create zip: {e}"
@@ -1779,7 +2455,7 @@ pub async fn rebuild_snapshots(
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
                 }
-                let out = restic_command(&repo_target, &cfg.password)
+                let out = restic_command(&tools_dir, &repo_target, &cfg.password)
                     .args([
                         "restore",
                         &snap.id,
@@ -1835,6 +2511,10 @@ pub async fn rebuild_snapshots(
                     )));
                     return;
                 }
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Restored save -> {}",
+                    final_save.display()
+                )));
                 output_paths.push(final_save);
             }
         }
@@ -1865,6 +2545,20 @@ mod tests {
     }
 
     #[test]
+    fn resolve_tool_binary_prefers_tools_dir() {
+        let dir = std::env::temp_dir().join(format!("mub_tools_res_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin_name = if cfg!(windows) { "restic.exe" } else { "restic" };
+        // Before file exists -> falls back to bare name
+        assert_eq!(resolve_tool_binary("restic", &dir), PathBuf::from(bin_name));
+        // After file exists -> resolves inside tools_dir
+        let managed = dir.join(bin_name);
+        fs::write(&managed, b"stub").unwrap();
+        assert_eq!(resolve_tool_binary("restic", &dir), managed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn archive_store_roundtrip() {
         let dir = std::env::temp_dir().join(format!("mub_arch_store_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1879,6 +2573,7 @@ mod tests {
             Some("gdrive:Minecraft/Bestes_projekt/Timelapse/Worlds/restic_repo".into()),
         );
         cfg.source_world_folder = Some(dir.join("worlds"));
+        cfg.unzip_workers = 2;
         let id = cfg.id.clone();
         store.upsert(cfg);
         store.save(&file).unwrap();
@@ -1888,6 +2583,7 @@ mod tests {
         let r = loaded.get(&id).unwrap();
         assert_eq!(r.name, "bestes_projekt_1_18");
         assert_eq!(r.password, "528491");
+        assert_eq!(r.unzip_workers, 2);
         assert!(r.has_local());
         assert!(r.has_remote());
 
@@ -1900,7 +2596,6 @@ mod tests {
         let worlds = dir.join("worlds");
         fs::create_dir_all(&worlds).unwrap();
 
-        // Day_2 (standard)
         create_test_zip(
             &worlds.join("Day_2").join("world (2).zip"),
             &[
@@ -1910,7 +2605,6 @@ mod tests {
         );
         fs::write(worlds.join("Day_2").join("frame_02.png"), b"png2").unwrap();
 
-        // Day_10 (multi-zip: 1 world + 1 texture zip)
         create_test_zip(
             &worlds.join("Day_10").join("world (10).zip"),
             &[("world/level.dat", b"level10")],
@@ -1920,10 +2614,7 @@ mod tests {
             &[("concrete.jpg", b"jpg")],
         );
 
-        // Day_41 (empty)
         fs::create_dir_all(worlds.join("Day_41")).unwrap();
-
-        // Day_170 (renders only)
         fs::create_dir_all(worlds.join("Day_170")).unwrap();
         fs::write(worlds.join("Day_170").join("frame_170.png"), b"png170").unwrap();
 
@@ -1932,7 +2623,6 @@ mod tests {
 
         let items = scan_dropped_paths(&[worlds.clone()], &existing);
         assert_eq!(items.len(), 4);
-        // Numeric sort: Day_2, Day_10, Day_41, Day_170
         assert_eq!(items[0].label, "Day_2");
         assert_eq!(items[0].mode, ArchiveItemMode::Standard);
         assert!(items[0].already_in_repo);
@@ -1959,14 +2649,12 @@ mod tests {
     #[test]
     fn unwrap_single_dir_preserves_multidimension_root() {
         let dir = std::env::temp_dir().join(format!("mub_unwrap_{}", Uuid::new_v4()));
-        // Case 1: nested single wrapper -> unwraps down to `world/`
         let c1 = dir.join("case1");
         fs::create_dir_all(c1.join("world (44)").join("world").join("region")).unwrap();
         fs::write(c1.join("world (44)").join("world").join("level.dat"), b"x").unwrap();
         let u1 = unwrap_single_dir(&c1);
         assert_eq!(u1, c1.join("world (44)").join("world"));
 
-        // Case 2: multi-dimension Paper root (`world/`, `world_nether/`, `world_the_end/`) wrapped once
         let c2 = dir.join("case2");
         fs::create_dir_all(c2.join("archive").join("world").join("region")).unwrap();
         fs::create_dir_all(c2.join("archive").join("world_nether")).unwrap();
@@ -1978,9 +2666,9 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_restic_backup_and_rebuild() {
-        let health = check_tool_health().await;
+        let tools_dir = std::env::temp_dir().join(format!("mub_tools_e2e_{}", Uuid::new_v4()));
+        let health = check_tool_health(&tools_dir).await;
         if health.restic_version.is_none() {
-            // Skip gracefully on CI runners where restic binary is not preinstalled.
             return;
         }
 
@@ -2008,19 +2696,32 @@ mod tests {
             ],
         );
 
-        let cfg = ArchiveRepoConfig::new(
+        let mut cfg = ArchiveRepoConfig::new(
             "test_proj",
             "test_proj",
             Some(repo.clone()),
             "testpass123",
             None,
         );
+        // Exercise parallel producer-consumer unzip pipeline
+        cfg.unzip_workers = 2;
+
         let items = scan_dropped_paths(&[worlds.clone()], &HashSet::new());
         assert_eq!(items.len(), 2);
 
+        let pause = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        run_archive_queue(cfg.clone(), staging.clone(), items, cancel, tx).await;
+        run_archive_queue(
+            cfg.clone(),
+            tools_dir.clone(),
+            staging.clone(),
+            items,
+            pause,
+            cancel,
+            tx,
+        )
+        .await;
 
         let mut completed_ok = false;
         while let Ok(ev) = rx.try_recv() {
@@ -2031,15 +2732,18 @@ mod tests {
         }
         assert!(completed_ok);
 
-        let snaps = list_snapshots(&cfg, RepoSource::Local).await.unwrap();
+        let snaps = list_snapshots(&tools_dir, &cfg, RepoSource::Local)
+            .await
+            .unwrap();
         assert_eq!(snaps.len(), 2);
         assert_eq!(snaps[0].display_label(), "Day_01");
         assert_eq!(snaps[1].display_label(), "Day_02");
 
-        // Test Rebuild 1: ExtractToFolder
+        // Rebuild 1: ExtractToFolder
         let out_folder = dir.join("out_folder");
         let (tx1, mut rx1) = mpsc::unbounded_channel();
         rebuild_snapshots(
+            tools_dir.clone(),
             cfg.clone(),
             RepoSource::Local,
             vec![snaps[0].clone()],
@@ -2059,10 +2763,11 @@ mod tests {
         assert!(rf.join("world").join("level.dat").is_file());
         assert!(rf.join("renders").join("frame_01.png").is_file());
 
-        // Test Rebuild 2: ExportAsZip
+        // Rebuild 2: ExportAsZip
         let out_zips = dir.join("out_zips");
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         rebuild_snapshots(
+            tools_dir.clone(),
             cfg.clone(),
             RepoSource::Local,
             vec![snaps[1].clone()],
@@ -2082,10 +2787,11 @@ mod tests {
         assert!(rz.is_file());
         assert!(inspect_zip_is_world(&rz).unwrap());
 
-        // Test Rebuild 3: IntoInstanceSaves
+        // Rebuild 3: IntoInstanceSaves
         let saves_dir = dir.join("instance_saves");
         let (tx3, mut rx3) = mpsc::unbounded_channel();
         rebuild_snapshots(
+            tools_dir,
             cfg.clone(),
             RepoSource::Local,
             vec![snaps[0].clone()],

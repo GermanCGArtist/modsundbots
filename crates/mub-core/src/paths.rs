@@ -83,6 +83,11 @@ impl AppPaths {
         self.shared_dir().join("runtimes")
     }
 
+    /// Managed CLI tools (restic, rclone) auto-provisioned by ModsUndBots.
+    pub fn tools_dir(&self) -> PathBuf {
+        self.shared_dir().join("tools")
+    }
+
     pub fn instances_dir(&self) -> PathBuf {
         self.root.join("instances")
     }
