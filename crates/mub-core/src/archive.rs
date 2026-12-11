@@ -1342,21 +1342,51 @@ pub fn scan_dropped_paths(
 }
 
 fn is_safe_staging_dir(dir: &Path) -> bool {
+    let is_root_name = |n: &str| {
+        n == "archive_stage" || n == "_staging" || n.starts_with("mub_archive_stage")
+    };
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name == "archive_stage" || name == "_staging" || name.starts_with("mub_archive_stage") {
+    if is_root_name(name) {
         return true;
     }
-    if name.starts_with("slot_")
-        && let Some(parent_name) = dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
-    {
-        return parent_name == "archive_stage"
-            || parent_name == "_staging"
-            || parent_name.starts_with("mub_archive_stage");
+    if name.starts_with("slot_") || name.starts_with("run_") {
+        if let Some(p1) = dir.parent() {
+            let p1_name = p1.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_root_name(p1_name) {
+                return true;
+            }
+            if p1_name.starts_with("run_")
+                && let Some(p2_name) = p1.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+                && is_root_name(p2_name)
+            {
+                return true;
+            }
+        }
     }
     false
 }
 
-/// Safely clear ONLY a dedicated staging directory (or `slot_*` child inside one).
+/// Retry `fs::remove_dir_all` to survive transient Windows Defender / Explorer / indexer locks (`os error 32`).
+fn remove_dir_all_with_retry(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("remove_dir_all failed")))
+}
+
+/// Safely clear ONLY a dedicated staging directory (or `run_*` / `slot_*` child inside one).
 pub fn clean_staging_dir(staging_dir: &Path) -> Result<()> {
     if !is_safe_staging_dir(staging_dir) {
         return Err(MubError::Launch(format!(
@@ -1364,11 +1394,31 @@ pub fn clean_staging_dir(staging_dir: &Path) -> Result<()> {
             staging_dir.display()
         )));
     }
-    if staging_dir.exists() {
-        fs::remove_dir_all(staging_dir)?;
-    }
+    remove_dir_all_with_retry(staging_dir).map_err(|e| {
+        MubError::Launch(format!(
+            "Failed to clean staging dir {}: {e}",
+            staging_dir.display()
+        ))
+    })?;
     fs::create_dir_all(staging_dir)?;
     Ok(())
+}
+
+/// Create a fresh, uncontested `run_<id>` directory inside `base_staging` and best-effort prune old temp runs.
+fn prepare_run_staging_root(base_staging: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(base_staging)?;
+    if let Ok(rd) = fs::read_dir(base_staging) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && is_safe_staging_dir(&p) {
+                let _ = remove_dir_all_with_retry(&p);
+            }
+        }
+    }
+    let run_id = &Uuid::new_v4().to_string()[..8];
+    let run_root = base_staging.join(format!("run_{run_id}"));
+    fs::create_dir_all(&run_root)?;
+    Ok(run_root)
 }
 
 fn remove_staging_slot(slot_dir: &Path) -> Result<()> {
@@ -1378,10 +1428,12 @@ fn remove_staging_slot(slot_dir: &Path) -> Result<()> {
             slot_dir.display()
         )));
     }
-    if slot_dir.exists() {
-        fs::remove_dir_all(slot_dir)?;
-    }
-    Ok(())
+    remove_dir_all_with_retry(slot_dir).map_err(|e| {
+        MubError::Launch(format!(
+            "Failed to remove staging slot {}: {e}",
+            slot_dir.display()
+        ))
+    })
 }
 
 fn safe_extract_zip_with_progress(
@@ -1392,9 +1444,38 @@ fn safe_extract_zip_with_progress(
     cancel: &AtomicBool,
     progress_tx: Option<&mpsc::UnboundedSender<ArchiveProgressEvent>>,
 ) -> Result<()> {
-    let file = File::open(zip_path)?;
+    let file = {
+        let mut last_err = None;
+        let mut opened = None;
+        for attempt in 0..4 {
+            match File::open(zip_path) {
+                Ok(f) => {
+                    opened = Some(f);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+        opened.ok_or_else(|| {
+            MubError::Launch(format!(
+                "Failed to open zip {}: {}",
+                zip_path.display(),
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            ))
+        })?
+    };
     let mut archive = ZipArchive::new(file)?;
-    fs::create_dir_all(dest_dir)?;
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        MubError::Launch(format!(
+            "Failed to create extract dir {}: {e}",
+            dest_dir.display()
+        ))
+    })?;
 
     let total_bytes: u64 = (0..archive.len())
         .filter_map(|i| archive.by_index(i).ok().map(|e| e.size()))
@@ -1429,7 +1510,12 @@ fn safe_extract_zip_with_progress(
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out_file = File::create(&out_path)?;
+        let mut out_file = File::create(&out_path).map_err(|e| {
+            MubError::Launch(format!(
+                "Failed to create extracted file {}: {e}",
+                out_path.display()
+            ))
+        })?;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(MubError::Launch("Cancelled during zip extraction".into()));
@@ -1519,8 +1605,13 @@ fn move_or_copy_dir(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    for attempt in 0..4 {
+        if fs::rename(src, dst).is_ok() {
+            return Ok(());
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     copy_dir_recursive(src, dst)
 }
@@ -1586,7 +1677,7 @@ fn stage_queue_item(
             move_or_copy_dir(&raw_extract, &world_dest)?;
         } else {
             move_or_copy_dir(&unwrapped, &world_dest)?;
-            let _ = fs::remove_dir_all(&raw_extract);
+            let _ = remove_dir_all_with_retry(&raw_extract);
         }
     } else if let Some(ref fb) = item.fallback_world_dir {
         copy_dir_recursive(fb, &world_dest)?;
@@ -1612,7 +1703,7 @@ fn stage_queue_item(
             move_or_copy_dir(&sec_raw, &sec_target)?;
         } else {
             move_or_copy_dir(&unwrapped, &sec_target)?;
-            let _ = fs::remove_dir_all(&sec_raw);
+            let _ = remove_dir_all_with_retry(&sec_raw);
         }
     }
 
@@ -1620,7 +1711,10 @@ fn stage_queue_item(
         fs::create_dir_all(&renders_dest)?;
         for r in &item.renders {
             if let Some(name) = r.file_name() {
-                fs::copy(r, renders_dest.join(name))?;
+                let dst = renders_dest.join(name);
+                fs::copy(r, &dst).map_err(|e| {
+                    MubError::Launch(format!("Failed to copy {} -> {}: {e}", r.display(), dst.display()))
+                })?;
             }
         }
     }
@@ -1629,7 +1723,10 @@ fn stage_queue_item(
         fs::create_dir_all(&extras_dest)?;
         for f in item.non_world_zips.iter().chain(item.other_files.iter()) {
             if let Some(name) = f.file_name() {
-                fs::copy(f, extras_dest.join(name))?;
+                let dst = extras_dest.join(name);
+                fs::copy(f, &dst).map_err(|e| {
+                    MubError::Launch(format!("Failed to copy {} -> {}: {e}", f.display(), dst.display()))
+                })?;
             }
         }
     }
@@ -1859,11 +1956,17 @@ pub async fn run_archive_queue(
         return;
     }
 
-    let staging_dir = cfg.effective_staging_dir(&default_staging);
-    if let Err(e) = clean_staging_dir(&staging_dir) {
-        let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
-        return;
-    }
+    let base_staging = cfg.effective_staging_dir(&default_staging);
+    let staging_dir = match prepare_run_staging_root(&base_staging) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                "Failed to prepare staging dir {}: {e}",
+                base_staging.display()
+            )));
+            return;
+        }
+    };
 
     let effective_workers: usize = if cfg.unzip_workers == 0 {
         let free = available_disk_bytes(&staging_dir).unwrap_or(0);
@@ -2011,12 +2114,12 @@ pub async fn run_archive_queue(
                     was_cancelled = true;
                     break;
                 }
-                let _ = clean_staging_dir(&staging_dir);
+                let _ = remove_dir_all_with_retry(&staging_dir);
                 let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                 return;
             }
             Err(e) => {
-                let _ = clean_staging_dir(&staging_dir);
+                let _ = remove_dir_all_with_retry(&staging_dir);
                 let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                     "Extraction join error: {e}"
                 )));
@@ -2076,7 +2179,7 @@ pub async fn run_archive_queue(
         let (snap_id, raw_bytes, packed_added) = match res {
             Ok(vals) => vals,
             Err(e) => {
-                let _ = clean_staging_dir(&staging_dir);
+                let _ = remove_dir_all_with_retry(&staging_dir);
                 let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                 return;
             }
@@ -2104,7 +2207,7 @@ pub async fn run_archive_queue(
     }
 
     let _ = producer.await;
-    let _ = clean_staging_dir(&staging_dir);
+    let _ = remove_dir_all_with_retry(&staging_dir);
 
     let _ = progress_tx.send(ArchiveProgressEvent::Completed {
         processed,
@@ -2299,7 +2402,17 @@ pub async fn rebuild_snapshots(
         }
     };
 
-    let staging_dir = cfg.effective_staging_dir(&default_staging);
+    let base_staging = cfg.effective_staging_dir(&default_staging);
+    let staging_dir = match prepare_run_staging_root(&base_staging) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                "Failed to prepare staging dir {}: {e}",
+                base_staging.display()
+            )));
+            return;
+        }
+    };
     let total = snapshots.len();
     let mut output_paths: Vec<PathBuf> = Vec::new();
 
@@ -2358,11 +2471,12 @@ pub async fn rebuild_snapshots(
                 }
             }
             RebuildTarget::ExportAsZip(dest_dir) => {
-                if let Err(e) = clean_staging_dir(&staging_dir) {
+                let slot = staging_dir.join(format!("slot_rebuild_{index}"));
+                if let Err(e) = clean_staging_dir(&slot) {
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
                 }
-                let restore_dir = staging_dir.join("restore");
+                let restore_dir = slot.join("restore");
                 if let Err(e) = fs::create_dir_all(&restore_dir) {
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
@@ -2381,7 +2495,7 @@ pub async fn rebuild_snapshots(
                 match cmd.output().await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
-                        let _ = clean_staging_dir(&staging_dir);
+                        let _ = remove_staging_slot(&slot);
                         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                             "restic restore failed on {label}: {}",
                             String::from_utf8_lossy(&o.stderr)
@@ -2389,7 +2503,7 @@ pub async fn rebuild_snapshots(
                         return;
                     }
                     Err(e) => {
-                        let _ = clean_staging_dir(&staging_dir);
+                        let _ = remove_staging_slot(&slot);
                         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                             "Failed to run restic restore: {e}"
                         )));
@@ -2418,7 +2532,7 @@ pub async fn rebuild_snapshots(
                 let zp_clone = zip_path.clone();
                 let z_res =
                     tokio::task::spawn_blocking(move || zip_directory(&zip_source, &zp_clone)).await;
-                let _ = clean_staging_dir(&staging_dir);
+                let _ = remove_staging_slot(&slot);
 
                 match z_res {
                     Ok(Ok(())) => {
@@ -2446,11 +2560,12 @@ pub async fn rebuild_snapshots(
                 saves_dir,
                 world_name_prefix,
             } => {
-                if let Err(e) = clean_staging_dir(&staging_dir) {
+                let slot = staging_dir.join(format!("slot_save_{index}"));
+                if let Err(e) = clean_staging_dir(&slot) {
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
                 }
-                let restore_dir = staging_dir.join("restore");
+                let restore_dir = slot.join("restore");
                 if let Err(e) = fs::create_dir_all(&restore_dir) {
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
@@ -2469,7 +2584,7 @@ pub async fn rebuild_snapshots(
                 match out {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
-                        let _ = clean_staging_dir(&staging_dir);
+                        let _ = remove_staging_slot(&slot);
                         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                             "restic restore failed on {label}: {}",
                             String::from_utf8_lossy(&o.stderr)
@@ -2477,7 +2592,7 @@ pub async fn rebuild_snapshots(
                         return;
                     }
                     Err(e) => {
-                        let _ = clean_staging_dir(&staging_dir);
+                        let _ = remove_staging_slot(&slot);
                         let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                             "Failed to run restic restore: {e}"
                         )));
@@ -2498,13 +2613,13 @@ pub async fn rebuild_snapshots(
                     format!("{prefix}_{label}")
                 };
                 if let Err(e) = fs::create_dir_all(saves_dir) {
-                    let _ = clean_staging_dir(&staging_dir);
+                    let _ = remove_staging_slot(&slot);
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
                 }
                 let final_save = unique_child_dir(saves_dir, &save_name);
                 let move_res = move_or_copy_dir(&unwrapped, &final_save);
-                let _ = clean_staging_dir(&staging_dir);
+                let _ = remove_staging_slot(&slot);
                 if let Err(e) = move_res {
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                         "Failed to write save folder: {e}"
@@ -2520,6 +2635,7 @@ pub async fn rebuild_snapshots(
         }
     }
 
+    let _ = remove_dir_all_with_retry(&staging_dir);
     let _ = progress_tx.send(ArchiveProgressEvent::RebuildFinished {
         rebuilt: output_paths.len(),
         output_paths,
