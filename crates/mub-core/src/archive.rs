@@ -1788,6 +1788,10 @@ struct ResticJsonMsg {
     #[serde(default)]
     total_files: u64,
     #[serde(default)]
+    files_restored: u64,
+    #[serde(default)]
+    bytes_restored: u64,
+    #[serde(default)]
     snapshot_id: String,
     #[serde(default)]
     total_bytes_processed: u64,
@@ -2328,15 +2332,49 @@ pub async fn sync_repo_to_gdrive(
     let _ = progress_tx.send(ArchiveProgressEvent::SyncCompleted { cancelled });
 }
 
+fn zip_options_for_file(path: &Path) -> SimpleFileOptions {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let already_compressed = matches!(
+        ext.as_deref(),
+        Some(
+            "mca"
+                | "mcr"
+                | "gz"
+                | "zip"
+                | "jar"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "ogg"
+                | "xz"
+                | "zst"
+                | "lz4"
+                | "bz2"
+        )
+    );
+    if already_compressed {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+    } else {
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(1))
+    }
+}
+
 fn zip_directory(src_dir: &Path, zip_path: &Path) -> Result<()> {
     if let Some(parent) = zip_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let file = File::create(zip_path)?;
     let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let dir_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     let mut stack = vec![src_dir.to_path_buf()];
+    let mut buf = vec![0u8; 256 * 1024];
     while let Some(dir) = stack.pop() {
         let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
             .flatten()
@@ -2349,12 +2387,11 @@ fn zip_directory(src_dir: &Path, zip_path: &Path) -> Result<()> {
                 .map_err(|e| MubError::Launch(e.to_string()))?;
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if p.is_dir() {
-                zip.add_directory(format!("{rel_str}/"), opts)?;
+                zip.add_directory(format!("{rel_str}/"), dir_opts)?;
                 stack.push(p);
             } else {
-                zip.start_file(rel_str, opts)?;
+                zip.start_file(rel_str, zip_options_for_file(&p))?;
                 let mut f = File::open(&p)?;
-                let mut buf = [0u8; 65536];
                 loop {
                     let n = f.read(&mut buf)?;
                     if n == 0 {
@@ -2381,6 +2418,136 @@ fn unique_child_dir(parent: &Path, base_name: &str) -> PathBuf {
         }
     }
     parent.join(format!("{base_name}_{}", Uuid::new_v4()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_restic_restore_streaming(
+    tools_dir: &Path,
+    repo_target: &str,
+    password: &str,
+    source: RepoSource,
+    snap_id: &str,
+    target_dir: &Path,
+    world_only: bool,
+    label: &str,
+    progress_scale: f32,
+    progress_tx: &mpsc::UnboundedSender<ArchiveProgressEvent>,
+) -> Result<()> {
+    let mut cmd = restic_command(tools_dir, repo_target, password);
+    cmd.args([
+        "restore",
+        snap_id,
+        "--target",
+        &target_dir.to_string_lossy(),
+        "--json",
+    ]);
+    if world_only {
+        cmd.args(["--include", "/world"]);
+    }
+    if source == RepoSource::Local {
+        cmd.args(["-o", "local.connections=8"]);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MubError::Launch(format!("Failed to run restic restore: {e}")))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let tx_err = progress_tx.clone();
+    let err_task = tokio::spawn(async move {
+        let mut captured = String::new();
+        if let Some(se) = stderr {
+            let mut lines = BufReader::new(se).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim();
+                if !t.is_empty() {
+                    captured.push_str(t);
+                    captured.push('\n');
+                    let _ = tx_err.send(ArchiveProgressEvent::Log(format!("[restic] {t}")));
+                }
+            }
+        }
+        captured
+    });
+
+    let tx_out = progress_tx.clone();
+    let label_owned = label.to_string();
+    let out_task = tokio::spawn(async move {
+        let mut summary: Option<ResticJsonMsg> = None;
+        let mut raw_tail = String::new();
+        if let Some(so) = stdout {
+            let mut lines = BufReader::new(so).lines();
+            let mut last_status = Instant::now() - Duration::from_secs(1);
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with('{')
+                    && let Ok(msg) = serde_json::from_str::<ResticJsonMsg>(t)
+                {
+                    if msg.message_type == "status" {
+                        if last_status.elapsed() >= Duration::from_millis(200) {
+                            last_status = Instant::now();
+                            let p = (msg.percent_done as f32).clamp(0.0, 1.0) * progress_scale;
+                            let detail = if msg.total_bytes > 0 || msg.total_files > 0 {
+                                format!(
+                                    "{} / {} · {}/{} files",
+                                    fmt_bytes_short(msg.bytes_restored),
+                                    fmt_bytes_short(msg.total_bytes),
+                                    msg.files_restored,
+                                    msg.total_files
+                                )
+                            } else {
+                                "Restoring...".to_string()
+                            };
+                            let _ = tx_out.send(ArchiveProgressEvent::ItemProgress {
+                                label: label_owned.clone(),
+                                phase: "RESTORE".to_string(),
+                                percent: p,
+                                detail,
+                            });
+                        }
+                    } else if msg.message_type == "summary" {
+                        summary = Some(msg);
+                    } else if msg.message_type == "error" {
+                        raw_tail.push_str(t);
+                        raw_tail.push('\n');
+                    }
+                } else {
+                    raw_tail.push_str(t);
+                    raw_tail.push('\n');
+                }
+            }
+        }
+        (summary, raw_tail)
+    });
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| MubError::Launch(format!("Failed to wait on restic restore: {e}")))?;
+    let err_txt = err_task.await.unwrap_or_default();
+    let (summary_opt, out_tail) = out_task.await.unwrap_or((None, String::new()));
+
+    if !status.success() {
+        return Err(MubError::Launch(format!(
+            "restic restore failed on {label}: {err_txt} {out_tail}"
+        )));
+    }
+
+    if let Some(s) = summary_opt {
+        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+            "restic restore {label}: {} across {}/{} files",
+            fmt_bytes_short(s.bytes_restored),
+            s.files_restored,
+            s.total_files
+        )));
+    }
+    Ok(())
 }
 
 /// Rebuild one or more snapshots from Local or Google Drive into a folder, a `.zip`, or an instance's `saves/`.
@@ -2428,9 +2595,11 @@ pub async fn rebuild_snapshots(
         let _ = progress_tx.send(ArchiveProgressEvent::ItemProgress {
             label: label.clone(),
             phase: "RESTORE".to_string(),
-            percent: 0.2,
+            percent: 0.0,
             detail: format!("restic restore {}", snap.short_id),
         });
+
+        let world_only = scope == RebuildScope::WorldOnly;
 
         match &target {
             RebuildTarget::ExtractToFolder(dest_root) => {
@@ -2442,33 +2611,28 @@ pub async fn rebuild_snapshots(
                     )));
                     return;
                 }
-                let mut cmd = restic_command(&tools_dir, &repo_target, &cfg.password);
-                cmd.args(["restore", &snap.id, "--target", &out_dir.to_string_lossy()]);
-                if scope == RebuildScope::WorldOnly {
-                    cmd.args(["--include", "/world"]);
+                if let Err(e) = run_restic_restore_streaming(
+                    &tools_dir,
+                    &repo_target,
+                    &cfg.password,
+                    source,
+                    &snap.id,
+                    &out_dir,
+                    world_only,
+                    &label,
+                    1.0,
+                    &progress_tx,
+                )
+                .await
+                {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
+                    return;
                 }
-                match cmd.output().await {
-                    Ok(o) if o.status.success() => {
-                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                            "Restored {label} -> {}",
-                            out_dir.display()
-                        )));
-                        output_paths.push(out_dir);
-                    }
-                    Ok(o) => {
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "restic restore failed on {label}: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        )));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "Failed to run restic restore: {e}"
-                        )));
-                        return;
-                    }
-                }
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Restored {label} -> {}",
+                    out_dir.display()
+                )));
+                output_paths.push(out_dir);
             }
             RebuildTarget::ExportAsZip(dest_dir) => {
                 let slot = staging_dir.join(format!("slot_rebuild_{index}"));
@@ -2482,33 +2646,23 @@ pub async fn rebuild_snapshots(
                     return;
                 }
 
-                let mut cmd = restic_command(&tools_dir, &repo_target, &cfg.password);
-                cmd.args([
-                    "restore",
+                if let Err(e) = run_restic_restore_streaming(
+                    &tools_dir,
+                    &repo_target,
+                    &cfg.password,
+                    source,
                     &snap.id,
-                    "--target",
-                    &restore_dir.to_string_lossy(),
-                ]);
-                if scope == RebuildScope::WorldOnly {
-                    cmd.args(["--include", "/world"]);
-                }
-                match cmd.output().await {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        let _ = remove_staging_slot(&slot);
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "restic restore failed on {label}: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        )));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = remove_staging_slot(&slot);
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "Failed to run restic restore: {e}"
-                        )));
-                        return;
-                    }
+                    &restore_dir,
+                    world_only,
+                    &label,
+                    0.7,
+                    &progress_tx,
+                )
+                .await
+                {
+                    let _ = remove_staging_slot(&slot);
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
+                    return;
                 }
 
                 let zip_source =
@@ -2570,34 +2724,23 @@ pub async fn rebuild_snapshots(
                     let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
                     return;
                 }
-                let out = restic_command(&tools_dir, &repo_target, &cfg.password)
-                    .args([
-                        "restore",
-                        &snap.id,
-                        "--target",
-                        &restore_dir.to_string_lossy(),
-                        "--include",
-                        "/world",
-                    ])
-                    .output()
-                    .await;
-                match out {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        let _ = remove_staging_slot(&slot);
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "restic restore failed on {label}: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        )));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = remove_staging_slot(&slot);
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "Failed to run restic restore: {e}"
-                        )));
-                        return;
-                    }
+                if let Err(e) = run_restic_restore_streaming(
+                    &tools_dir,
+                    &repo_target,
+                    &cfg.password,
+                    source,
+                    &snap.id,
+                    &restore_dir,
+                    true,
+                    &label,
+                    0.9,
+                    &progress_tx,
+                )
+                .await
+                {
+                    let _ = remove_staging_slot(&slot);
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
+                    return;
                 }
 
                 let src_world = if restore_dir.join("world").is_dir() {

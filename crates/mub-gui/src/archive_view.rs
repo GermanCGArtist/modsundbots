@@ -740,10 +740,11 @@ impl ArchiveViewState {
                             self.restic_active =
                                 Some((format!("RESTIC {label}"), 0.0, "Scanning files...".into()));
                         } else if message.starts_with("Restoring") {
+                            self.job_done_items = self.job_done_items.max(index.saturating_sub(1));
                             self.job_label = format!("[{index}/{total}] {message}");
                             self.restic_active = Some((
                                 format!("RESTORE {label}"),
-                                0.15,
+                                0.0,
                                 "Restoring from repository...".into(),
                             ));
                         } else if self.restic_active.is_none() {
