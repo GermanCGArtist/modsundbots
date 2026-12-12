@@ -6,8 +6,8 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::Instant,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use zip::ZipArchive;
 
@@ -294,9 +294,24 @@ pub struct VerifyReport {
     pub repaired_generations: usize,
 }
 
+fn is_lock_contention(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    false
+}
+
 /// Returns `true` if `root` looks like an initialized Soho v1 repository.
 pub fn is_repo(root: &Path) -> bool {
-    fs::read(root.join("SOHO")).ok().as_deref() == Some(b"1")
+    match fs::read(root.join("SOHO")) {
+        Ok(bytes) => bytes == b"1",
+        Err(err) if is_lock_contention(&err) => true,
+        Err(_) => false,
+    }
 }
 
 /// Initialize a new empty Soho v1 repository at `root`.
@@ -311,9 +326,14 @@ pub fn init(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock_repo(root: &Path, allow_repair_marker: bool) -> Result<File> {
+fn lock_repo(
+    root: &Path,
+    allow_repair_marker: bool,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<File> {
     let marker = root.join("SOHO");
-    if allow_repair_marker && fs::read(&marker).ok().as_deref() != Some(b"1") {
+    if allow_repair_marker && !is_repo(root) {
         let valid = root
             .read_dir()?
             .filter_map(Result::ok)
@@ -326,8 +346,27 @@ fn lock_repo(root: &Path, allow_repair_marker: bool) -> Result<File> {
         .write(true)
         .open(&marker)
         .with_context(|| format!("opening Soho marker {}", marker.display()))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .with_context(|| format!("locking Soho repo {}", root.display()))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("cancelled");
+        }
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => break,
+            Err(err) if is_lock_contention(&err) => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "Soho repository is busy (locked by another operation): {}",
+                        root.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("locking Soho repo {}", root.display()));
+            }
+        }
+    }
     // On Windows a second handle cannot read a locked range, even in this process.
     let mut version = Vec::new();
     lock.read_to_end(&mut version)?;
@@ -337,7 +376,7 @@ fn lock_repo(root: &Path, allow_repair_marker: bool) -> Result<File> {
 
 /// List snapshots and total disk usage in a Soho repository.
 pub fn list(root: &Path) -> Result<RepoStats> {
-    let _lock = lock_repo(root, false)?;
+    let _lock = lock_repo(root, false, Duration::from_secs(5), None)?;
     let mut st = open(root)?;
     st.snaps.sort_by(|a, b| a.id.cmp(&b.id));
     let total_bytes = usage(root)?;
@@ -370,7 +409,7 @@ pub fn backup_snapshot(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<BackupReport> {
-    let _lock = lock_repo(root, false)?;
+    let _lock = lock_repo(root, false, Duration::from_secs(60), cancel)?;
     let mut st = open(root)?;
     backup_with_hooks(root, src, id, mode.as_str(), &mut st, cancel, on_progress)
 }
@@ -384,7 +423,7 @@ pub fn restore_snapshot(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<()> {
-    let _lock = lock_repo(root, false)?;
+    let _lock = lock_repo(root, false, Duration::from_secs(60), cancel)?;
     let st = open_restore(root, id)?;
     let snap = st
         .snaps
@@ -396,7 +435,7 @@ pub fn restore_snapshot(
 
 /// Build per-generation lookup tables and the memory-mapped restore index.
 pub fn index_repo(root: &Path) -> Result<IndexReport> {
-    let _lock = lock_repo(root, false)?;
+    let _lock = lock_repo(root, false, Duration::from_secs(60), None)?;
     build_index(root)?;
     let gens = generations(root)?.len();
     let has_mapped_index = root.join(MAP_NAME).is_file();
@@ -408,7 +447,7 @@ pub fn index_repo(root: &Path) -> Result<IndexReport> {
 
 /// Verify all manifests and packs in a Soho repository.
 pub fn verify_repo(root: &Path) -> Result<VerifyReport> {
-    let _lock = lock_repo(root, false)?;
+    let _lock = lock_repo(root, false, Duration::from_secs(60), None)?;
     let mut checked = 0usize;
     for p in root.read_dir()? {
         let p = p?.path();
@@ -425,7 +464,7 @@ pub fn verify_repo(root: &Path) -> Result<VerifyReport> {
 
 /// Verify and repair single-pack or single-manifest corruption (or missing SOHO marker).
 pub fn repair_repo(root: &Path) -> Result<VerifyReport> {
-    let _lock = lock_repo(root, true)?;
+    let _lock = lock_repo(root, true, Duration::from_secs(60), None)?;
     let mut checked = 0usize;
     let mut repaired = 0usize;
     for p in root.read_dir()? {

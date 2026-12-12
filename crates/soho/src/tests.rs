@@ -173,3 +173,64 @@ fn end_to_end() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn is_repo_returns_true_while_marker_is_locked() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-lock-is-repo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let repo = root.join("repo");
+    init(&repo)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(repo.join("SOHO"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    assert!(is_repo(&repo));
+    drop(lock);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn lock_repo_waits_for_release_and_honors_cancel() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-lock-wait-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let repo = root.join("repo");
+    init(&repo)?;
+
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(repo.join("SOHO"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(lock);
+    });
+    let stats = list(&repo)?;
+    assert_eq!(stats.snapshots.len(), 0);
+    handle.join().unwrap();
+
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(repo.join("SOHO"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let cancelled = AtomicBool::new(true);
+    let err = lock_repo(&repo, false, Duration::from_secs(5), Some(&cancelled)).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    drop(lock);
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
