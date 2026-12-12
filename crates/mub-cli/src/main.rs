@@ -114,9 +114,19 @@ enum ReplayAction {
     Inspect { session: String },
     /// Recover orphaned crashed Flashback temp recordings into raw clips
     Recover,
-    /// Splice a session's raw clips into a single deduplicated Flashback replay .zip
+    /// Splice raw clips into a single deduplicated Flashback replay .zip per session.
+    /// Several sessions (or --all-ready) are queued and spliced one after another,
+    /// each one multithreaded.
     Splice {
-        session: String,
+        /// One or more session IDs, spliced in the order given
+        #[arg(required_unless_present = "all_ready")]
+        sessions: Vec<String>,
+        /// Queue every session that is ready (not live) and not yet spliced
+        #[arg(long)]
+        all_ready: bool,
+        /// Worker threads per splice (default: one per CPU core)
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -1569,7 +1579,9 @@ fn handle_replay(
             }
         }
         ReplayAction::Splice {
-            session,
+            sessions,
+            all_ready,
+            threads,
             name,
             output,
             send_to,
@@ -1578,47 +1590,101 @@ fn handle_replay(
             drop_clips,
         } => {
             let scan = scan_replay_workspace(paths, &prof_store.profiles)?;
-            let s = scan
-                .sessions
-                .iter()
-                .find(|s| s.session_id == session)
-                .with_context(|| format!("Replay session '{session}' not found"))?;
-            let output_name = name.unwrap_or_else(|| {
-                if s.project_name.is_empty() {
-                    s.session_id.clone()
-                } else {
-                    s.project_name.clone()
+            let mut queue: Vec<&mub_core::ReplaySession> = Vec::new();
+            for id in &sessions {
+                let s = scan
+                    .sessions
+                    .iter()
+                    .find(|s| &s.session_id == id)
+                    .with_context(|| format!("Replay session '{id}' not found"))?;
+                if !queue.iter().any(|q| q.session_id == s.session_id) {
+                    queue.push(s);
                 }
-            });
-            let opts = SpliceOptions {
-                output_name,
-                deduplicate_chunks: !no_dedup,
-                insert_handoff_markers: !no_markers,
-                drop_clip_ids: drop_clips,
-            };
-            let (res, _rec) = splice_session(
-                paths,
-                s,
-                output.as_deref(),
-                &opts,
-                |p| println!("[{}] {}/{} {}", p.phase, p.current_clip, p.total_clips, p.message),
-                None,
-            )?;
-            println!(
-                "Spliced {} clip(s) ({} chunks, {} ticks) -> {} ({} bytes; chunk packets {}/{} unique)",
-                res.clip_count,
-                res.chunk_count,
-                res.total_ticks,
-                res.output_path.display(),
-                res.output_bytes,
-                res.unique_chunk_packets,
-                res.total_chunk_packets
-            );
-            if let Some(target_query) = send_to {
-                let target_dir = resolve_replay_target_dir(paths, &prof_store, settings, &target_query);
-                let dest = send_replay_to_target(&res.output_path, &target_dir)?;
-                record_replay_export(paths, &res.output_path, &dest)?;
-                println!("Sent spliced replay to {}", dest.display());
+            }
+            if all_ready {
+                for s in &scan.sessions {
+                    if s.status == mub_core::ReplaySessionStatus::Ready
+                        && !s.clips.is_empty()
+                        && !queue.iter().any(|q| q.session_id == s.session_id)
+                    {
+                        queue.push(s);
+                    }
+                }
+            }
+            if queue.is_empty() {
+                println!("No replay sessions to splice.");
+                return Ok(());
+            }
+            if queue.len() > 1 && (name.is_some() || output.is_some()) {
+                anyhow::bail!("--name and --output only work when splicing a single session");
+            }
+
+            let total = queue.len();
+            let mut failures = 0usize;
+            for (pos, s) in queue.into_iter().enumerate() {
+                if total > 1 {
+                    println!("== Queue {}/{}: session {} ==", pos + 1, total, s.session_id);
+                }
+                let output_name = name.clone().unwrap_or_else(|| {
+                    if s.project_name.is_empty() {
+                        s.session_id.clone()
+                    } else {
+                        s.project_name.clone()
+                    }
+                });
+                let opts = SpliceOptions {
+                    output_name,
+                    deduplicate_chunks: !no_dedup,
+                    insert_handoff_markers: !no_markers,
+                    drop_clip_ids: drop_clips.clone(),
+                    threads,
+                };
+                let res = splice_session(
+                    paths,
+                    s,
+                    output.as_deref(),
+                    &opts,
+                    |p| {
+                        println!(
+                            "[{}] {:>3.0}% {}",
+                            p.phase,
+                            p.fraction * 100.0,
+                            p.message
+                        )
+                    },
+                    None,
+                );
+                let res = match res {
+                    Ok((res, _rec)) => res,
+                    Err(e) if total > 1 => {
+                        eprintln!("Splice of session '{}' failed: {e}", s.session_id);
+                        failures += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                println!(
+                    "Spliced {} clip(s) ({} chunks, {} ticks) -> {} ({} bytes; chunk packets {}/{} unique; {:.1}s on {} threads)",
+                    res.clip_count,
+                    res.chunk_count,
+                    res.total_ticks,
+                    res.output_path.display(),
+                    res.output_bytes,
+                    res.unique_chunk_packets,
+                    res.total_chunk_packets,
+                    res.elapsed_ms as f64 / 1000.0,
+                    res.threads_used
+                );
+                if let Some(target_query) = &send_to {
+                    let target_dir =
+                        resolve_replay_target_dir(paths, &prof_store, settings, target_query);
+                    let dest = send_replay_to_target(&res.output_path, &target_dir)?;
+                    record_replay_export(paths, &res.output_path, &dest)?;
+                    println!("Sent spliced replay to {}", dest.display());
+                }
+            }
+            if failures > 0 {
+                anyhow::bail!("{failures} of {total} queued splice(s) failed");
             }
         }
         ReplayAction::Send { spliced, to } => {

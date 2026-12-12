@@ -1131,19 +1131,20 @@ impl MubApp {
                         Ok(scan) => {
                             self.replays
                                 .apply_scan(scan, self.settings.replay_default_target.as_deref());
-                            if self.settings.replay_auto_splice && !self.replays.splicing {
-                                let ready_sess = self
+                            if self.settings.replay_auto_splice {
+                                let ready_sessions: Vec<_> = self
                                     .replays
                                     .scan
                                     .sessions
                                     .iter()
-                                    .find(|s| {
+                                    .filter(|s| {
                                         s.status == ReplaySessionStatus::Ready
                                             && !s.clips.is_empty()
                                             && !self.auto_spliced_sessions.contains(&s.session_id)
                                     })
-                                    .cloned();
-                                if let Some(sess) = ready_sess {
+                                    .cloned()
+                                    .collect();
+                                for sess in ready_sessions {
                                     self.auto_spliced_sessions.insert(sess.session_id.clone());
                                     let out_name = if sess.project_name.is_empty() {
                                         sess.session_id.clone()
@@ -1159,6 +1160,7 @@ impl MubApp {
                                         deduplicate_chunks: true,
                                         insert_handoff_markers: true,
                                         drop_clip_ids: Vec::new(),
+                                        threads: 0,
                                     };
                                     self.start_replay_splice(
                                         ctx,
@@ -1184,6 +1186,12 @@ impl MubApp {
                     self.replays.splicing = false;
                     self.replays.splice_progress = None;
                     self.replays.splice_cancel = None;
+                    self.replays.splice_running = None;
+                    let queue_note = if self.replays.splice_queue.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {} more queued", self.replays.splice_queue.len())
+                    };
                     match res {
                         Ok((sr, _rec, sent_dest)) => {
                             let saved_note = if sr.total_chunk_packets > 0
@@ -1201,16 +1209,24 @@ impl MubApp {
                             self.push_toast(
                                 ToastTone::Mr,
                                 format!(
-                                    "Spliced '{}' ({} clips{}){dest_note}",
-                                    sr.output_name, sr.clip_count, saved_note
+                                    "Spliced '{}' ({} clips{}) in {:.1}s on {} threads{dest_note}{queue_note}",
+                                    sr.output_name,
+                                    sr.clip_count,
+                                    saved_note,
+                                    sr.elapsed_ms as f64 / 1000.0,
+                                    sr.threads_used
                                 ),
                             );
                             self.trigger_replay_scan(ctx);
                         }
                         Err(e) => {
-                            self.push_toast(ToastTone::Danger, format!("Splice failed: {e}"));
+                            self.push_toast(
+                                ToastTone::Danger,
+                                format!("Splice failed: {e}{queue_note}"),
+                            );
                         }
                     }
+                    self.start_next_queued_splice(ctx);
                 }
                 BgEvent::ReplayRecovered(res) => {
                     match res {
@@ -2686,14 +2702,62 @@ impl MubApp {
         options: SpliceOptions,
         target_query: Option<String>,
     ) {
-        if self.replays.splicing {
-            self.push_toast(ToastTone::Warn, "A replay splice is already running");
+        let already = self
+            .replays
+            .splice_running
+            .iter()
+            .chain(self.replays.splice_queue.iter())
+            .any(|j| j.session.session_id == session.session_id);
+        if already {
+            self.push_toast(
+                ToastTone::Warn,
+                format!("Session '{}' is already in the splice queue", session.session_id),
+            );
             return;
         }
+        let job = replays_view::QueuedSplice {
+            job_id: self.replays.next_splice_job_id,
+            session,
+            options,
+            target_query,
+        };
+        self.replays.next_splice_job_id += 1;
+        if self.replays.splicing {
+            let name = job.options.output_name.clone();
+            self.replays.splice_queue.push_back(job);
+            self.push_toast(
+                ToastTone::Focus,
+                format!(
+                    "Queued '{name}' (#{} in line)",
+                    self.replays.splice_queue.len()
+                ),
+            );
+            return;
+        }
+        self.run_splice_job(ctx, job);
+    }
+
+    fn start_next_queued_splice(&mut self, ctx: &egui::Context) {
+        if self.replays.splicing {
+            return;
+        }
+        if let Some(job) = self.replays.splice_queue.pop_front() {
+            self.run_splice_job(ctx, job);
+        }
+    }
+
+    fn run_splice_job(&mut self, ctx: &egui::Context, job: replays_view::QueuedSplice) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.replays.splicing = true;
         self.replays.splice_progress = None;
         self.replays.splice_cancel = Some(Arc::clone(&cancel));
+        self.replays.splice_running = Some(job.clone());
+        let replays_view::QueuedSplice {
+            session,
+            options,
+            target_query,
+            ..
+        } = job;
 
         let paths = self.paths.clone();
         let profiles = self.profiles.clone();
@@ -2780,6 +2844,25 @@ impl MubApp {
                 }
                 ReplaysAction::CancelSplice => {
                     self.push_toast(ToastTone::Warn, "Cancelling replay splice...");
+                }
+                ReplaysAction::RemoveQueuedSplice(job_id) => {
+                    self.replays.splice_queue.retain(|j| j.job_id != job_id);
+                }
+                ReplaysAction::PrioritizeQueuedSplice(job_id) => {
+                    if let Some(pos) = self
+                        .replays
+                        .splice_queue
+                        .iter()
+                        .position(|j| j.job_id == job_id)
+                        && let Some(job) = self.replays.splice_queue.remove(pos)
+                    {
+                        self.replays.splice_queue.push_front(job);
+                    }
+                }
+                ReplaysAction::ClearSpliceQueue => {
+                    let n = self.replays.splice_queue.len();
+                    self.replays.splice_queue.clear();
+                    self.push_toast(ToastTone::Warn, format!("Cleared {n} queued splice(s)"));
                 }
                 ReplaysAction::RecoverOrphan(orphan) => {
                     let paths = self.paths.clone();

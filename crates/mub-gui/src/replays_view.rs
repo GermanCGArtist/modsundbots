@@ -1,7 +1,7 @@
 //! Flashback Replays Manager & Splicer (`07 REPLAYS`).
 //! Authored by Neon to match ModsUndBots's 4-theme terminal aesthetic.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,11 @@ pub enum ReplaysAction {
         target_query: Option<String>,
     },
     CancelSplice,
+    /// Drop a waiting job from the splice queue by its job id.
+    RemoveQueuedSplice(u64),
+    /// Move a waiting job to the front of the splice queue.
+    PrioritizeQueuedSplice(u64),
+    ClearSpliceQueue,
     RecoverOrphan(OrphanedTempRecording),
     DiscardOrphan(OrphanedTempRecording),
     SendSpliced {
@@ -151,6 +156,26 @@ impl IconLoader {
     }
 }
 
+/// A splice request waiting for the running splice to finish.
+#[derive(Clone)]
+pub struct QueuedSplice {
+    pub job_id: u64,
+    pub session: ReplaySession,
+    pub options: SpliceOptions,
+    pub target_query: Option<String>,
+}
+
+impl QueuedSplice {
+    pub fn clip_count(&self) -> usize {
+        let dropped: HashSet<&str> = self.options.drop_clip_ids.iter().map(|s| s.as_str()).collect();
+        self.session
+            .clips
+            .iter()
+            .filter(|c| !dropped.contains(c.clip_id.as_str()))
+            .count()
+    }
+}
+
 pub struct ReplaysViewState {
     pub scan: ReplayWorkspaceScan,
     pub scanning: bool,
@@ -175,6 +200,11 @@ pub struct ReplaysViewState {
     pub splicing: bool,
     pub splice_progress: Option<SpliceProgress>,
     pub splice_cancel: Option<Arc<AtomicBool>>,
+    /// The job being spliced right now (shown at the top of the queue panel).
+    pub splice_running: Option<QueuedSplice>,
+    /// Jobs waiting to run, in order. Each runs multithreaded once it starts.
+    pub splice_queue: VecDeque<QueuedSplice>,
+    pub next_splice_job_id: u64,
 
     // Modals
     pub show_targets_modal: bool,
@@ -214,6 +244,9 @@ impl ReplaysViewState {
             splicing: false,
             splice_progress: None,
             splice_cancel: None,
+            splice_running: None,
+            splice_queue: VecDeque::new(),
+            next_splice_job_id: 1,
             show_targets_modal: false,
             new_target_name: String::new(),
             new_target_path: String::new(),
@@ -384,6 +417,12 @@ impl ReplaysViewState {
 
         ui.add_space(6.0);
         theme::term_divider(ui, palette);
+
+        // 1b. Splice queue: the running job plus everything waiting behind it
+        if self.splicing || !self.splice_queue.is_empty() {
+            self.ui_splice_queue(ui, palette, &mut actions);
+            ui.add_space(6.0);
+        }
 
         // 2. Main 2-column split
         let total_w = ui.available_width();
@@ -1548,8 +1587,19 @@ impl ReplaysViewState {
                     });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_splice = !included_clips.is_empty() && !self.splicing;
-                    let btn_lbl = format!("▶ SPLICE {} CLIPS", included_clips.len());
+                    let already_listed = self
+                        .splice_running
+                        .iter()
+                        .chain(self.splice_queue.iter())
+                        .any(|j| j.session.session_id == session.session_id);
+                    let can_splice = !included_clips.is_empty() && !already_listed;
+                    let btn_lbl = if already_listed {
+                        "IN SPLICE QUEUE".to_string()
+                    } else if self.splicing {
+                        format!("+ QUEUE {} CLIPS", included_clips.len())
+                    } else {
+                        format!("▶ SPLICE {} CLIPS", included_clips.len())
+                    };
                     if ui
                         .add_enabled_ui(can_splice, |ui| {
                             theme::term_button(ui, palette, &btn_lbl, ButtonTone::Cta)
@@ -1571,6 +1621,7 @@ impl ReplaysViewState {
                             deduplicate_chunks: self.deduplicate_chunks,
                             insert_handoff_markers: self.insert_markers,
                             drop_clip_ids: dropped,
+                            threads: 0,
                         };
                         let target_query = if self.selected_target_key.is_empty() {
                             None
@@ -1636,25 +1687,77 @@ impl ReplaysViewState {
                 });
             });
 
+        });
+    }
+
+    fn ui_splice_queue(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        actions: &mut Vec<ReplaysAction>,
+    ) {
+        theme::term_raised(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SPLICE QUEUE")
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(palette.ink),
+                );
+                let waiting = self.splice_queue.len();
+                theme::term_badge(
+                    ui,
+                    &format!(
+                        "{} running · {waiting} waiting",
+                        usize::from(self.splicing)
+                    ),
+                    palette.focus,
+                    palette.focus_bg,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if waiting > 0
+                        && theme::term_button(ui, palette, "CLEAR QUEUE", ButtonTone::Subtle)
+                            .clicked()
+                    {
+                        actions.push(ReplaysAction::ClearSpliceQueue);
+                    }
+                });
+            });
+
             if self.splicing {
-                ui.add_space(6.0);
-                theme::term_divider(ui, palette);
+                ui.add_space(4.0);
+                let name = self
+                    .splice_running
+                    .as_ref()
+                    .map(|j| j.options.output_name.clone())
+                    .unwrap_or_default();
                 let (frac, msg) = if let Some(prog) = &self.splice_progress {
-                    let f = if prog.total_clips > 0 {
+                    let f = if prog.fraction > 0.0 {
+                        prog.fraction.clamp(0.02, 0.99)
+                    } else if prog.total_clips > 0 {
                         (prog.current_clip as f32 / prog.total_clips as f32).clamp(0.05, 0.99)
                     } else {
-                        0.15
+                        0.05
                     };
                     (f, format!("[{}] {}", prog.phase, prog.message))
                 } else {
-                    (0.08, "Preparing streaming splice...".to_string())
+                    (0.02, "Preparing multithreaded splice...".to_string())
                 };
                 ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("▶ {name}  {:>3.0}%", frac * 100.0))
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(palette.focus),
+                    );
                     ui.label(
                         RichText::new(msg)
                             .monospace()
                             .size(11.0)
-                            .color(palette.focus),
+                            .color(palette.ink_dim),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::term_button(ui, palette, "CANCEL", ButtonTone::Danger).clicked() {
@@ -1666,6 +1769,46 @@ impl ReplaysViewState {
                     });
                 });
                 theme::term_progress_bar(ui, palette, frac, ui.available_width());
+            }
+
+            for (pos, job) in self.splice_queue.iter().enumerate() {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{:>2}. {}  ·  {} clips",
+                            pos + 1,
+                            job.options.output_name,
+                            job.clip_count()
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink),
+                    );
+                    if let Some(t) = &job.target_query {
+                        ui.label(
+                            RichText::new(format!("-> {t}"))
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.ink_muted),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::term_button(ui, palette, "✕", ButtonTone::Subtle)
+                            .on_hover_text("Remove from queue")
+                            .clicked()
+                        {
+                            actions.push(ReplaysAction::RemoveQueuedSplice(job.job_id));
+                        }
+                        if pos > 0
+                            && theme::term_button(ui, palette, "▲ NEXT", ButtonTone::Subtle)
+                                .on_hover_text("Run this one next")
+                                .clicked()
+                        {
+                            actions.push(ReplaysAction::PrioritizeQueuedSplice(job.job_id));
+                        }
+                    });
+                });
             }
         });
     }
