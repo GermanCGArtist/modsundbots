@@ -106,9 +106,20 @@ fn end_to_end() -> Result<()> {
     let dir = st.paths[0].clone();
     fs::create_dir(repo.join("pending"))?;
     assert_eq!(open(&repo)?.snaps.len(), 1);
-    fs::remove_dir(repo.join("pending"))?;
+    fs::write(repo.join("pending/0.pack"), b"unfinished")?;
+    let cancelled = AtomicBool::new(true);
+    let result = backup_with_hooks(
+        &repo, &src, "two".into(), "zstd", &mut st, Some(&cancelled), &mut |_, _| {},
+    );
+    assert_eq!(result.err().unwrap().to_string(), "backup cancelled");
+    assert!(!repo.join("pending").exists());
+    let saved = root.read_dir()?.flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("repo.interrupted-"))
+        .context("missing interrupted backup")?;
+    assert_eq!(fs::read(saved.path().join("0.pack"))?, b"unfinished");
     let zip = root.join("test.zip");
     let mut w = zip::ZipWriter::new(File::create_new(&zip)?);
+    w.add_directory("empty-dir/", zip::write::SimpleFileOptions::default())?;
     b[8197] = 99;
     w.start_file(
         "r.0.0.mca",
@@ -117,6 +128,12 @@ fn end_to_end() -> Result<()> {
     )?;
     w.write_all(&b)?;
     w.finish()?;
+    // Reproduce the exporter’s empty directory with bogus central-directory metadata.
+    let mut bytes = fs::read(&zip)?;
+    let header = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    bytes[header + 16..header + 20].copy_from_slice(&0x30000000u32.to_le_bytes());
+    bytes[header + 24..header + 28].copy_from_slice(&4096u32.to_le_bytes());
+    fs::write(&zip, bytes)?;
     backup(&repo, &zip, "two".into(), "zstd", &mut st)?;
     let count = st.index.len();
     backup(&repo, &zip, "three".into(), "zstd", &mut st)?;
@@ -138,6 +155,9 @@ fn end_to_end() -> Result<()> {
     for s in &st.snaps {
         let out = root.join(&s.id);
         restore(&st, s, &out, false)?;
+        if s.id != "one" {
+            assert!(out.join("empty-dir").is_dir());
+        }
         assert_eq!(
             fs::read(out.join("r.0.0.mca"))?,
             if s.id == "one" { region() } else { b.clone() }

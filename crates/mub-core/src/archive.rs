@@ -2589,7 +2589,7 @@ async fn run_soho_archive_queue(
                     )));
                 }
                 Ok(Err(e)) => {
-                    let msg = e.to_string();
+                    let msg = format!("{e:#}");
                     if msg.contains("cancelled") {
                         was_cancelled = true;
                     } else if msg.contains("duplicate snapshot") {

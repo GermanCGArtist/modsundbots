@@ -169,6 +169,40 @@ fn backup(root: &Path, src: &Path, id: String, mode: &str, st: &mut Store) -> Re
     Ok(())
 }
 
+// Declared before the writers so Windows closes all pack handles before cleanup.
+struct PendingBackup<'a>(&'a Path);
+
+impl Drop for PendingBackup<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
+}
+
+// The caller holds the exclusive repository lock. Preserve interrupted writes
+// outside the repository so readers cannot mistake them for committed snapshots.
+fn start_pending(dir: &Path) -> Result<PendingBackup<'_>> {
+    if dir.try_exists()? {
+        ensure!(
+            dir.symlink_metadata()?.file_type().is_dir(),
+            "expected a staging directory at {}",
+            dir.display()
+        );
+        let root = dir.parent().context("missing Soho root")?.canonicalize()?;
+        let mut name = root.file_name().context("missing Soho repository name")?.to_owned();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        name.push(format!(".interrupted-{stamp}"));
+        let saved = root.with_file_name(name);
+        ensure!(!saved.try_exists()?, "already exists: {}", saved.display());
+        fs::rename(dir, &saved).with_context(|| {
+            format!("moving {} to {}", dir.display(), saved.display())
+        })?;
+    }
+    fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(PendingBackup(dir))
+}
+
 fn backup_with_hooks(
     root: &Path,
     src: &Path,
@@ -209,7 +243,7 @@ fn backup_with_hooks(
     }
     let count = archive.as_ref().map_or(files.len(), |a| a.len());
     let dir = root.join("pending");
-    fs::create_dir(&dir)?;
+    let pending = start_pending(&dir)?;
     let used = usage(root)?;
     let mut s = Snap {
         id,
@@ -231,8 +265,6 @@ fn backup_with_hooks(
     let mut reused = 0;
     for first in (0..count).step_by(32) {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            drop(writers);
-            let _ = fs::remove_dir_all(&dir);
             bail!("backup cancelled");
         }
         let mut batch = vec![];
@@ -247,16 +279,22 @@ fn backup_with_hooks(
                     f.name_raw() == f.name().as_bytes()
                         && !f.encrypted()
                         && !f.is_symlink()
-                        && (!f.is_dir() || f.size() == 0),
-                    "encrypted, linked, malformed directory or non UTF-8 entry"
+                        && (!f.is_dir() || f.size() == 0 || f.compressed_size() == 0),
+                    "encrypted, linked, malformed directory or non UTF-8 entry: {}", f.name()
                 );
-                let mut v = Vec::with_capacity(f.compressed_size() as usize);
-                f.read_to_end(&mut v)?;
-                (
-                    f.name().to_owned(),
-                    v,
-                    Some((f.compression(), f.size(), f.crc32())),
-                )
+                // Some world exporters record filesystem directory sizes and a
+                // dummy CRC despite writing no bytes for the directory.
+                if f.is_dir() && f.compressed_size() == 0 {
+                    (f.name().to_owned(), Vec::new(), None)
+                } else {
+                    let mut v = Vec::with_capacity(f.compressed_size() as usize);
+                    f.read_to_end(&mut v)?;
+                    (
+                        f.name().to_owned(),
+                        v,
+                        Some((f.compression(), f.size(), f.crc32())),
+                    )
+                }
             } else {
                 let n = files.get(i).context("missing input")?.clone();
                 let b = if n.ends_with('/') {
@@ -337,7 +375,8 @@ fn backup_with_hooks(
         }
     }
     let path = root.join(hex(hash(&b)));
-    fs::rename(&dir, &path)?;
+    fs::rename(&dir, &path).with_context(|| format!("committing {}", path.display()))?;
+    std::mem::forget(pending);
     let world_bytes = s.files.iter().map(|e| e.size).sum::<u64>();
     let new_bytes = lens[..8].iter().sum::<u64>();
     let total_repo_bytes = usage(root)?;
