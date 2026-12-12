@@ -1,0 +1,148 @@
+// The index is disposable. Each row is hash + generation + Loc, all little endian.
+// Slots are one-based row numbers, zero denotes an empty slot.
+const ROW: usize = 53;
+const MAP_NAME: &str = "restore.soho-map1";
+struct MappedIndex {
+    bytes: memmap2::Mmap,
+    offset: usize,
+    slots: usize,
+}
+fn le32(b: &[u8]) -> usize {
+    u32::from_le_bytes(b[..4].try_into().unwrap()) as usize
+}
+fn bucket(key: &H, n: usize) -> usize {
+    le32(key) % n
+}
+fn generations(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for d in root.read_dir()? {
+        let p = d?.path();
+        if p.is_dir() && !p.ends_with("pending") {
+            dirs.push(p)
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+fn compile_map(root: &Path) -> Result<()> {
+    let dirs = generations(root)?;
+    let mut count = 0usize;
+    for dir in &dirs {
+        count += lookup_file(dir).metadata()?.len() as usize / 49;
+    }
+    ensure!(
+        count < u32::MAX as usize && dirs.len() < u32::MAX as usize,
+        "index too large"
+    );
+    let slots = (count * 3 / 2 + 1).max(8);
+    space(root, (count * ROW + slots * 4) as u64)?;
+    let mut table = vec![0u32; slots];
+    let mut rows = Vec::with_capacity(count * ROW);
+    let mut names = vec![];
+    for (p, dir) in dirs.iter().enumerate() {
+        let (id, entries): (String, Vec<(H, Loc)>) = bincode::deserialize(&read_lookup(dir)?)?;
+        names.push((dir.file_name().unwrap().to_string_lossy().to_string(), id));
+        for (h, l) in entries {
+            let mut j = bucket(&h, slots);
+            while table[j] != 0 {
+                j = (j + 1) % slots;
+            }
+            table[j] = (rows.len() / ROW + 1) as u32;
+            rows.extend(h);
+            rows.extend((p as u32).to_le_bytes());
+            rows.push(l.shard);
+            rows.extend(l.off.to_le_bytes());
+            rows.extend(l.len.to_le_bytes());
+            rows.extend(l.orig.to_le_bytes());
+        }
+    }
+    let mut header = bincode::serialize(&(names, slots))?;
+    header.reserve(4 * slots);
+    for v in table {
+        header.extend(v.to_le_bytes())
+    }
+    let mut digest = blake3::Hasher::new();
+    digest.update(&header).update(&rows);
+    let tmp = root.join(format!("{MAP_NAME}.{}.tmp", std::process::id()));
+    let mut f = File::create_new(&tmp)?;
+    f.write_all(&header)?;
+    f.write_all(&rows)?;
+    f.write_all(digest.finalize().as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, root.join(MAP_NAME))?;
+    let _ = (header.len(), rows.len());
+    Ok(())
+}
+fn mapped_open(root: &Path, id: &str) -> Result<Store> {
+    let f = File::open(root.join(MAP_NAME))?;
+    // The exclusive repo lock prevents replacement by other Soho commands.
+    let bytes = unsafe { memmap2::Mmap::map(&f)? };
+    let n = bytes.len().checked_sub(32).context("short index")?;
+    ensure!(hash(&bytes[..n]) == bytes[n..], "bad index checksum");
+    let mut cursor = std::io::Cursor::new(&bytes[..n]);
+    let (names, slots): (Vec<(String, String)>, usize) = bincode::deserialize_from(&mut cursor)?;
+    let paths = generations(root)?;
+    ensure!(
+        names.len() == paths.len()
+            && names
+                .iter()
+                .zip(&paths)
+                .all(|((name, _), p)| p.ends_with(name)),
+        "stale index"
+    );
+    let offset = cursor.position() as usize;
+    ensure!(
+        slots > 0 && slots <= (n - offset) / 4 && (n - offset - slots * 4).is_multiple_of(ROW),
+        "bad table"
+    );
+    let p = names
+        .iter()
+        .position(|(_, s)| s == id)
+        .context("missing snapshot")?;
+    let (mut s, _) = meta(&paths[p])?;
+    ensure!(s.id == id, "wrong snapshot");
+    s.new = vec![];
+    Ok(Store {
+        paths,
+        snaps: vec![s],
+        mapped: Some(MappedIndex {
+            bytes,
+            offset,
+            slots,
+        }),
+        ..Store::default()
+    })
+}
+impl Store {
+    fn locate(&self, h: &H) -> Result<(usize, Loc)> {
+        let Some(m) = &self.mapped else {
+            return self.index.get(h).copied().context("missing object");
+        };
+        let b = &m.bytes[m.offset..m.bytes.len() - 32];
+        let mut j = bucket(h, m.slots);
+        for _ in 0..m.slots {
+            let row = le32(&b[j * 4..]);
+            if row == 0 {
+                break;
+            }
+            let i = m.slots * 4 + (row - 1) * ROW;
+            let r = b.get(i..i + ROW).context("bad index row")?;
+            if &r[..32] == h {
+                let p = le32(&r[32..]);
+                ensure!(p < self.paths.len(), "invalid generation");
+                return Ok((
+                    p,
+                    Loc {
+                        shard: r[36],
+                        off: u64::from_le_bytes(r[37..45].try_into()?),
+                        len: le32(&r[45..]) as u32,
+                        orig: le32(&r[49..]) as u32,
+                    },
+                ));
+            }
+            j = (j + 1) % m.slots;
+        }
+        bail!("missing object")
+    }
+}

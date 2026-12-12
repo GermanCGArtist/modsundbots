@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, Margin, RichText};
 use mub_core::{
-    AppPaths, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
-    ArchiveRepoStore, ArchiveSnapshot, ImportedResticInfo, ProfileStore, RebuildScope,
-    RebuildTarget, RepoSource, ToolHealth, check_repo, check_tool_health, connect_google_drive,
-    import_existing_restic_repo, init_local_repo, install_rclone_tool, install_restic_tool,
-    list_snapshots, measure_local_repo_bytes, open_in_file_manager, rebuild_snapshots,
+    AppPaths, ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem,
+    ArchiveRepoConfig, ArchiveRepoStore, ArchiveSnapshot, ImportedResticInfo, ProfileStore,
+    RebuildScope, RebuildTarget, RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport,
+    ToolHealth, check_repo, check_tool_health, connect_google_drive,
+    import_existing_restic_repo, import_existing_soho_repo, index_soho_repo, init_local_repo,
+    init_local_soho_repo, install_rclone_tool, install_restic_tool, list_snapshots,
+    measure_local_repo_bytes, open_in_file_manager, rebuild_snapshots, repair_soho_repo,
     run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
 };
 use tokio::sync::mpsc;
@@ -26,6 +28,7 @@ pub enum ArchiveSubTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImportModalTab {
+    FromSohoRepo,
     FromResticRepo,
     FromWorldFolder,
 }
@@ -45,6 +48,7 @@ enum FolderPickTarget {
     NewRepoStagingDir,
     ImportResticLocalPath,
     ImportResticPairLocalPath,
+    ImportSohoLocalPath,
     ImportWorldFolder,
     ImportWorldRepoPath,
     RebuildDestFolder,
@@ -90,6 +94,8 @@ enum ArchiveBgEvent {
         source_summary: String,
     },
     CheckFinished(Result<String, String>),
+    SohoIndexFinished(Result<SohoIndexReport, String>),
+    SohoRepairFinished(Result<SohoVerifyReport, String>),
     FolderPicked {
         target: FolderPickTarget,
         path: PathBuf,
@@ -151,6 +157,9 @@ pub struct ArchiveViewState {
     // Modals: New/Edit Repo, Import Existing, Connect GDrive
     show_new_repo_modal: bool,
     editing_repo_id: Option<String>,
+    form_engine: ArchiveEngine,
+    form_soho_mode: SohoBackupMode,
+    form_soho_auto_index: bool,
     form_name: String,
     form_project_tag: String,
     form_local_path: String,
@@ -168,6 +177,11 @@ pub struct ArchiveViewState {
     imp_restic_target: String,
     imp_restic_password: String,
     imp_restic_pair: String,
+    imp_soho_path: String,
+    imp_soho_mode: SohoBackupMode,
+    imp_soho_rclone: String,
+    imp_world_engine: ArchiveEngine,
+    imp_world_soho_mode: SohoBackupMode,
     imp_world_folder: String,
     imp_world_repo_name: String,
     imp_world_repo_path: String,
@@ -235,6 +249,9 @@ impl ArchiveViewState {
             last_rebuild_outputs: Vec::new(),
             show_new_repo_modal: false,
             editing_repo_id: None,
+            form_engine: ArchiveEngine::Soho,
+            form_soho_mode: SohoBackupMode::Zstd,
+            form_soho_auto_index: true,
             form_name: String::new(),
             form_project_tag: String::new(),
             form_local_path: String::new(),
@@ -246,11 +263,16 @@ impl ArchiveViewState {
             form_source_folder: String::new(),
             show_password: false,
             show_import_modal: false,
-            import_modal_tab: ImportModalTab::FromResticRepo,
+            import_modal_tab: ImportModalTab::FromSohoRepo,
             imp_restic_is_remote: false,
             imp_restic_target: String::new(),
             imp_restic_password: String::new(),
             imp_restic_pair: String::new(),
+            imp_soho_path: String::new(),
+            imp_soho_mode: SohoBackupMode::Zstd,
+            imp_soho_rclone: String::new(),
+            imp_world_engine: ArchiveEngine::Soho,
+            imp_world_soho_mode: SohoBackupMode::Zstd,
             imp_world_folder: String::new(),
             imp_world_repo_name: String::new(),
             imp_world_repo_path: String::new(),
@@ -681,7 +703,45 @@ impl ArchiveViewState {
                             ));
                         }
                         Err(e) => {
-                            self.push_log(format!("restic check FAILED: {e}"));
+                            self.push_log(format!("verify/check FAILED: {e}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, e));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SohoIndexFinished(res) => {
+                    self.job_running = false;
+                    self.restic_active = None;
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match res {
+                        Ok(report) => {
+                            let msg = format!(
+                                "Soho index built: {} generation(s), mapped={}",
+                                report.generations, report.has_mapped_index
+                            );
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                        }
+                        Err(e) => {
+                            self.push_log(format!("Soho index FAILED: {e}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, e));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SohoRepairFinished(res) => {
+                    self.job_running = false;
+                    self.restic_active = None;
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match res {
+                        Ok(report) => {
+                            let msg = format!(
+                                "Soho repair finished: {} generation(s) checked, {} repaired",
+                                report.generations_checked, report.repaired_generations
+                            );
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                        }
+                        Err(e) => {
+                            self.push_log(format!("Soho repair FAILED: {e}"));
                             actions.push(ArchiveAction::Toast(ToastTone::Danger, e));
                         }
                     }
@@ -698,6 +758,7 @@ impl ArchiveViewState {
                         FolderPickTarget::NewRepoStagingDir => self.form_staging_dir = s,
                         FolderPickTarget::ImportResticLocalPath => self.imp_restic_target = s,
                         FolderPickTarget::ImportResticPairLocalPath => self.imp_restic_pair = s,
+                        FolderPickTarget::ImportSohoLocalPath => self.imp_soho_path = s,
                         FolderPickTarget::ImportWorldFolder => {
                             self.imp_world_folder = s;
                             if self.imp_world_repo_name.trim().is_empty()
@@ -739,7 +800,14 @@ impl ArchiveViewState {
                             self.job_label = format!("[{index}/{total}] {message}");
                             self.restic_active =
                                 Some((format!("RESTIC {label}"), 0.0, "Scanning files...".into()));
-                        } else if message.starts_with("Restoring") {
+                        } else if message.starts_with("Soho backing up") {
+                            self.unzip_active.remove(&label);
+                            self.job_label = format!("[{index}/{total}] {message}");
+                            self.restic_active =
+                                Some((format!("SOHO {label}"), 0.0, message.clone()));
+                        } else if message.starts_with("Restoring")
+                            || message.starts_with("Soho restoring")
+                        {
                             self.job_done_items = self.job_done_items.max(index.saturating_sub(1));
                             self.job_label = format!("[{index}/{total}] {message}");
                             self.restic_active = Some((
@@ -1089,6 +1157,7 @@ impl ArchiveViewState {
                         .color(palette.ink),
                 );
                 ui.add_space(6.0);
+                theme::term_badge(ui, "SOHO", palette.on_focus, palette.bot);
                 if let Some(ref rv) = self.tool_health.restic_version {
                     let short = rv.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
                     theme::term_badge(ui, &short.to_uppercase(), palette.on_focus, palette.mr);
@@ -1220,6 +1289,19 @@ impl ArchiveViewState {
                         });
 
                     if let Some(repo) = self.active_repo().cloned() {
+                        let engine_badge = match repo.engine {
+                            ArchiveEngine::Soho => {
+                                format!("SOHO · {}", repo.soho_mode.as_str().to_uppercase())
+                            }
+                            ArchiveEngine::Restic => "RESTIC".to_string(),
+                        };
+                        theme::term_badge_bordered(
+                            ui,
+                            &engine_badge,
+                            palette.bot,
+                            palette.bg,
+                            palette.bot,
+                        );
                         if let Some((bytes, files)) = self.local_repo_stats {
                             theme::term_badge_bordered(
                                 ui,
@@ -1260,14 +1342,19 @@ impl ArchiveViewState {
                             self.job_done_items = 0;
                             self.job_total_items = 0;
                             self.job_progress = 0.35;
-                            self.job_label = "Running restic check...".into();
+                            let check_lbl = if repo.engine == ArchiveEngine::Soho {
+                                "Running Soho verify..."
+                            } else {
+                                "Running restic check..."
+                            };
+                            self.job_label = check_lbl.into();
                             self.unzip_active.clear();
                             self.restic_active = Some((
                                 "VERIFY".into(),
                                 0.5,
                                 "Checking repository pack integrity...".into(),
                             ));
-                            self.push_log("Running restic check...");
+                            self.push_log(check_lbl);
                             let src = self.snapshot_source;
                             let tools_dir = paths.tools_dir();
                             let tx = self.tx.clone();
@@ -1280,6 +1367,66 @@ impl ArchiveViewState {
                                 let _ = tx.send(ArchiveBgEvent::CheckFinished(res));
                                 ctx_c.request_repaint();
                             });
+                        }
+                        if repo.engine == ArchiveEngine::Soho {
+                            if theme::term_button(ui, palette, "INDEX", ButtonTone::Secondary)
+                                .on_hover_text("Build memory-mapped restore index for faster restores")
+                                .clicked()
+                                && !self.job_running
+                            {
+                                self.job_running = true;
+                                self.job_paused = false;
+                                self.job_done_items = 0;
+                                self.job_total_items = 0;
+                                self.job_progress = 0.5;
+                                self.job_label = "Building Soho restore index...".into();
+                                self.unzip_active.clear();
+                                self.restic_active = Some((
+                                    "INDEX".into(),
+                                    0.5,
+                                    "Building Soho restore index...".into(),
+                                ));
+                                self.push_log("Building Soho restore index...");
+                                let tx = self.tx.clone();
+                                let ctx_c = ctx.clone();
+                                let r = repo.clone();
+                                rt.spawn(async move {
+                                    let res = index_soho_repo(&r)
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(ArchiveBgEvent::SohoIndexFinished(res));
+                                    ctx_c.request_repaint();
+                                });
+                            }
+                            if theme::term_button(ui, palette, "REPAIR", ButtonTone::Warn)
+                                .on_hover_text("Verify and repair single-pack or single-manifest corruption")
+                                .clicked()
+                                && !self.job_running
+                            {
+                                self.job_running = true;
+                                self.job_paused = false;
+                                self.job_done_items = 0;
+                                self.job_total_items = 0;
+                                self.job_progress = 0.5;
+                                self.job_label = "Repairing Soho repository...".into();
+                                self.unzip_active.clear();
+                                self.restic_active = Some((
+                                    "REPAIR".into(),
+                                    0.5,
+                                    "Verifying and repairing Soho packs...".into(),
+                                ));
+                                self.push_log("Running Soho repair...");
+                                let tx = self.tx.clone();
+                                let ctx_c = ctx.clone();
+                                let r = repo.clone();
+                                rt.spawn(async move {
+                                    let res = repair_soho_repo(&r)
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(ArchiveBgEvent::SohoRepairFinished(res));
+                                    ctx_c.request_repaint();
+                                });
+                            }
                         }
                         if repo.has_local()
                             && repo.has_remote()
@@ -2465,11 +2612,14 @@ impl ArchiveViewState {
 
     fn open_new_repo_modal(&mut self, paths: &AppPaths) {
         self.editing_repo_id = None;
+        self.form_engine = ArchiveEngine::Soho;
+        self.form_soho_mode = SohoBackupMode::Zstd;
+        self.form_soho_auto_index = true;
         self.form_name.clear();
         self.form_project_tag.clear();
         self.form_local_path = paths
             .root
-            .join("restic_repos")
+            .join("soho_repos")
             .join("my_world")
             .display()
             .to_string();
@@ -2486,6 +2636,9 @@ impl ArchiveViewState {
 
     fn open_edit_repo_modal(&mut self, repo: &ArchiveRepoConfig) {
         self.editing_repo_id = Some(repo.id.clone());
+        self.form_engine = repo.engine;
+        self.form_soho_mode = repo.soho_mode;
+        self.form_soho_auto_index = repo.soho_auto_index;
         self.form_name = repo.name.clone();
         self.form_project_tag = repo.project_tag.clone();
         self.form_local_path = repo
@@ -2587,6 +2740,42 @@ impl ArchiveViewState {
             .show(ctx, |ui| {
                 ui.set_width(490.0);
 
+                if self.editing_repo_id.is_none() {
+                    ui.label(
+                        RichText::new("BACKEND ENGINE")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    let prev_engine = self.form_engine;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.form_engine,
+                            ArchiveEngine::Soho,
+                            "Soho (Recommended · chunk-aware, fast, unencrypted)",
+                        );
+                        ui.radio_value(
+                            &mut self.form_engine,
+                            ArchiveEngine::Restic,
+                            "Restic (encrypted)",
+                        );
+                    });
+                    if self.form_engine != prev_engine {
+                        if self.form_engine == ArchiveEngine::Soho
+                            && self.form_local_path.contains("restic_repos")
+                        {
+                            self.form_local_path =
+                                self.form_local_path.replace("restic_repos", "soho_repos");
+                        } else if self.form_engine == ArchiveEngine::Restic
+                            && self.form_local_path.contains("soho_repos")
+                        {
+                            self.form_local_path =
+                                self.form_local_path.replace("soho_repos", "restic_repos");
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+
                 ui.label(RichText::new("NAME").monospace().size(11.0).color(palette.ink_muted));
                 ui.add_sized([480.0, 24.0], egui::TextEdit::singleline(&mut self.form_name));
 
@@ -2601,8 +2790,13 @@ impl ArchiveViewState {
                     egui::TextEdit::singleline(&mut self.form_project_tag),
                 );
 
+                let local_lbl = if self.form_engine == ArchiveEngine::Soho {
+                    "LOCAL SOHO REPO PATH"
+                } else {
+                    "LOCAL RESTIC REPO PATH"
+                };
                 ui.label(
-                    RichText::new("LOCAL RESTIC REPO PATH")
+                    RichText::new(local_lbl)
                         .monospace()
                         .size(11.0)
                         .color(palette.ink_muted),
@@ -2619,16 +2813,47 @@ impl ArchiveViewState {
                     }
                 });
 
-                let pw_matches = Self::render_password_pair(
-                    ui,
-                    palette,
-                    "RESTIC PASSWORD (required by Restic)",
-                    "CONFIRM PASSWORD (type twice)",
-                    &mut self.form_password,
-                    &mut self.form_password_confirm,
-                    &mut self.show_password,
-                    480.0,
-                );
+                let pw_matches = if self.form_engine == ArchiveEngine::Restic {
+                    Self::render_password_pair(
+                        ui,
+                        palette,
+                        "RESTIC PASSWORD (required by Restic)",
+                        "CONFIRM PASSWORD (type twice)",
+                        &mut self.form_password,
+                        &mut self.form_password_confirm,
+                        &mut self.show_password,
+                        480.0,
+                    )
+                } else {
+                    ui.label(
+                        RichText::new("SOHO STORAGE MODE")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.form_soho_mode,
+                            SohoBackupMode::Zstd,
+                            "Chunk + Zstd",
+                        );
+                        ui.radio_value(
+                            &mut self.form_soho_mode,
+                            SohoBackupMode::Chunk,
+                            "Raw Chunks",
+                        );
+                        ui.radio_value(
+                            &mut self.form_soho_mode,
+                            SohoBackupMode::Whole,
+                            "Whole File",
+                        );
+                    });
+                    ui.checkbox(
+                        &mut self.form_soho_auto_index,
+                        "Auto-build restore index after backups (faster restores)",
+                    );
+                    true
+                };
 
                 ui.label(
                     RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional)")
@@ -2664,44 +2889,46 @@ impl ArchiveViewState {
                     }
                 });
 
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("MIN FREE GB")
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.ink_muted),
-                        );
-                        ui.add_sized(
-                            [105.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.form_min_free_gb),
-                        );
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("CUSTOM STAGING DIR (optional)")
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.ink_muted),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [290.0, 24.0],
-                                egui::TextEdit::singleline(&mut self.form_staging_dir),
+                if self.form_engine == ArchiveEngine::Restic {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("MIN FREE GB")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_muted),
                             );
-                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
-                                .clicked()
-                            {
-                                self.spawn_pick_folder(
-                                    rt,
-                                    ctx,
-                                    FolderPickTarget::NewRepoStagingDir,
-                                    &self.form_staging_dir,
+                            ui.add_sized(
+                                [105.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.form_min_free_gb),
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("CUSTOM STAGING DIR (optional)")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_muted),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [290.0, 24.0],
+                                    egui::TextEdit::singleline(&mut self.form_staging_dir),
                                 );
-                            }
+                                if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                    .clicked()
+                                {
+                                    self.spawn_pick_folder(
+                                        rt,
+                                        ctx,
+                                        FolderPickTarget::NewRepoStagingDir,
+                                        &self.form_staging_dir,
+                                    );
+                                }
+                            });
                         });
                     });
-                });
+                }
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -2718,10 +2945,20 @@ impl ArchiveViewState {
                     {
                         let name = self.form_name.trim().to_string();
                         let pass = self.form_password.clone();
-                        if name.is_empty() || !pw_matches {
+                        let is_soho = self.form_engine == ArchiveEngine::Soho;
+                        if name.is_empty() || (!is_soho && !pw_matches) {
                             actions.push(ArchiveAction::Toast(
                                 ToastTone::Warn,
-                                "Name is required and both password fields must match.".into(),
+                                if is_soho {
+                                    "Repository name is required.".into()
+                                } else {
+                                    "Name is required and both password fields must match.".into()
+                                },
+                            ));
+                        } else if is_soho && self.form_local_path.trim().is_empty() {
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Warn,
+                                "Soho repositories require a local repository path.".into(),
                             ));
                         } else {
                             let tag = if self.form_project_tag.trim().is_empty() {
@@ -2754,6 +2991,18 @@ impl ArchiveViewState {
                                 c.local_repo_path = local_opt.clone();
                                 c.password = pass.clone();
                                 c.rclone_remote = remote_opt;
+                                c.soho_mode = self.form_soho_mode;
+                                c.soho_auto_index = self.form_soho_auto_index;
+                                c
+                            } else if is_soho {
+                                let mut c = ArchiveRepoConfig::new_soho(
+                                    name,
+                                    tag,
+                                    local_opt.clone(),
+                                    self.form_soho_mode,
+                                    remote_opt,
+                                );
+                                c.soho_auto_index = self.form_soho_auto_index;
                                 c
                             } else {
                                 ArchiveRepoConfig::new(
@@ -2787,12 +3036,24 @@ impl ArchiveViewState {
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
                             rt.spawn(async move {
-                                if let Some(ref lp) = local_opt
-                                    && let Err(e) = init_local_repo(&tools_dir, lp, &pass).await
-                                {
-                                    let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
-                                    ctx_c.request_repaint();
-                                    return;
+                                if let Some(ref lp) = local_opt {
+                                    let init_res = if is_soho {
+                                        let lp_c = lp.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            init_local_soho_repo(&lp_c)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Err(mub_core::MubError::Launch(e.to_string()))
+                                        })
+                                    } else {
+                                        init_local_repo(&tools_dir, lp, &pass).await
+                                    };
+                                    if let Err(e) = init_res {
+                                        let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                        ctx_c.request_repaint();
+                                        return;
+                                    }
                                 }
                                 let _ = tx.send(ArchiveBgEvent::RepoCreated(cfg));
                                 ctx_c.request_repaint();
@@ -2823,6 +3084,17 @@ impl ArchiveViewState {
                     if theme::term_tab(
                         ui,
                         palette,
+                        "FROM SOHO REPO",
+                        self.import_modal_tab == ImportModalTab::FromSohoRepo,
+                    )
+                    .clicked()
+                    {
+                        self.import_modal_tab = ImportModalTab::FromSohoRepo;
+                    }
+                    ui.add_space(12.0);
+                    if theme::term_tab(
+                        ui,
+                        palette,
                         "FROM RESTIC REPO (LOCAL / GDRIVE)",
                         self.import_modal_tab == ImportModalTab::FromResticRepo,
                     )
@@ -2846,6 +3118,137 @@ impl ArchiveViewState {
                 ui.add_space(4.0);
 
                 match self.import_modal_tab {
+                    ImportModalTab::FromSohoRepo => {
+                        ui.label(
+                            RichText::new("LOCAL SOHO REPOSITORY FOLDER (contains SOHO marker):")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [440.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.imp_soho_path)
+                                    .hint_text(r"D:\mc_world_archive\soho_repo"),
+                            );
+                            if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.spawn_pick_folder(
+                                    rt,
+                                    ctx,
+                                    FolderPickTarget::ImportSohoLocalPath,
+                                    &self.imp_soho_path,
+                                );
+                            }
+                        });
+
+                        ui.label(
+                            RichText::new("SOHO STORAGE MODE (for new snapshots):")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.imp_soho_mode,
+                                SohoBackupMode::Zstd,
+                                "Chunk + Zstd",
+                            );
+                            ui.radio_value(
+                                &mut self.imp_soho_mode,
+                                SohoBackupMode::Chunk,
+                                "Raw Chunks",
+                            );
+                            ui.radio_value(
+                                &mut self.imp_soho_mode,
+                                SohoBackupMode::Whole,
+                                "Whole File",
+                            );
+                        });
+
+                        ui.label(
+                            RichText::new("OPTIONAL GOOGLE DRIVE REMOTE (for syncing):")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_sized(
+                            [520.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.imp_soho_rclone)
+                                .hint_text("gdrive:Minecraft/MyWorld/soho_repo"),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.show_import_modal = false;
+                            }
+                            let lbl = if self.modal_busy {
+                                "VALIDATING..."
+                            } else {
+                                "VALIDATE & IMPORT"
+                            };
+                            if theme::term_button(ui, palette, lbl, ButtonTone::Cta).clicked()
+                                && !self.modal_busy
+                            {
+                                let path_str =
+                                    self.imp_soho_path.trim().trim_matches('"').to_string();
+                                let rclone_opt = {
+                                    let t = self.imp_soho_rclone.trim();
+                                    if t.is_empty() {
+                                        None
+                                    } else {
+                                        Some(t.to_string())
+                                    }
+                                };
+                                let mode = self.imp_soho_mode;
+                                if path_str.is_empty() {
+                                    actions.push(ArchiveAction::Toast(
+                                        ToastTone::Warn,
+                                        "Soho repository folder path is required.".into(),
+                                    ));
+                                } else {
+                                    self.modal_busy = true;
+                                    let tx = self.tx.clone();
+                                    let ctx_c = ctx.clone();
+                                    rt.spawn(async move {
+                                        let p = PathBuf::from(&path_str);
+                                        let res = tokio::task::spawn_blocking(move || {
+                                            import_existing_soho_repo(&p)
+                                        })
+                                        .await;
+                                        match res {
+                                            Ok(Ok(info)) => {
+                                                let mut cfg = ArchiveRepoConfig::new_soho(
+                                                    info.suggested_name.clone(),
+                                                    info.suggested_project_tag.clone(),
+                                                    Some(PathBuf::from(&path_str)),
+                                                    mode,
+                                                    rclone_opt,
+                                                );
+                                                if cfg.rclone_remote.is_none() {
+                                                    cfg.upload_after_archive = false;
+                                                }
+                                                let _ = tx.send(ArchiveBgEvent::RepoCreated(cfg));
+                                            }
+                                            Ok(Err(e)) => {
+                                                let _ =
+                                                    tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                            }
+                                            Err(e) => {
+                                                let _ =
+                                                    tx.send(ArchiveBgEvent::OpError(e.to_string()));
+                                            }
+                                        }
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            }
+                        });
+                    }
                     ImportModalTab::FromResticRepo => {
                         ui.horizontal(|ui| {
                             ui.radio_value(
@@ -3023,6 +3426,26 @@ impl ArchiveViewState {
                     }
                     ImportModalTab::FromWorldFolder => {
                         ui.label(
+                            RichText::new("BACKEND ENGINE:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.imp_world_engine,
+                                ArchiveEngine::Soho,
+                                "Soho (Recommended · fast, unencrypted)",
+                            );
+                            ui.radio_value(
+                                &mut self.imp_world_engine,
+                                ArchiveEngine::Restic,
+                                "Restic (encrypted)",
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        ui.label(
                             RichText::new("EXISTING WORLD ARCHIVE FOLDER (read-only source):")
                                 .monospace()
                                 .size(11.0)
@@ -3058,17 +3481,27 @@ impl ArchiveViewState {
                                 .hint_text("bestes_projekt_1_18"),
                         );
 
+                        let repo_path_lbl = if self.imp_world_engine == ArchiveEngine::Soho {
+                            "LOCAL SOHO REPO PATH (created or attached):"
+                        } else {
+                            "LOCAL RESTIC REPO PATH (created or attached):"
+                        };
                         ui.label(
-                            RichText::new("LOCAL RESTIC REPO PATH (created or attached):")
+                            RichText::new(repo_path_lbl)
                                 .monospace()
                                 .size(11.0)
                                 .color(palette.ink_muted),
                         );
                         ui.horizontal(|ui| {
+                            let hint = if self.imp_world_engine == ArchiveEngine::Soho {
+                                r"D:\mc_world_archive\bestes_projekt_1_18\soho_repo"
+                            } else {
+                                r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"
+                            };
                             ui.add_sized(
                                 [440.0, 24.0],
                                 egui::TextEdit::singleline(&mut self.imp_world_repo_path)
-                                    .hint_text(r"D:\mc_world_archive\bestes_projekt_1_18\restic_repo"),
+                                    .hint_text(hint),
                             );
                             if theme::term_button(ui, palette, "BROWSE", ButtonTone::Secondary)
                                 .clicked()
@@ -3082,16 +3515,43 @@ impl ArchiveViewState {
                             }
                         });
 
-                        let pw_matches = Self::render_password_pair(
-                            ui,
-                            palette,
-                            "RESTIC PASSWORD (required by Restic):",
-                            "CONFIRM PASSWORD (type twice):",
-                            &mut self.imp_world_password,
-                            &mut self.imp_world_password_confirm,
-                            &mut self.show_password,
-                            520.0,
-                        );
+                        let pw_matches = if self.imp_world_engine == ArchiveEngine::Restic {
+                            Self::render_password_pair(
+                                ui,
+                                palette,
+                                "RESTIC PASSWORD (required by Restic):",
+                                "CONFIRM PASSWORD (type twice):",
+                                &mut self.imp_world_password,
+                                &mut self.imp_world_password_confirm,
+                                &mut self.show_password,
+                                520.0,
+                            )
+                        } else {
+                            ui.label(
+                                RichText::new("SOHO STORAGE MODE:")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_muted),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.radio_value(
+                                    &mut self.imp_world_soho_mode,
+                                    SohoBackupMode::Zstd,
+                                    "Chunk + Zstd",
+                                );
+                                ui.radio_value(
+                                    &mut self.imp_world_soho_mode,
+                                    SohoBackupMode::Chunk,
+                                    "Raw Chunks",
+                                );
+                                ui.radio_value(
+                                    &mut self.imp_world_soho_mode,
+                                    SohoBackupMode::Whole,
+                                    "Whole File",
+                                );
+                            });
+                            true
+                        };
 
                         ui.label(
                             RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional):")
@@ -3125,11 +3585,16 @@ impl ArchiveViewState {
                                     self.imp_world_folder.trim().trim_matches('"'),
                                 );
                                 let pass = self.imp_world_password.clone();
-                                if !wf.is_dir() || !pw_matches {
+                                let is_soho = self.imp_world_engine == ArchiveEngine::Soho;
+                                if !wf.is_dir() || (!is_soho && !pw_matches) {
                                     actions.push(ArchiveAction::Toast(
                                         ToastTone::Warn,
-                                        "Valid world folder and matching passwords are required."
-                                            .into(),
+                                        if is_soho {
+                                            "A valid world folder is required.".into()
+                                        } else {
+                                            "Valid world folder and matching passwords are required."
+                                                .into()
+                                        },
                                     ));
                                 } else {
                                     let derived_name = if self.imp_world_repo_name.trim().is_empty()
@@ -3143,7 +3608,12 @@ impl ArchiveViewState {
                                         self.imp_world_repo_name.trim().to_string()
                                     };
                                     let repo_path = if self.imp_world_repo_path.trim().is_empty() {
-                                        paths.root.join("restic_repos").join(&derived_name)
+                                        let dir_name = if is_soho {
+                                            "soho_repos"
+                                        } else {
+                                            "restic_repos"
+                                        };
+                                        paths.root.join(dir_name).join(&derived_name)
                                     } else {
                                         PathBuf::from(
                                             self.imp_world_repo_path.trim().trim_matches('"'),
@@ -3157,13 +3627,23 @@ impl ArchiveViewState {
                                             Some(t.to_string())
                                         }
                                     };
-                                    let mut cfg = ArchiveRepoConfig::new(
-                                        derived_name.clone(),
-                                        derived_name,
-                                        Some(repo_path.clone()),
-                                        pass.clone(),
-                                        rclone_opt,
-                                    );
+                                    let mut cfg = if is_soho {
+                                        ArchiveRepoConfig::new_soho(
+                                            derived_name.clone(),
+                                            derived_name,
+                                            Some(repo_path.clone()),
+                                            self.imp_world_soho_mode,
+                                            rclone_opt,
+                                        )
+                                    } else {
+                                        ArchiveRepoConfig::new(
+                                            derived_name.clone(),
+                                            derived_name,
+                                            Some(repo_path.clone()),
+                                            pass.clone(),
+                                            rclone_opt,
+                                        )
+                                    };
                                     cfg.source_world_folder = Some(wf.clone());
                                     if cfg.rclone_remote.is_none() {
                                         cfg.upload_after_archive = false;
@@ -3174,9 +3654,19 @@ impl ArchiveViewState {
                                     let tx = self.tx.clone();
                                     let ctx_c = ctx.clone();
                                     rt.spawn(async move {
-                                        if let Err(e) =
+                                        let init_res = if is_soho {
+                                            let rp = repo_path.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                init_local_soho_repo(&rp)
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                Err(mub_core::MubError::Launch(e.to_string()))
+                                            })
+                                        } else {
                                             init_local_repo(&tools_dir, &repo_path, &pass).await
-                                        {
+                                        };
+                                        if let Err(e) = init_res {
                                             let _ = tx.send(ArchiveBgEvent::OpError(e.to_string()));
                                         } else {
                                             let _ = tx.send(ArchiveBgEvent::WorldFolderImported {

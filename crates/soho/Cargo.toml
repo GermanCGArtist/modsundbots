@@ -1,0 +1,23 @@
+[package]
+name = "soho"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lossless, chunk-aware Minecraft Java world backups"
+
+[dependencies]
+anyhow.workspace = true
+bincode = "1"
+blake3 = "1"
+crc32fast = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
+fs2 = "0.4"
+memmap2 = "0.9"
+rayon = "1"
+serde.workspace = true
+walkdir = "2"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+
+[dev-dependencies]
+serde_json.workspace = true

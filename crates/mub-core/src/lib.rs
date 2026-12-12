@@ -19,13 +19,16 @@ pub mod updater;
 
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
 pub use archive::{
-    ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig, ArchiveRepoStore,
-    ArchiveSnapshot, ImportedResticInfo, RebuildScope, RebuildTarget, RepoSource, ToolHealth,
-    available_disk_bytes, check_repo, check_tool_health, compare_day_labels,
-    connect_google_drive, import_existing_restic_repo, init_local_repo, install_rclone_tool,
-    install_restic_tool, list_snapshots, measure_local_repo_bytes, rebuild_snapshots,
-    resolve_tool_binary, run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
+    ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
+    ArchiveRepoStore, ArchiveSnapshot, ImportedResticInfo, RebuildScope, RebuildTarget, RepoSource,
+    SohoBackupMode, SohoIndexReport, SohoVerifyReport, ToolHealth, available_disk_bytes,
+    check_repo, check_tool_health, compare_day_labels, connect_google_drive,
+    import_existing_restic_repo, import_existing_soho_repo, index_soho_repo, init_local_repo,
+    init_local_soho_repo, install_rclone_tool, install_restic_tool, list_snapshots,
+    measure_local_repo_bytes, rebuild_snapshots, repair_soho_repo, resolve_tool_binary,
+    run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
 };
+pub use soho;
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
     CatalogSearchResponse, CatalogSort, CatalogVersion, ContentKind, ContentSource,

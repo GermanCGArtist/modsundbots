@@ -1,0 +1,155 @@
+use super::*;
+#[test]
+fn cache_is_byte_bounded_and_promotes_hits() {
+    let mut c = ChunkCache::new(4);
+    c.put((0, 0), Arc::from([1, 2]));
+    c.put((1, 0), Arc::from([3, 4]));
+    assert!(c.get((0, 0)).is_some());
+    c.put((2, 0), Arc::from([5, 6]));
+    assert!(c.get((1, 0)).is_none());
+    c.put((3, 0), Arc::from([0; 5]));
+    assert_eq!(c.used, 4);
+    let mut disabled = ChunkCache::new(0);
+    disabled.put((1, 0), Arc::from([1]));
+    assert!(disabled.items.is_empty());
+}
+
+#[test]
+fn replay_negative_coordinates_and_corruption() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-replay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let input = root.join("input");
+    let repo = root.join("repo");
+    fs::create_dir_all(&input)?;
+    fs::create_dir(&repo)?;
+    let mut b = region();
+    b.copy_within(0..4, 4092);
+    b[..4].fill(0);
+    fs::write(input.join("r.-1.-1.mca"), b)?;
+    let mut st = Store::default();
+    backup(&repo, &input, "view".into(), "zstd", &mut st)?;
+    build_index(&repo)?;
+    let st = open_restore(&repo, "view")?;
+    assert!(st.mapped.is_some());
+    let h = st.snaps[0].files[0].parts[1];
+    let (p, l) = st.locate(&h)?;
+    {
+        let t = Terrain::new(&st, &st.snaps[0], ".")?;
+        assert_eq!(&*t.read((-1, -1))?.unwrap(), &[42]);
+        assert!(t.read((-2, -1))?.is_none());
+        assert!(t.read((0, 0))?.is_none());
+    }
+    let pack = shard(&st.paths[p], l.shard as usize);
+    let mut bytes = fs::read(&pack)?;
+    bytes[l.off as usize] ^= 1;
+    fs::write(pack, bytes)?;
+    let t = Terrain::new(&st, &st.snaps[0], ".")?;
+    assert!(t.read((-1, -1)).is_err());
+    drop(t);
+    drop(st);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+fn region() -> Vec<u8> {
+    let mut b = vec![0; 16384];
+    b[2] = 2;
+    b[3] = 1;
+    b[8195] = 2;
+    b[8196] = 3;
+    b[8197] = 42;
+    b[9999] = 17;
+    b[16000] = 33;
+    b
+}
+#[test]
+fn layout() {
+    let mut b = region();
+    assert_eq!(
+        ranges(&b).unwrap(),
+        [(0, 8192), (8192, 8198), (8198, 12288), (12288, 16384)]
+    );
+    b[6] = 2;
+    b[7] = 1;
+    assert!(ranges(&b).is_none());
+    b[8192] = 255;
+    assert!(ranges(&b).is_none());
+    assert!(ranges(&[]).is_none());
+    for bad in ["../bad", "/abs", "x\\y", "a:b", "./foo", "a//b"] {
+        assert!(safe(bad).is_err())
+    }
+}
+#[test]
+fn end_to_end() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&root)?;
+    let repo = root.join("repo");
+    fs::create_dir(&repo)?;
+    let src = root.join("world");
+    fs::create_dir(&src)?;
+    let mut b = region();
+    fs::write(src.join("r.0.0.mca"), &b)?;
+    fs::write(src.join("empty"), [])?;
+    fs::write(src.join("external.mcc"), b"abc")?;
+    let mut st = Store::default();
+    backup(&repo, &src, "one".into(), "zstd", &mut st)?;
+    let dir = st.paths[0].clone();
+    fs::create_dir(repo.join("pending"))?;
+    assert_eq!(open(&repo)?.snaps.len(), 1);
+    fs::remove_dir(repo.join("pending"))?;
+    let zip = root.join("test.zip");
+    let mut w = zip::ZipWriter::new(File::create_new(&zip)?);
+    b[8197] = 99;
+    w.start_file(
+        "r.0.0.mca",
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated),
+    )?;
+    w.write_all(&b)?;
+    w.finish()?;
+    backup(&repo, &zip, "two".into(), "zstd", &mut st)?;
+    let count = st.index.len();
+    backup(&repo, &zip, "three".into(), "zstd", &mut st)?;
+    assert_eq!(st.index.len(), count);
+    for i in 0..9 {
+        let p = shard(&dir, i);
+        if i % 2 == 0 {
+            fs::remove_file(p)?
+        } else {
+            fs::write(p, b"truncated")?
+        }
+        assert!(verify(&dir, false).is_err());
+        verify(&dir, true)?;
+        verify(&dir, false)?;
+    }
+    fs::remove_file(dir.join("manifest"))?;
+    verify(&dir, true)?;
+    let st = open(&repo)?;
+    for s in &st.snaps {
+        let out = root.join(&s.id);
+        restore(&st, s, &out, false)?;
+        assert_eq!(
+            fs::read(out.join("r.0.0.mca"))?,
+            if s.id == "one" { region() } else { b.clone() }
+        );
+        assert!(restore(&st, s, &out, false).is_err())
+    }
+    let dst = root.join("out.zip");
+    restore(&st, &st.snaps[0], &dst, true)?;
+    assert!(!ZipArchive::new(File::open(dst)?)?.is_empty());
+    fs::remove_file(shard(&dir, 0))?;
+    fs::remove_file(shard(&dir, 1))?;
+    assert!(verify(&dir, true).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

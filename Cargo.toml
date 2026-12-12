@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/soho",
     "crates/mub-core",
     "crates/mub-cli",
     "crates/mub-gui",
 ]
 
 [workspace.package]
-version = "0.6.5"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 authors = ["ModsUndBots Contributors"]

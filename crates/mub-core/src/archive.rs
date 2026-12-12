@@ -18,12 +18,40 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{MubError, Result};
 
-/// Configuration for a single named Restic world-archive repository.
+pub type SohoBackupMode = soho::BackupMode;
+pub type SohoIndexReport = soho::IndexReport;
+pub type SohoVerifyReport = soho::VerifyReport;
+
+/// Storage backend engine for a World Archive repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveEngine {
+    #[default]
+    Restic,
+    Soho,
+}
+
+impl ArchiveEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Restic => "Restic",
+            Self::Soho => "Soho",
+        }
+    }
+}
+
+/// Configuration for a single named world-archive repository (Soho or Restic).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveRepoConfig {
     pub id: String,
     pub name: String,
     pub project_tag: String,
+    #[serde(default)]
+    pub engine: ArchiveEngine,
+    #[serde(default)]
+    pub soho_mode: SohoBackupMode,
+    #[serde(default = "default_true")]
+    pub soho_auto_index: bool,
     #[serde(default)]
     pub local_repo_path: Option<PathBuf>,
     #[serde(default)]
@@ -65,6 +93,9 @@ impl ArchiveRepoConfig {
             id: Uuid::new_v4().to_string(),
             name: name.into(),
             project_tag: project_tag.into(),
+            engine: ArchiveEngine::Restic,
+            soho_mode: SohoBackupMode::Zstd,
+            soho_auto_index: true,
             local_repo_path,
             password: password.into(),
             rclone_remote: rclone_remote.and_then(|s| {
@@ -74,6 +105,35 @@ impl ArchiveRepoConfig {
             upload_after_archive: true,
             staging_dir: None,
             min_free_gb: 50.0,
+            source_world_folder: None,
+            unzip_workers: 0,
+            created_at: Utc::now(),
+        }
+    }
+
+    pub fn new_soho(
+        name: impl Into<String>,
+        project_tag: impl Into<String>,
+        local_repo_path: Option<PathBuf>,
+        soho_mode: SohoBackupMode,
+        rclone_remote: Option<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            project_tag: project_tag.into(),
+            engine: ArchiveEngine::Soho,
+            soho_mode,
+            soho_auto_index: true,
+            local_repo_path,
+            password: String::new(),
+            rclone_remote: rclone_remote.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }),
+            upload_after_archive: true,
+            staging_dir: None,
+            min_free_gb: 2.0,
             source_world_folder: None,
             unzip_workers: 0,
             created_at: Utc::now(),
@@ -698,6 +758,104 @@ pub async fn connect_google_drive(
     Ok(expected)
 }
 
+/// Initialize a new local Soho repository if `SOHO` marker does not yet exist.
+pub fn init_local_soho_repo(path: &Path) -> Result<()> {
+    if soho::is_repo(path) {
+        return Ok(());
+    }
+    soho::init(path).map_err(|e| MubError::Launch(format!("soho init failed: {e}")))?;
+    Ok(())
+}
+
+/// Validate and inspect an existing local Soho repository.
+pub fn import_existing_soho_repo(path: &Path) -> Result<ImportedResticInfo> {
+    if !soho::is_repo(path) {
+        return Err(MubError::Launch(format!(
+            "No Soho repository marker (SOHO) found at {}",
+            path.display()
+        )));
+    }
+    let stats = soho::list(path)
+        .map_err(|e| MubError::Launch(format!("Failed to inspect Soho repo: {e}")))?;
+    let snapshots = soho_stats_to_snapshots(&stats);
+    let fallback_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && *s != "soho_repo")
+        .or_else(|| {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        })
+        .unwrap_or("soho_world_archive")
+        .to_string();
+    let latest_snapshot_time = snapshots.last().map(|s| s.time.clone());
+    Ok(ImportedResticInfo {
+        repo_target: path.to_string_lossy().to_string(),
+        snapshot_count: snapshots.len(),
+        suggested_name: fallback_name.clone(),
+        suggested_project_tag: sanitize_tag(&fallback_name),
+        latest_snapshot_time,
+        snapshots,
+    })
+}
+
+fn soho_stats_to_snapshots(stats: &soho::RepoStats) -> Vec<ArchiveSnapshot> {
+    let mut snaps: Vec<ArchiveSnapshot> = stats
+        .snapshots
+        .iter()
+        .map(|s| {
+            let short_id: String = s.id.chars().take(16).collect();
+            let mb = s.total_bytes as f64 / (1024.0 * 1024.0);
+            let time = format!("{} files ({:.1} MiB)", s.file_count, mb);
+            ArchiveSnapshot {
+                id: s.id.clone(),
+                short_id,
+                time,
+                day_tag: Some(s.id.clone()),
+                project_tag: None,
+                tags: vec![
+                    format!("files:{}", s.file_count),
+                    format!("bytes:{}", s.total_bytes),
+                ],
+                hostname: "soho".to_string(),
+            }
+        })
+        .collect();
+    snaps.sort_by(|a, b| compare_day_labels(a.display_label(), b.display_label()));
+    snaps
+}
+
+/// Build per-generation lookup tables and the memory-mapped restore index for a Soho repository.
+pub async fn index_soho_repo(cfg: &ArchiveRepoConfig) -> Result<SohoIndexReport> {
+    if cfg.engine != ArchiveEngine::Soho {
+        return Err(MubError::Launch("Repository is not a Soho repository.".into()));
+    }
+    let local_repo = cfg
+        .local_repo_path
+        .clone()
+        .ok_or_else(|| MubError::Launch("No local repository path configured.".into()))?;
+    tokio::task::spawn_blocking(move || soho::index_repo(&local_repo))
+        .await
+        .map_err(|e| MubError::Launch(format!("Soho index task failed: {e}")))?
+        .map_err(|e| MubError::Launch(format!("Soho index failed: {e}")))
+}
+
+/// Verify and repair single-pack or single-manifest corruption in a Soho repository.
+pub async fn repair_soho_repo(cfg: &ArchiveRepoConfig) -> Result<SohoVerifyReport> {
+    if cfg.engine != ArchiveEngine::Soho {
+        return Err(MubError::Launch("Repository is not a Soho repository.".into()));
+    }
+    let local_repo = cfg
+        .local_repo_path
+        .clone()
+        .ok_or_else(|| MubError::Launch("No local repository path configured.".into()))?;
+    tokio::task::spawn_blocking(move || soho::repair_repo(&local_repo))
+        .await
+        .map_err(|e| MubError::Launch(format!("Soho repair task failed: {e}")))?
+        .map_err(|e| MubError::Launch(format!("Soho repair failed: {e}")))
+}
+
 /// Initialize a new local Restic repository if `config` does not yet exist.
 pub async fn init_local_repo(tools_dir: &Path, path: &Path, password: &str) -> Result<()> {
     if password.is_empty() {
@@ -811,6 +969,22 @@ pub async fn list_snapshots(
     cfg: &ArchiveRepoConfig,
     source: RepoSource,
 ) -> Result<Vec<ArchiveSnapshot>> {
+    if cfg.engine == ArchiveEngine::Soho {
+        if source == RepoSource::GoogleDrive {
+            return Err(MubError::Launch(
+                "Soho repositories are inspected locally. Switch Source to Local.".into(),
+            ));
+        }
+        let local_repo = cfg
+            .local_repo_path
+            .clone()
+            .ok_or_else(|| MubError::Launch("No local repository path configured.".into()))?;
+        let stats = tokio::task::spawn_blocking(move || soho::list(&local_repo))
+            .await
+            .map_err(|e| MubError::Launch(format!("Soho list task failed: {e}")))?
+            .map_err(|e| MubError::Launch(format!("Soho list failed: {e}")))?;
+        return Ok(soho_stats_to_snapshots(&stats));
+    }
     let target = cfg.target_for(source)?;
     list_snapshots_target(tools_dir, &target, &cfg.password).await
 }
@@ -874,6 +1048,25 @@ pub async fn check_repo(
     cfg: &ArchiveRepoConfig,
     source: RepoSource,
 ) -> Result<String> {
+    if cfg.engine == ArchiveEngine::Soho {
+        if source == RepoSource::GoogleDrive {
+            return Err(MubError::Launch(
+                "Soho verify runs on the local repository. Switch Source to Local.".into(),
+            ));
+        }
+        let local_repo = cfg
+            .local_repo_path
+            .clone()
+            .ok_or_else(|| MubError::Launch("No local repository path configured.".into()))?;
+        let report = tokio::task::spawn_blocking(move || soho::verify_repo(&local_repo))
+            .await
+            .map_err(|e| MubError::Launch(format!("Soho verify task failed: {e}")))?
+            .map_err(|e| MubError::Launch(format!("Soho verify failed: {e}")))?;
+        return Ok(format!(
+            "Soho verify OK: {} generation(s) verified.",
+            report.generations_checked
+        ));
+    }
     let target = cfg.target_for(source)?;
     let out = restic_command(tools_dir, &target, &cfg.password)
         .arg("check")
@@ -1934,6 +2127,11 @@ pub async fn run_archive_queue(
     cancel: Arc<AtomicBool>,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
+    if cfg.engine == ArchiveEngine::Soho {
+        run_soho_archive_queue(cfg, items, pause, cancel, progress_tx).await;
+        return;
+    }
+
     let selected: Vec<ArchiveQueueItem> = items.into_iter().filter(|i| i.selected).collect();
     let total = selected.len();
     if total == 0 {
@@ -2212,6 +2410,262 @@ pub async fn run_archive_queue(
 
     let _ = producer.await;
     let _ = remove_dir_all_with_retry(&staging_dir);
+
+    let _ = progress_tx.send(ArchiveProgressEvent::Completed {
+        processed,
+        total_raw,
+        total_packed_added,
+        cancelled: was_cancelled || cancel.load(Ordering::Relaxed),
+    });
+}
+
+async fn run_soho_archive_queue(
+    cfg: ArchiveRepoConfig,
+    items: Vec<ArchiveQueueItem>,
+    pause: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
+) {
+    let selected: Vec<ArchiveQueueItem> = items.into_iter().filter(|i| i.selected).collect();
+    let total = selected.len();
+    if total == 0 {
+        let _ = progress_tx.send(ArchiveProgressEvent::Completed {
+            processed: 0,
+            total_raw: 0,
+            total_packed_added: 0,
+            cancelled: false,
+        });
+        return;
+    }
+
+    let Some(local_repo) = cfg.local_repo_path.clone() else {
+        let _ = progress_tx.send(ArchiveProgressEvent::Error(
+            "Archiving requires a configured Local Repository path.".into(),
+        ));
+        return;
+    };
+
+    if let Err(e) = init_local_soho_repo(&local_repo) {
+        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+            "Failed to initialize Soho repository: {e}"
+        )));
+        return;
+    }
+
+    let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+        "Soho pipeline started: {total} item(s), mode={}, repo={}",
+        cfg.soho_mode.as_str(),
+        local_repo.display()
+    )));
+
+    let mut processed = 0usize;
+    let mut total_raw = 0u64;
+    let mut total_packed_added = 0u64;
+    let mut was_cancelled = false;
+
+    for (idx_zero, item) in selected.into_iter().enumerate() {
+        let index = idx_zero + 1;
+        if cancel.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            break;
+        }
+        while pause.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
+            let _ = progress_tx.send(ArchiveProgressEvent::Paused(true));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let _ = progress_tx.send(ArchiveProgressEvent::Paused(false));
+        if was_cancelled || cancel.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            break;
+        }
+
+        if item.mode == ArchiveItemMode::EmptySkip {
+            let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
+                index,
+                total,
+                label: item.label,
+                reason: "empty directory".into(),
+            });
+            continue;
+        }
+
+        // Collect (snapshot_id, input_path) pairs for this item.
+        // Soho reads .zip files and world folders directly without staging!
+        let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+        let base_id = sanitize_filename(&item.label);
+        if let Some(p) = &item.primary_zip {
+            inputs.push((base_id.clone(), p.clone()));
+            for sec in &item.secondary_world_zips {
+                let stem = sec
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| "extra".into());
+                inputs.push((format!("{base_id}__{stem}"), sec.clone()));
+            }
+        } else if let Some(dir) = &item.fallback_world_dir {
+            inputs.push((base_id.clone(), dir.clone()));
+        } else {
+            let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
+                index,
+                total,
+                label: item.label,
+                reason: "no world folder or .zip found for Soho".into(),
+            });
+            continue;
+        }
+
+        let _ = progress_tx.send(ArchiveProgressEvent::Stage {
+            index,
+            total,
+            label: item.label.clone(),
+            message: format!("Soho backing up {} ({})...", item.label, cfg.soho_mode.as_str()),
+        });
+
+        let mut item_raw = 0u64;
+        let mut item_packed = 0u64;
+        let mut item_secs = 0.0f64;
+        let mut last_snap_id = String::new();
+        let mut item_failed = false;
+
+        let sub_total = inputs.len().max(1);
+        for (sub_idx, (snap_id, src_path)) in inputs.into_iter().enumerate() {
+            let repo_clone = local_repo.clone();
+            let cancel_clone = Arc::clone(&cancel);
+            let ptx = progress_tx.clone();
+            let label_clone = item.label.clone();
+            let mode = cfg.soho_mode;
+            let snap_id_clone = snap_id.clone();
+
+            let res = tokio::task::spawn_blocking(move || {
+                let mut last_pct = -1.0f32;
+                soho::backup_snapshot(
+                    &repo_clone,
+                    &src_path,
+                    snap_id_clone,
+                    mode,
+                    Some(&cancel_clone),
+                    &mut |done, count| {
+                        let sub_frac = if count == 0 {
+                            1.0
+                        } else {
+                            done as f32 / count as f32
+                        };
+                        let pct = ((sub_idx as f32 + sub_frac) / sub_total as f32).clamp(0.0, 1.0);
+                        if (pct - last_pct).abs() >= 0.02 || done == count {
+                            last_pct = pct;
+                            let _ = ptx.send(ArchiveProgressEvent::ItemProgress {
+                                label: label_clone.clone(),
+                                phase: "SOHO".to_string(),
+                                percent: pct,
+                                detail: format!("{done}/{count} files"),
+                            });
+                        }
+                    },
+                )
+            })
+            .await;
+
+            match res {
+                Ok(Ok(report)) => {
+                    item_raw = item_raw.saturating_add(report.world_bytes);
+                    item_packed = item_packed.saturating_add(report.new_bytes + report.parity_bytes);
+                    item_secs += report.seconds;
+                    last_snap_id = report.id.clone();
+                    let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                        "[soho] {} -> {} new={}, parity={}, objects={}, reused={}, chunks={}, {:.2}s",
+                        report.id,
+                        item.label,
+                        report.new_bytes,
+                        report.parity_bytes,
+                        report.objects,
+                        report.reused_files,
+                        report.scanned_chunks,
+                        report.seconds
+                    )));
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    if msg.contains("cancelled") {
+                        was_cancelled = true;
+                    } else if msg.contains("duplicate snapshot") {
+                        let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
+                            index,
+                            total,
+                            label: item.label.clone(),
+                            reason: format!("snapshot '{snap_id}' already exists"),
+                        });
+                    } else {
+                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                            "Soho backup failed for {}: {msg}",
+                            item.label
+                        )));
+                    }
+                    item_failed = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                        "Soho worker panicked for {}: {e}",
+                        item.label
+                    )));
+                    item_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if was_cancelled {
+            break;
+        }
+        if item_failed {
+            continue;
+        }
+
+        processed += 1;
+        total_raw = total_raw.saturating_add(item_raw);
+        total_packed_added = total_packed_added.saturating_add(item_packed);
+
+        let _ = progress_tx.send(ArchiveProgressEvent::ItemFinished {
+            index,
+            total,
+            label: item.label,
+            mode: item.mode,
+            snapshot_id: last_snap_id,
+            raw_bytes: item_raw,
+            packed_added: item_packed,
+            elapsed_secs: item_secs,
+        });
+    }
+
+    if processed > 0 && cfg.soho_auto_index && !was_cancelled {
+        let _ = progress_tx.send(ArchiveProgressEvent::Log(
+            "Building Soho restore index...".into(),
+        ));
+        let repo_clone = local_repo.clone();
+        match tokio::task::spawn_blocking(move || soho::index_repo(&repo_clone)).await {
+            Ok(Ok(idx)) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Soho index ready ({} generation(s), mapped={}).",
+                    idx.generations, idx.has_mapped_index
+                )));
+            }
+            Ok(Err(e)) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Warning: Soho index failed: {e}"
+                )));
+            }
+            Err(e) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Warning: Soho index task panicked: {e}"
+                )));
+            }
+        }
+    }
 
     let _ = progress_tx.send(ArchiveProgressEvent::Completed {
         processed,
@@ -2561,6 +3015,11 @@ pub async fn rebuild_snapshots(
     default_staging: PathBuf,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
+    if cfg.engine == ArchiveEngine::Soho {
+        rebuild_soho_snapshots(cfg, source, snapshots, target, progress_tx).await;
+        return;
+    }
+
     let repo_target = match cfg.target_for(source) {
         Ok(t) => t,
         Err(e) => {
@@ -2779,6 +3238,162 @@ pub async fn rebuild_snapshots(
     }
 
     let _ = remove_dir_all_with_retry(&staging_dir);
+    let _ = progress_tx.send(ArchiveProgressEvent::RebuildFinished {
+        rebuilt: output_paths.len(),
+        output_paths,
+    });
+}
+
+async fn rebuild_soho_snapshots(
+    cfg: ArchiveRepoConfig,
+    source: RepoSource,
+    snapshots: Vec<ArchiveSnapshot>,
+    target: RebuildTarget,
+    progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
+) {
+    if source == RepoSource::GoogleDrive {
+        let _ = progress_tx.send(ArchiveProgressEvent::Error(
+            "Soho restore runs on the local repository. Switch Source to Local.".into(),
+        ));
+        return;
+    }
+    let Some(local_repo) = cfg.local_repo_path.clone() else {
+        let _ = progress_tx.send(ArchiveProgressEvent::Error(
+            "No local repository path configured.".into(),
+        ));
+        return;
+    };
+
+    let total = snapshots.len();
+    let mut output_paths: Vec<PathBuf> = Vec::new();
+
+    for (idx_zero, snap) in snapshots.into_iter().enumerate() {
+        let index = idx_zero + 1;
+        let label = sanitize_filename(snap.display_label());
+        let _ = progress_tx.send(ArchiveProgressEvent::Stage {
+            index,
+            total,
+            label: label.clone(),
+            message: format!("Soho restoring {}...", snap.id),
+        });
+
+        let (dst, zip_out, is_instance_saves) = match &target {
+            RebuildTarget::ExtractToFolder(dest_root) => {
+                if let Err(e) = fs::create_dir_all(dest_root) {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                        "Failed to create {}: {e}",
+                        dest_root.display()
+                    )));
+                    return;
+                }
+                (unique_child_dir(dest_root, &label), false, false)
+            }
+            RebuildTarget::ExportAsZip(dest_dir) => {
+                if let Err(e) = fs::create_dir_all(dest_dir) {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                        "Failed to create {}: {e}",
+                        dest_dir.display()
+                    )));
+                    return;
+                }
+                let mut zip_path = dest_dir.join(format!("{label}.zip"));
+                if zip_path.exists() {
+                    zip_path = dest_dir.join(format!("{label}_{}.zip", snap.short_id));
+                }
+                (zip_path, true, false)
+            }
+            RebuildTarget::IntoInstanceSaves {
+                saves_dir,
+                world_name_prefix,
+            } => {
+                if let Err(e) = fs::create_dir_all(saves_dir) {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                        "Failed to create {}: {e}",
+                        saves_dir.display()
+                    )));
+                    return;
+                }
+                let prefix = sanitize_filename(world_name_prefix);
+                let save_name = if prefix.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{prefix}_{label}")
+                };
+                (unique_child_dir(saves_dir, &save_name), false, true)
+            }
+        };
+
+        let repo_clone = local_repo.clone();
+        let snap_id = snap.id.clone();
+        let dst_clone = dst.clone();
+        let ptx = progress_tx.clone();
+        let label_clone = label.clone();
+
+        let res = tokio::task::spawn_blocking(move || {
+            let mut last_pct = -1.0f32;
+            soho::restore_snapshot(
+                &repo_clone,
+                &snap_id,
+                &dst_clone,
+                zip_out,
+                None,
+                &mut |done, count| {
+                    let pct = if count == 0 {
+                        1.0
+                    } else {
+                        (done as f32 / count as f32).clamp(0.0, 1.0)
+                    };
+                    if (pct - last_pct).abs() >= 0.02 || done == count {
+                        last_pct = pct;
+                        let _ = ptx.send(ArchiveProgressEvent::ItemProgress {
+                            label: label_clone.clone(),
+                            phase: "RESTORE".to_string(),
+                            percent: pct,
+                            detail: format!("{done}/{count} files"),
+                        });
+                    }
+                },
+            )
+        })
+        .await;
+
+        match res {
+            Ok(Ok(())) => {
+                // If restoring into instance saves/ and the snapshot wrapped the world in a single folder,
+                // unwrap one level so Minecraft sees saves/<name>/level.dat directly.
+                if is_instance_saves && !dst.join("level.dat").is_file() {
+                    let inner = unwrap_single_dir(&dst);
+                    if inner != dst && inner.join("level.dat").is_file() {
+                        let tmp = dst.with_extension("soho_unwrap_tmp");
+                        if move_or_copy_dir(&inner, &tmp).is_ok() {
+                            let _ = fs::remove_dir_all(&dst);
+                            let _ = move_or_copy_dir(&tmp, &dst);
+                        }
+                    }
+                }
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "[soho] Restored {} -> {}",
+                    snap.id,
+                    dst.display()
+                )));
+                output_paths.push(dst);
+            }
+            Ok(Err(e)) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                    "Soho restore failed for {}: {e}",
+                    snap.id
+                )));
+                return;
+            }
+            Err(e) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                    "Soho restore task panicked: {e}"
+                )));
+                return;
+            }
+        }
+    }
+
     let _ = progress_tx.send(ArchiveProgressEvent::RebuildFinished {
         rebuilt: output_paths.len(),
         output_paths,
