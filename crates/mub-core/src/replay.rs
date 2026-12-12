@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use chrono::{DateTime, Utc};
 use serde::de::{MapAccess, Visitor};
@@ -266,6 +267,9 @@ pub struct SpliceOptions {
     pub insert_handoff_markers: bool,
     #[serde(default)]
     pub drop_clip_ids: Vec<String>,
+    /// Worker threads for the splice; 0 = one per logical CPU core (capped at 32).
+    #[serde(default)]
+    pub threads: usize,
 }
 
 impl Default for SpliceOptions {
@@ -275,6 +279,7 @@ impl Default for SpliceOptions {
             deduplicate_chunks: true,
             insert_handoff_markers: true,
             drop_clip_ids: Vec::new(),
+            threads: 0,
         }
     }
 }
@@ -285,6 +290,9 @@ pub struct SpliceProgress {
     pub current_clip: usize,
     pub total_clips: usize,
     pub message: String,
+    /// Overall completion, 0.0..=1.0, across both passes.
+    #[serde(default)]
+    pub fraction: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +309,10 @@ pub struct SpliceResult {
     pub deduped_chunk_bytes: u64,
     pub markers_written: usize,
     pub data_version: i64,
+    #[serde(default)]
+    pub threads_used: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1369,6 +1381,363 @@ fn check_cancelled(cancel_flag: Option<&AtomicBool>) -> Result<()> {
     Ok(())
 }
 
+/// Number of worker threads a splice uses when `SpliceOptions::threads` is 0:
+/// every logical core the OS reports, capped at 32.
+pub fn default_splice_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 32)
+}
+
+fn resolve_splice_threads(requested: usize) -> usize {
+    if requested == 0 {
+        default_splice_threads()
+    } else {
+        requested.clamp(1, 64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel splice engine
+//
+// The splice runs as a pipeline inside one `std::thread::scope`:
+//   * a pool of N workers pulls jobs from a shared work queue: reading and
+//     inflating input entries, SHA-1 hashing chunk-cache packets, rewriting
+//     .flashback streams and deflating output entries;
+//   * the calling thread coordinates: it hands out jobs through a bounded
+//     window (so a project with thousands of clips never holds more than a few
+//     units in memory), assigns deduplicated cache indices in deterministic
+//     clip order and reports progress;
+//   * one writer thread owns the output ZipWriter and raw-copies every
+//     pre-compressed entry into it, so compression never serialises on I/O.
+// ---------------------------------------------------------------------------
+
+type SpliceJob<'a> = Box<dyn FnOnce() + Send + 'a>;
+
+fn spawn_splice_pool<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    threads: usize,
+) -> mpsc::Sender<SpliceJob<'scope>> {
+    let (tx, rx) = mpsc::channel::<SpliceJob<'scope>>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..threads {
+        let rx = Arc::clone(&rx);
+        scope.spawn(move || {
+            loop {
+                let job = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                match job {
+                    Ok(job) => job(),
+                    Err(_) => break,
+                }
+            }
+            // Release cached clip archives (and their file handles) right away.
+            SPLICE_ARCHIVES.with(|c| c.borrow_mut().clear());
+        });
+    }
+    tx
+}
+
+fn run_guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(MubError::Replay("A splice worker thread panicked".to_string()))
+    })
+}
+
+/// State shared by the coordinator, the pool workers and the writer thread.
+struct SpliceShared {
+    /// Set on the first failure so queued jobs skip their work.
+    stop: AtomicBool,
+    /// First error raised off the coordinator thread (writer or bucket compression).
+    first_err: Mutex<Option<MubError>>,
+    /// Bounds how many raw 10,000-packet buckets may wait for compression.
+    compress_slots: SpliceSemaphore,
+    /// Bucket compression jobs not finished yet.
+    pending_compress: std::sync::atomic::AtomicUsize,
+}
+
+impl SpliceShared {
+    fn fail(&self, e: MubError) {
+        if let Ok(mut slot) = self.first_err.lock()
+            && slot.is_none()
+        {
+            *slot = Some(e);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Counting semaphore that bounds how many raw output buckets wait for compression.
+struct SpliceSemaphore {
+    permits: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl SpliceSemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: Mutex::new(permits.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) {
+        let mut p = self.permits.lock().unwrap_or_else(|e| e.into_inner());
+        while *p == 0 {
+            p = self.cv.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+        *p -= 1;
+    }
+
+    fn release(&self) {
+        let mut p = self.permits.lock().unwrap_or_else(|e| e.into_inner());
+        *p += 1;
+        self.cv.notify_one();
+    }
+}
+
+/// Runs `n` jobs on the pool with at most `window` in flight. With `ordered`, results
+/// are handed to `consume` strictly in index order; otherwise as soon as they finish.
+#[allow(clippy::too_many_arguments)]
+fn run_windowed<'scope, T, M, C>(
+    pool: &mpsc::Sender<SpliceJob<'scope>>,
+    n: usize,
+    window: usize,
+    ordered: bool,
+    stop: &'scope AtomicBool,
+    cancel_flag: Option<&AtomicBool>,
+    mut make_job: M,
+    mut consume: C,
+) -> Result<()>
+where
+    T: Send + 'scope,
+    M: FnMut(usize) -> Box<dyn FnOnce() -> Result<T> + Send + 'scope>,
+    C: FnMut(usize, T) -> Result<()>,
+{
+    if n == 0 {
+        return Ok(());
+    }
+    let window = window.max(1);
+    let (rtx, rrx) = mpsc::channel::<(usize, Result<T>)>();
+    let mut submit = |idx: usize| -> Result<()> {
+        let job = make_job(idx);
+        let rtx = rtx.clone();
+        pool.send(Box::new(move || {
+            let res = if stop.load(Ordering::Relaxed) {
+                Err(MubError::Replay("Splice aborted".to_string()))
+            } else {
+                run_guarded(job)
+            };
+            let _ = rtx.send((idx, res));
+        }))
+        .map_err(|_| MubError::Replay("Splice worker pool stopped unexpectedly".to_string()))
+    };
+
+    let mut next_submit = 0usize;
+    while next_submit < n && next_submit < window {
+        submit(next_submit)?;
+        next_submit += 1;
+    }
+
+    let mut finished = 0usize;
+    let mut next_ordered = 0usize;
+    let mut pending: BTreeMap<usize, Result<T>> = BTreeMap::new();
+    while finished < n {
+        check_cancelled(cancel_flag)?;
+        let (idx, res) = match rrx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(MubError::Replay("Splice workers disconnected".to_string()));
+            }
+        };
+        if ordered {
+            pending.insert(idx, res);
+            while let Some(res) = pending.remove(&next_ordered) {
+                consume(next_ordered, res?)?;
+                next_ordered += 1;
+                finished += 1;
+                if next_submit < n {
+                    submit(next_submit)?;
+                    next_submit += 1;
+                }
+            }
+        } else {
+            consume(idx, res?)?;
+            finished += 1;
+            if next_submit < n {
+                submit(next_submit)?;
+                next_submit += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+thread_local! {
+    static SPLICE_ARCHIVES: std::cell::RefCell<HashMap<PathBuf, ZipArchive<BufReader<File>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Gives a worker thread its own reader for a clip zip, reused across that clip's jobs.
+fn with_clip_archive<T>(
+    path: &Path,
+    f: impl FnOnce(&mut ZipArchive<BufReader<File>>) -> Result<T>,
+) -> Result<T> {
+    SPLICE_ARCHIVES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(path) {
+            if map.len() >= 4 {
+                map.clear();
+            }
+            let file = File::open(path).map_err(|e| {
+                MubError::Replay(format!("Failed to open clip '{}': {e}", path.display()))
+            })?;
+            map.insert(path.to_path_buf(), ZipArchive::new(BufReader::new(file))?);
+        }
+        let archive = map
+            .get_mut(path)
+            .ok_or_else(|| MubError::Replay("Clip archive cache miss".to_string()))?;
+        f(archive)
+    })
+}
+
+/// Deflates one entry into a single-entry in-memory zip that the writer raw-copies.
+fn compress_zip_entry(name: &str, data: &[u8], opts: SimpleFileOptions) -> Result<Vec<u8>> {
+    let opts = if data.len() as u64 >= u32::MAX as u64 {
+        opts.large_file(true)
+    } else {
+        opts
+    };
+    let mut w = ZipWriter::new(Cursor::new(Vec::with_capacity(data.len() / 3 + 256)));
+    w.start_file(name, opts)?;
+    w.write_all(data)?;
+    Ok(w.finish()?.into_inner())
+}
+
+struct ClipScan {
+    meta: FlashbackMeta,
+    /// (is_legacy, cache_file_idx, entry_name), sorted in read order.
+    cache_entries: Vec<(bool, u32, String)>,
+    icon: Option<Vec<u8>>,
+}
+
+fn scan_clip_for_splice(zip_path: &Path, want_icon: bool) -> Result<ClipScan> {
+    let file = File::open(zip_path).map_err(|e| {
+        MubError::Replay(format!("Failed to open clip '{}': {e}", zip_path.display()))
+    })?;
+    let mut archive = ZipArchive::new(BufReader::new(file))?;
+    let mut meta: FlashbackMeta = {
+        let meta_entry = archive.by_name("metadata.json").map_err(|e| {
+            MubError::Replay(format!(
+                "Clip '{}' missing metadata.json: {e}",
+                zip_path.display()
+            ))
+        })?;
+        serde_json::from_reader(BufReader::new(meta_entry))?
+    };
+    sort_chunk_entries(&mut meta.chunks.0);
+
+    let mut cache_entries: Vec<(bool, u32, String)> = Vec::new();
+    for i in 0..archive.len() {
+        let name = archive.name_for_index(i).unwrap_or("").to_string();
+        if name == "level_chunk_cache" {
+            cache_entries.push((true, 0, name));
+        } else if let Some(rest) = name.strip_prefix("level_chunk_caches/")
+            && !rest.is_empty()
+            && let Ok(idx) = rest.parse::<u32>()
+        {
+            cache_entries.push((false, idx, name));
+        }
+    }
+    cache_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut icon = None;
+    if want_icon && let Ok(mut icon_entry) = archive.by_name("icon.png") {
+        let mut buf = Vec::new();
+        if icon_entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            icon = Some(buf);
+        }
+    }
+
+    Ok(ClipScan {
+        meta,
+        cache_entries,
+        icon,
+    })
+}
+
+/// One decoded `level_chunk_caches/N` entry: its raw bytes plus the packet table.
+struct DecodedCacheUnit {
+    data: Vec<u8>,
+    /// (old cache index, start of the length prefix, prefix + payload length, SHA-1)
+    packets: Vec<(u32, usize, usize, [u8; 20])>,
+}
+
+fn decode_cache_unit(
+    zip_path: &Path,
+    is_legacy: bool,
+    cache_file_idx: u32,
+    entry_name: &str,
+    hash: bool,
+) -> Result<DecodedCacheUnit> {
+    let data = with_clip_archive(zip_path, |archive| {
+        let mut entry = archive.by_name(entry_name)?;
+        let mut data = Vec::with_capacity(entry.size().min(MAX_PACKET_BYTES as u64 * 4) as usize);
+        entry.read_to_end(&mut data)?;
+        Ok(data)
+    })?;
+
+    let mut packets = Vec::new();
+    let mut pos = 0usize;
+    let mut local_idx: u32 = 0;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return Err(MubError::Replay(format!(
+                "Corrupt chunk cache entry '{entry_name}' in '{}': unexpected EOF inside length prefix",
+                zip_path.display()
+            )));
+        }
+        let pkt_len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        if pkt_len > MAX_PACKET_BYTES {
+            return Err(MubError::Replay(format!(
+                "Corrupt chunk cache entry '{entry_name}' in '{}': packet length {pkt_len} exceeds limit",
+                zip_path.display()
+            )));
+        }
+        let end = pos + 4 + pkt_len;
+        if end > data.len() {
+            return Err(MubError::Replay(format!(
+                "Corrupt chunk cache entry '{entry_name}' in '{}': truncated packet",
+                zip_path.display()
+            )));
+        }
+        let old_idx = if is_legacy {
+            local_idx
+        } else {
+            cache_file_idx
+                .checked_mul(CACHE_BUCKET_SIZE as u32)
+                .and_then(|base| base.checked_add(local_idx))
+                .ok_or_else(|| MubError::Replay("Chunk cache index overflow".into()))?
+        };
+        local_idx = local_idx
+            .checked_add(1)
+            .ok_or_else(|| MubError::Replay("Local chunk cache index overflow".into()))?;
+        let digest: [u8; 20] = if hash {
+            Sha1::digest(&data[pos + 4..end]).into()
+        } else {
+            [0u8; 20]
+        };
+        packets.push((old_idx, pos, end - pos, digest));
+        pos = end;
+    }
+    Ok(DecodedCacheUnit { data, packets })
+}
+
 fn splice_replays_inner<F>(
     clip_paths_and_meta: &[(PathBuf, Option<ClipSidecar>)],
     output_zip: &Path,
@@ -1381,281 +1750,385 @@ fn splice_replays_inner<F>(
 where
     F: FnMut(SpliceProgress),
 {
-    // Step 1: Read metadata.json from every input zip and verify identical data_version
-    let mut input_metas: Vec<FlashbackMeta> = Vec::with_capacity(total_clips);
-    let mut expected_data_version: Option<i64> = None;
-
-    for (idx, (zip_path, _)) in clip_paths_and_meta.iter().enumerate() {
-        check_cancelled(cancel_flag)?;
-        let file = File::open(zip_path).map_err(|e| {
-            MubError::Replay(format!("Failed to open clip '{}': {e}", zip_path.display()))
-        })?;
-        let mut archive = ZipArchive::new(BufReader::new(file))?;
-        let meta_entry = archive.by_name("metadata.json").map_err(|e| {
-            MubError::Replay(format!(
-                "Clip '{}' missing metadata.json: {e}",
-                zip_path.display()
-            ))
-        })?;
-        let mut meta: FlashbackMeta = serde_json::from_reader(BufReader::new(meta_entry))?;
-        sort_chunk_entries(&mut meta.chunks.0);
-
-        match expected_data_version {
-            None => expected_data_version = Some(meta.data_version),
-            Some(v) if v != meta.data_version => {
-                return Err(MubError::Replay(format!(
-                    "Incompatible data_version in clip #{} ('{}'): expected {}, got {}",
-                    idx + 1,
-                    zip_path.display(),
-                    v,
-                    meta.data_version
-                )));
-            }
-            _ => {}
+    let threads = resolve_splice_threads(options.threads);
+    let shared = SpliceShared {
+        stop: AtomicBool::new(false),
+        first_err: Mutex::new(None),
+        compress_slots: SpliceSemaphore::new(threads),
+        pending_compress: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let res = std::thread::scope(|scope| {
+        let r = splice_parallel(
+            scope,
+            &shared,
+            threads,
+            clip_paths_and_meta,
+            output_zip,
+            tmp_path,
+            options,
+            total_clips,
+            progress_cb,
+            cancel_flag,
+        );
+        if r.is_err() {
+            shared.stop.store(true, Ordering::Relaxed);
         }
-        input_metas.push(meta);
+        r
+    });
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // A cancel always reports as a cancel; otherwise prefer the root cause
+            // raised on a worker/writer over the coordinator's follow-on error.
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Err(MubError::Replay("Splice cancelled".to_string()));
+            }
+            let root = shared.first_err.lock().ok().and_then(|mut s| s.take());
+            Err(root.unwrap_or(e))
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splice_parallel<'scope, F>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    shared: &'scope SpliceShared,
+    threads: usize,
+    clip_paths_and_meta: &'scope [(PathBuf, Option<ClipSidecar>)],
+    output_zip: &Path,
+    tmp_path: &Path,
+    options: &SpliceOptions,
+    total_clips: usize,
+    progress_cb: &mut F,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<SpliceResult>
+where
+    F: FnMut(SpliceProgress),
+{
+    let started = std::time::Instant::now();
+    let stop = &shared.stop;
+    let pool = spawn_splice_pool(scope, threads);
+    let window = threads * 2;
+    let thread_note = if threads == 1 {
+        "1 thread".to_string()
+    } else {
+        format!("{threads} threads")
+    };
+
+    // Step 1: read metadata.json + the cache entry list of every clip in parallel,
+    // and verify that all clips share one data_version.
+    progress_cb(SpliceProgress {
+        phase: "scan".to_string(),
+        current_clip: 0,
+        total_clips,
+        message: format!("Reading clip metadata ({thread_note})"),
+        fraction: 0.0,
+    });
+    let mut scans: Vec<ClipScan> = Vec::with_capacity(total_clips);
+    let mut expected_data_version: Option<i64> = None;
+    run_windowed(
+        &pool,
+        total_clips,
+        window,
+        true,
+        stop,
+        cancel_flag,
+        |idx| {
+            let path = &clip_paths_and_meta[idx].0;
+            Box::new(move || scan_clip_for_splice(path, true))
+        },
+        |idx, mut scan: ClipScan| {
+            let meta = &scan.meta;
+            match expected_data_version {
+                None => expected_data_version = Some(meta.data_version),
+                Some(v) if v != meta.data_version => {
+                    return Err(MubError::Replay(format!(
+                        "Incompatible data_version in clip #{} ('{}'): expected {}, got {}",
+                        idx + 1,
+                        clip_paths_and_meta[idx].0.display(),
+                        v,
+                        meta.data_version
+                    )));
+                }
+                _ => {}
+            }
+            if scans.iter().any(|s| s.icon.is_some()) {
+                scan.icon = None;
+            }
+            scans.push(scan);
+            Ok(())
+        },
+    )?;
 
     let data_version = expected_data_version.unwrap_or(0);
     let deflate_opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(1));
 
-    let out_file = BufWriter::new(File::create(tmp_path)?);
-    let mut out_zip = ZipWriter::new(out_file);
+    // Writer thread: owns the output zip and raw-copies pre-compressed entries into it.
+    let out_file = BufWriter::with_capacity(4 * 1024 * 1024, File::create(tmp_path)?);
+    let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(threads.max(2));
+    let writer = scope.spawn(move || -> Result<ZipWriter<BufWriter<File>>> {
+        let mut out_zip = ZipWriter::new(out_file);
+        let mut err: Option<MubError> = None;
+        for packed in wrx {
+            if err.is_some() {
+                continue; // keep draining so producers never block
+            }
+            let r = (|| -> Result<()> {
+                let mut ar = ZipArchive::new(Cursor::new(packed))?;
+                let f = ar.by_index_raw(0)?;
+                out_zip.raw_copy_file(f)?;
+                Ok(())
+            })();
+            if let Err(e) = r {
+                shared.stop.store(true, Ordering::Relaxed);
+                err = Some(e);
+            }
+        }
+        match err {
+            Some(e) => {
+                let msg = e.to_string();
+                shared.fail(e);
+                Err(MubError::Replay(msg))
+            }
+            None => Ok(out_zip),
+        }
+    });
 
-    // Step 2 (Pass 1): Stream level_chunk_caches/* (and legacy level_chunk_cache), deduplicate & flush every 10,000 packets
+    // Step 2 (Pass 1): decode + hash every chunk cache entry on the pool; assign
+    // deduplicated indices in clip order on this thread; compress buckets of
+    // 10,000 unique packets on the pool.
+    let cache_units: Vec<(usize, bool, u32, String)> = scans
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(clip_idx, s)| {
+            std::mem::take(&mut s.cache_entries)
+                .into_iter()
+                .map(move |(legacy, idx, name)| (clip_idx, legacy, idx, name))
+        })
+        .collect();
+    let total_cache_units = cache_units.len();
+    let total_chunks: usize = scans.iter().map(|s| s.meta.chunks.0.len()).sum();
+    // Progress weights: pass 1 = 0..0.5, pass 2 = 0.5..0.97, finalize = rest.
+    let pass1_share = if total_chunks == 0 { 0.95 } else { 0.5 };
+
     let mut seen_hashes: HashMap<[u8; 20], u32> = HashMap::new();
-    let mut clip_remaps: Vec<HashMap<u32, u32>> = Vec::with_capacity(total_clips);
+    let mut clip_remaps: Vec<HashMap<u32, u32>> = (0..total_clips).map(|_| HashMap::new()).collect();
     let mut next_new_idx: u32 = 0;
     let mut total_chunk_packets: u64 = 0;
     let mut unique_chunk_packets: u64 = 0;
     let mut raw_chunk_bytes: u64 = 0;
     let mut deduped_chunk_bytes: u64 = 0;
-
     let mut current_cache_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
     let mut current_cache_packets: usize = 0;
     let mut out_cache_file_idx: usize = 0;
-    let mut packet_buf: Vec<u8> = Vec::new();
+    let dedup = options.deduplicate_chunks;
 
-    for (clip_idx, (zip_path, _)) in clip_paths_and_meta.iter().enumerate() {
-        check_cancelled(cancel_flag)?;
-        progress_cb(SpliceProgress {
-            phase: "dedup_chunks".to_string(),
-            current_clip: clip_idx + 1,
-            total_clips,
-            message: format!(
-                "Pass 1/2: Streaming chunk caches for clip {}/{}",
-                clip_idx + 1,
-                total_clips
-            ),
-        });
-
-        let file = File::open(zip_path)?;
-        let mut archive = ZipArchive::new(BufReader::new(file))?;
-        let mut remap: HashMap<u32, u32> = HashMap::new();
-
-        // Collect all cache entries in this zip: (is_legacy, cache_file_idx, entry_name)
-        let mut cache_entries: Vec<(bool, u32, String)> = Vec::new();
-        for i in 0..archive.len() {
-            let name = archive.name_for_index(i).unwrap_or("").to_string();
-            if name == "level_chunk_cache" {
-                cache_entries.push((true, 0, name));
-            } else if let Some(rest) = name.strip_prefix("level_chunk_caches/")
-                && !rest.is_empty()
-                && let Ok(idx) = rest.parse::<u32>()
-            {
-                cache_entries.push((false, idx, name));
+    let submit_bucket = |bucket_idx: usize, buf: Vec<u8>| -> Result<()> {
+        shared.compress_slots.acquire();
+        let wtx = wtx.clone();
+        shared.pending_compress.fetch_add(1, Ordering::SeqCst);
+        let job: SpliceJob<'scope> = Box::new(move || {
+            let r = if stop.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                run_guarded(|| {
+                    let packed = compress_zip_entry(
+                        &format!("level_chunk_caches/{bucket_idx}"),
+                        &buf,
+                        deflate_opts,
+                    )?;
+                    drop(buf);
+                    wtx.send(packed)
+                        .map_err(|_| MubError::Replay("Splice writer stopped".to_string()))
+                })
+            };
+            if let Err(e) = r {
+                shared.fail(e);
             }
-        }
-        cache_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            shared.pending_compress.fetch_sub(1, Ordering::SeqCst);
+            shared.compress_slots.release();
+        });
+        pool.send(job)
+            .map_err(|_| MubError::Replay("Splice worker pool stopped unexpectedly".to_string()))
+    };
 
-        for (is_legacy, cache_file_idx, entry_name) in cache_entries {
-            check_cancelled(cancel_flag)?;
-            let entry = archive.by_name(&entry_name)?;
-            let mut reader = BufReader::new(entry);
-            let mut local_idx: u32 = 0;
-
-            loop {
-                let mut len_buf = [0u8; 4];
-                match read_exact_or_eof(&mut reader, &mut len_buf)? {
-                    false => break,
-                    true => {}
-                }
-                let pkt_len = u32::from_be_bytes(len_buf) as usize;
-                if pkt_len > MAX_PACKET_BYTES {
-                    return Err(MubError::Replay(format!(
-                        "Corrupt chunk cache entry '{entry_name}' in '{}': packet length {pkt_len} exceeds limit",
-                        zip_path.display()
-                    )));
-                }
-                packet_buf.resize(pkt_len, 0);
-                reader.read_exact(&mut packet_buf)?;
-
-                let old_idx = if is_legacy {
-                    local_idx
-                } else {
-                    cache_file_idx
-                        .checked_mul(CACHE_BUCKET_SIZE as u32)
-                        .and_then(|base| base.checked_add(local_idx))
-                        .ok_or_else(|| MubError::Replay("Chunk cache index overflow".into()))?
-                };
-                local_idx = local_idx
-                    .checked_add(1)
-                    .ok_or_else(|| MubError::Replay("Local chunk cache index overflow".into()))?;
-
+    let mut last_progress_clip = usize::MAX;
+    run_windowed(
+        &pool,
+        total_cache_units,
+        window,
+        true,
+        stop,
+        cancel_flag,
+        |unit_idx| {
+            let (clip_idx, legacy, cache_idx, ref name) = cache_units[unit_idx];
+            let path = clip_paths_and_meta[clip_idx].0.as_path();
+            let name = name.clone();
+            Box::new(move || decode_cache_unit(path, legacy, cache_idx, &name, dedup))
+        },
+        |unit_idx, unit: DecodedCacheUnit| {
+            let clip_idx = cache_units[unit_idx].0;
+            if clip_idx != last_progress_clip || unit_idx + 1 == total_cache_units {
+                last_progress_clip = clip_idx;
+                progress_cb(SpliceProgress {
+                    phase: "dedup_chunks".to_string(),
+                    current_clip: clip_idx + 1,
+                    total_clips,
+                    message: format!(
+                        "Pass 1/2: Deduplicating chunk caches for clip {}/{} ({thread_note})",
+                        clip_idx + 1,
+                        total_clips
+                    ),
+                    fraction: pass1_share * (unit_idx as f32 / total_cache_units.max(1) as f32),
+                });
+            }
+            let remap = &mut clip_remaps[clip_idx];
+            for &(old_idx, start, len, digest) in &unit.packets {
                 total_chunk_packets += 1;
-                raw_chunk_bytes += 4 + pkt_len as u64;
-
-                let assigned_idx = if options.deduplicate_chunks {
-                    let hash: [u8; 20] = Sha1::digest(&packet_buf).into();
-                    if let Some(&existing) = seen_hashes.get(&hash) {
-                        existing
-                    } else {
+                raw_chunk_bytes += len as u64;
+                let existing = if dedup { seen_hashes.get(&digest).copied() } else { None };
+                let assigned = match existing {
+                    Some(idx) => idx,
+                    None => {
                         let new_idx = next_new_idx;
-                        next_new_idx = next_new_idx
-                            .checked_add(1)
-                            .ok_or_else(|| MubError::Replay("Output chunk cache index overflow".into()))?;
-                        seen_hashes.insert(hash, new_idx);
+                        next_new_idx = next_new_idx.checked_add(1).ok_or_else(|| {
+                            MubError::Replay("Output chunk cache index overflow".into())
+                        })?;
+                        if dedup {
+                            seen_hashes.insert(digest, new_idx);
+                        }
                         unique_chunk_packets += 1;
-                        deduped_chunk_bytes += 4 + pkt_len as u64;
-                        current_cache_buf.extend_from_slice(&len_buf);
-                        current_cache_buf.extend_from_slice(&packet_buf);
+                        deduped_chunk_bytes += len as u64;
+                        current_cache_buf.extend_from_slice(&unit.data[start..start + len]);
                         current_cache_packets += 1;
                         if current_cache_packets >= CACHE_BUCKET_SIZE {
-                            flush_cache_bucket(
-                                &mut out_zip,
-                                deflate_opts,
-                                out_cache_file_idx,
+                            let full = std::mem::replace(
                                 &mut current_cache_buf,
-                            )?;
+                                Vec::with_capacity(1024 * 1024),
+                            );
+                            submit_bucket(out_cache_file_idx, full)?;
                             out_cache_file_idx += 1;
                             current_cache_packets = 0;
                         }
                         new_idx
                     }
-                } else {
-                    let new_idx = next_new_idx;
-                    next_new_idx = next_new_idx
-                        .checked_add(1)
-                        .ok_or_else(|| MubError::Replay("Output chunk cache index overflow".into()))?;
-                    unique_chunk_packets += 1;
-                    deduped_chunk_bytes += 4 + pkt_len as u64;
-                    current_cache_buf.extend_from_slice(&len_buf);
-                    current_cache_buf.extend_from_slice(&packet_buf);
-                    current_cache_packets += 1;
-                    if current_cache_packets >= CACHE_BUCKET_SIZE {
-                        flush_cache_bucket(
-                            &mut out_zip,
-                            deflate_opts,
-                            out_cache_file_idx,
-                            &mut current_cache_buf,
-                        )?;
-                        out_cache_file_idx += 1;
-                        current_cache_packets = 0;
-                    }
-                    new_idx
                 };
-
-                remap.insert(old_idx, assigned_idx);
+                remap.insert(old_idx, assigned);
             }
-        }
-
-        clip_remaps.push(remap);
-    }
-
+            Ok(())
+        },
+    )?;
     if !current_cache_buf.is_empty() {
-        flush_cache_bucket(
-            &mut out_zip,
-            deflate_opts,
-            out_cache_file_idx,
-            &mut current_cache_buf,
-        )?;
+        let rest = std::mem::take(&mut current_cache_buf);
+        submit_bucket(out_cache_file_idx, rest)?;
     }
+    drop(seen_hashes);
 
-    // Step 3 (Pass 2): Rewrite .flashback streams & merge metadata
-    let mut out_chunks: Vec<(String, ChunkMetaEntry)> = Vec::new();
-    let mut out_chunk_seq: usize = 0;
+    // Step 3 (Pass 2): rewrite + compress every .flashback chunk on the pool. Output
+    // names are fixed up front (c0, c1, ... in clip order), so jobs finish in any order.
+    let mut chunk_units: Vec<(usize, String, String)> = Vec::with_capacity(total_chunks);
+    let mut out_chunks: Vec<(String, ChunkMetaEntry)> = Vec::with_capacity(total_chunks);
+    for (clip_idx, scan) in scans.iter().enumerate() {
+        for (in_chunk_idx, (in_chunk_name, chunk_meta)) in scan.meta.chunks.0.iter().enumerate() {
+            let out_chunk_name = format!("c{}.flashback", out_chunks.len());
+            let mut out_meta = chunk_meta.clone();
+            if clip_idx > 0 && in_chunk_idx == 0 {
+                out_meta.force_play_snapshot = true;
+            }
+            chunk_units.push((clip_idx, in_chunk_name.clone(), out_chunk_name.clone()));
+            out_chunks.push((out_chunk_name, out_meta));
+        }
+    }
+    let clip_remaps: Arc<Vec<HashMap<u32, u32>>> = Arc::new(clip_remaps);
+    let mut chunks_done = 0usize;
+    let mut max_clip_done = 0usize;
+    run_windowed(
+        &pool,
+        total_chunks,
+        window,
+        false,
+        stop,
+        cancel_flag,
+        |i| {
+            let (clip_idx, ref in_name, ref out_name) = chunk_units[i];
+            let zip_path = clip_paths_and_meta[clip_idx].0.as_path();
+            let remaps = Arc::clone(&clip_remaps);
+            let wtx = wtx.clone();
+            let in_name = in_name.clone();
+            let out_name = out_name.clone();
+            Box::new(move || -> Result<()> {
+                let in_name = in_name.as_str();
+                let remap = &remaps[clip_idx];
+                let raw_stream = with_clip_archive(zip_path, |archive| {
+                    let mut entry = archive.by_name(in_name).map_err(|e| {
+                        MubError::Replay(format!(
+                            "Clip '{}' missing chunk '{in_name}': {e}",
+                            zip_path.display()
+                        ))
+                    })?;
+                    let mut raw = Vec::with_capacity(entry.size() as usize);
+                    entry.read_to_end(&mut raw)?;
+                    Ok(raw)
+                })?;
+                let rewritten = rewrite_flashback_stream(&raw_stream, remap).map_err(|e| {
+                    MubError::Replay(format!(
+                        "Failed rewriting '{in_name}' in '{}': {e}",
+                        zip_path.display()
+                    ))
+                })?;
+                drop(raw_stream);
+                let packed = compress_zip_entry(&out_name, &rewritten, deflate_opts)?;
+                drop(rewritten);
+                wtx.send(packed)
+                    .map_err(|_| MubError::Replay("Splice writer stopped".to_string()))
+            })
+        },
+        |i, ()| {
+            chunks_done += 1;
+            max_clip_done = max_clip_done.max(chunk_units[i].0 + 1);
+            progress_cb(SpliceProgress {
+                phase: "rewrite_streams".to_string(),
+                current_clip: max_clip_done,
+                total_clips,
+                message: format!(
+                    "Pass 2/2: Rewriting stream chunk {chunks_done}/{total_chunks} ({thread_note})"
+                ),
+                fraction: pass1_share
+                    + (0.97 - pass1_share) * (chunks_done as f32 / total_chunks.max(1) as f32),
+            });
+            Ok(())
+        },
+    )?;
+
+    // Wait for the last chunk-cache buckets to finish compressing.
+    while shared.pending_compress.load(Ordering::SeqCst) > 0 {
+        check_cancelled(cancel_flag)?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if shared.stop.load(Ordering::Relaxed) {
+        return Err(MubError::Replay("Splice aborted".to_string()));
+    }
+    check_cancelled(cancel_flag)?;
+
+    // Merge markers and metadata (cheap, sequential).
     let mut cumulative_ticks: u64 = 0;
     let mut merged_markers: BTreeMap<String, ReplayMarkerEntry> = BTreeMap::new();
     let mut markers_written: usize = 0;
     let mut merged_mod_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut merged_custom_ns = serde_json::Value::Null;
     let mut merged_dh_paths = serde_json::Value::Null;
-    let mut icon_bytes: Option<Vec<u8>> = None;
-
-    for (clip_idx, ((zip_path, sidecar_opt), meta)) in clip_paths_and_meta
-        .iter()
-        .zip(input_metas.iter())
-        .enumerate()
+    for (clip_idx, ((_, sidecar_opt), scan)) in
+        clip_paths_and_meta.iter().zip(scans.iter()).enumerate()
     {
-        check_cancelled(cancel_flag)?;
-        progress_cb(SpliceProgress {
-            phase: "rewrite_streams".to_string(),
-            current_clip: clip_idx + 1,
-            total_clips,
-            message: format!(
-                "Pass 2/2: Rewriting stream chunks for clip {}/{}",
-                clip_idx + 1,
-                total_clips
-            ),
-        });
-
-        let file = File::open(zip_path)?;
-        let mut archive = ZipArchive::new(BufReader::new(file))?;
-        let remap = &clip_remaps[clip_idx];
-
-        if icon_bytes.is_none()
-            && let Ok(mut icon_entry) = archive.by_name("icon.png")
-        {
-            let mut buf = Vec::new();
-            if icon_entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                icon_bytes = Some(buf);
-            }
-        }
-
-        for (in_chunk_idx, (in_chunk_name, chunk_meta)) in meta.chunks.0.iter().enumerate() {
-            check_cancelled(cancel_flag)?;
-            let mut entry = archive.by_name(in_chunk_name).map_err(|e| {
-                MubError::Replay(format!(
-                    "Clip '{}' missing chunk '{in_chunk_name}': {e}",
-                    zip_path.display()
-                ))
-            })?;
-            let mut raw_stream = Vec::new();
-            entry.read_to_end(&mut raw_stream)?;
-            drop(entry);
-
-            let rewritten = rewrite_flashback_stream(&raw_stream, remap).map_err(|e| {
-                MubError::Replay(format!(
-                    "Failed rewriting '{in_chunk_name}' in '{}': {e}",
-                    zip_path.display()
-                ))
-            })?;
-
-            let out_chunk_name = format!("c{out_chunk_seq}.flashback");
-            out_chunk_seq += 1;
-
-            out_zip.start_file(&out_chunk_name, deflate_opts)?;
-            out_zip.write_all(&rewritten)?;
-
-            let mut out_meta = chunk_meta.clone();
-            if clip_idx > 0 && in_chunk_idx == 0 {
-                out_meta.force_play_snapshot = true;
-            }
-            out_chunks.push((out_chunk_name, out_meta));
-        }
-
-        // Inject boundary handoff/rotation/recovery marker at clip boundary (clip_idx > 0)
+        let meta = &scan.meta;
         if clip_idx > 0 && options.insert_handoff_markers {
             let prev_sidecar = clip_paths_and_meta[clip_idx - 1].1.as_ref();
-            let curr_sidecar = sidecar_opt.as_ref();
-            let marker = build_boundary_marker(prev_sidecar, curr_sidecar, clip_idx);
+            let marker = build_boundary_marker(prev_sidecar, sidecar_opt.as_ref(), clip_idx);
             insert_marker_unique(&mut merged_markers, cumulative_ticks, marker);
             markers_written += 1;
         }
-
-        // Shift and merge existing replayMarkers from this clip
         for (tick_str, marker) in &meta.replay_markers {
             if let Ok(local_tick) = tick_str.trim().parse::<u64>() {
                 let shifted_tick = cumulative_ticks.saturating_add(local_tick);
@@ -1663,9 +2136,7 @@ where
                 markers_written += 1;
             }
         }
-
         cumulative_ticks = cumulative_ticks.saturating_add(meta.total_ticks);
-
         for (k, v) in &meta.mod_versions {
             merged_mod_versions
                 .entry(k.clone())
@@ -1675,20 +2146,22 @@ where
         union_json_value(&mut merged_dh_paths, &meta.distant_horizon_paths);
     }
 
-    check_cancelled(cancel_flag)?;
     progress_cb(SpliceProgress {
         phase: "finalize".to_string(),
         current_clip: total_clips,
         total_clips,
         message: "Writing merged metadata.json and finalizing archive...".to_string(),
+        fraction: 0.98,
     });
 
-    let mut base_extra = input_metas
+    let mut base_extra = scans
         .first()
-        .map(|m| m.extra.clone())
+        .map(|s| s.meta.extra.clone())
         .unwrap_or_default();
     base_extra.remove("flashback_pid");
     base_extra.retain(|_, v| !v.is_null());
+    let icon_bytes = scans.iter_mut().find_map(|s| s.icon.take());
+    let chunk_count = out_chunks.len();
 
     let out_meta = FlashbackMeta {
         uuid: Uuid::new_v4().to_string(),
@@ -1703,11 +2176,17 @@ where
         distant_horizon_paths: merged_dh_paths,
         extra: base_extra,
     };
+    let meta_json = serde_json::to_string_pretty(&out_meta)?;
+
+    // Hand the writer its last entries, then take the archive back to finish it.
+    drop(pool);
+    drop(wtx);
+    let mut out_zip = writer
+        .join()
+        .map_err(|_| MubError::Replay("Splice writer thread panicked".to_string()))??;
 
     out_zip.start_file("metadata.json", deflate_opts)?;
-    let meta_json = serde_json::to_string_pretty(&out_meta)?;
     out_zip.write_all(meta_json.as_bytes())?;
-
     if let Some(icon) = icon_bytes {
         out_zip.start_file("icon.png", deflate_opts)?;
         out_zip.write_all(&icon)?;
@@ -1718,12 +2197,17 @@ where
 
     std::fs::rename(tmp_path, output_zip)?;
     let output_bytes = std::fs::metadata(output_zip)?.len();
+    tracing::info!(
+        "Spliced {total_clips} clip(s) into '{}' with {threads} thread(s) in {:.2}s",
+        output_zip.display(),
+        started.elapsed().as_secs_f64()
+    );
 
     Ok(SpliceResult {
         output_path: output_zip.to_path_buf(),
         output_name: options.output_name.clone(),
         clip_count: total_clips,
-        chunk_count: out_chunk_seq,
+        chunk_count,
         total_ticks: cumulative_ticks,
         output_bytes,
         total_chunk_packets,
@@ -1732,37 +2216,9 @@ where
         deduped_chunk_bytes,
         markers_written,
         data_version,
+        threads_used: threads,
+        elapsed_ms: started.elapsed().as_millis() as u64,
     })
-}
-
-fn flush_cache_bucket<W: Write + std::io::Seek>(
-    zip: &mut ZipWriter<W>,
-    opts: SimpleFileOptions,
-    bucket_idx: usize,
-    buf: &mut Vec<u8>,
-) -> Result<()> {
-    zip.start_file(format!("level_chunk_caches/{bucket_idx}"), opts)?;
-    zip.write_all(buf)?;
-    buf.clear();
-    Ok(())
-}
-
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool> {
-    let mut read_total = 0;
-    while read_total < buf.len() {
-        match reader.read(&mut buf[read_total..])? {
-            0 => {
-                if read_total == 0 {
-                    return Ok(false);
-                }
-                return Err(MubError::Replay(
-                    "Unexpected EOF inside chunk cache length prefix".into(),
-                ));
-            }
-            n => read_total += n,
-        }
-    }
-    Ok(true)
 }
 
 fn rewrite_flashback_stream(input: &[u8], remap: &HashMap<u32, u32>) -> Result<Vec<u8>> {
@@ -2497,6 +2953,181 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    fn read_zip_entries(path: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut ar = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut out = BTreeMap::new();
+        for i in 0..ar.len() {
+            let mut f = ar.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            out.insert(f.name().to_string(), buf);
+        }
+        out
+    }
+
+    fn build_parallel_fixture(dir: &Path) -> Vec<(PathBuf, Option<ClipSidecar>)> {
+        let mut clips = Vec::new();
+        for c in 0..6usize {
+            // 12,500 packets per clip: two source buckets, and half the packets repeat
+            // across clips so dedup and bucket boundaries both get exercised.
+            let pkts: Vec<Vec<u8>> = (0..12_500usize)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        make_cache_packet(&format!("shared_{}", i % 7_000))
+                    } else {
+                        make_cache_packet(&format!("clip{c}_{i}"))
+                    }
+                })
+                .collect();
+            let chunks: Vec<(String, u64, bool, Vec<u8>)> = (0..9usize)
+                .map(|k| {
+                    let refs: Vec<(i32, Vec<u8>)> = (0..40usize)
+                        .map(|j| (1, varint_bytes(((k * 1_377 + j * 311) % 12_500) as i32)))
+                        .collect();
+                    let stream = build_flashback_stream(
+                        &[(0, vec![c as u8, k as u8]), (1, varint_bytes((k * 97) as i32))],
+                        &refs,
+                    );
+                    (format!("c{k}.flashback"), 40, false, stream)
+                })
+                .collect();
+            let mut markers = BTreeMap::new();
+            markers.insert(
+                "10".to_string(),
+                ReplayMarkerEntry {
+                    colour: 0x101010 + c as i64,
+                    description: format!("clip {c}"),
+                    extra: serde_json::Map::new(),
+                },
+            );
+            let path = dir.join(format!("p{c}.zip"));
+            let icon: Option<&[u8]> = if c == 1 { Some(b"ICON1") } else { None };
+            write_synthetic_clip_zip(&path, 4770, chunks, &pkts, markers, icon);
+            clips.push((
+                path,
+                Some(ClipSidecar {
+                    bot_name: format!("Bot{c}"),
+                    start_reason: "rotation".into(),
+                    end_reason: "rotation".into(),
+                    ..Default::default()
+                }),
+            ));
+        }
+        clips
+    }
+
+    #[test]
+    fn parallel_splice_matches_single_thread_output() {
+        let dir = std::env::temp_dir().join(format!("mub_parallel_splice_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clips = build_parallel_fixture(&dir);
+
+        for dedup in [true, false] {
+            let mut outputs = Vec::new();
+            for threads in [1usize, 2, 8] {
+                let out = dir.join(format!("out_{dedup}_{threads}.zip"));
+                let mut fractions = Vec::new();
+                let res = splice_replays(
+                    &clips,
+                    &out,
+                    &SpliceOptions {
+                        output_name: "Parallel".into(),
+                        deduplicate_chunks: dedup,
+                        threads,
+                        ..Default::default()
+                    },
+                    |p| fractions.push(p.fraction),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(res.threads_used, threads);
+                assert_eq!(res.chunk_count, 6 * 9);
+                assert_eq!(res.total_chunk_packets, 6 * 12_500);
+                if dedup {
+                    assert_eq!(res.unique_chunk_packets, 3_500 + 6 * 6_250);
+                } else {
+                    assert_eq!(res.unique_chunk_packets, 6 * 12_500);
+                }
+                assert!(fractions.windows(2).all(|w| w[1] >= w[0]), "progress went backwards");
+                assert!(fractions.last().copied().unwrap_or(0.0) > 0.9);
+
+                let mut entries = read_zip_entries(&out);
+                let meta: serde_json::Value =
+                    serde_json::from_slice(&entries.remove("metadata.json").unwrap()).unwrap();
+                let mut meta = meta;
+                meta.as_object_mut().unwrap().remove("uuid");
+                assert_eq!(entries.get("icon.png").map(|v| v.as_slice()), Some(&b"ICON1"[..]));
+                outputs.push((meta, entries, res));
+            }
+            let (m0, e0, r0) = &outputs[0];
+            for (m, e, r) in &outputs[1..] {
+                assert_eq!(m0, m, "metadata differs between thread counts (dedup={dedup})");
+                assert_eq!(e0.keys().collect::<Vec<_>>(), e.keys().collect::<Vec<_>>());
+                assert!(e0 == e, "entry bytes differ between thread counts (dedup={dedup})");
+                assert_eq!(r0.unique_chunk_packets, r.unique_chunk_packets);
+                assert_eq!(r0.deduped_chunk_bytes, r.deduped_chunk_bytes);
+                assert_eq!(r0.markers_written, r.markers_written);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_splice_cancel_and_error_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("mub_parallel_cancel_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut clips = build_parallel_fixture(&dir);
+
+        // Cancel during pass 1.
+        let cancel = AtomicBool::new(false);
+        let out = dir.join("cancelled.zip");
+        let err = splice_replays(
+            &clips,
+            &out,
+            &SpliceOptions { threads: 4, ..Default::default() },
+            |p| {
+                if p.phase == "dedup_chunks" {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(!out.exists());
+
+        // A corrupt .flashback chunk in the last clip surfaces its real error.
+        let bad = dir.join("bad.zip");
+        write_synthetic_clip_zip(
+            &bad,
+            4770,
+            vec![("c0.flashback".to_string(), 10, false, vec![0, 1, 2, 3, 4, 5])],
+            &[make_cache_packet("x")],
+            BTreeMap::new(),
+            None,
+        );
+        clips.push((bad, None));
+        let out = dir.join("broken.zip");
+        let err = splice_replays(
+            &clips,
+            &out,
+            &SpliceOptions { threads: 4, ..Default::default() },
+            |_| {},
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid Flashback magic"), "{err}");
+        assert!(!out.exists());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn splice_dedup_varint_snapshot_markers_and_numeric_order() {
         let dir = std::env::temp_dir().join(format!("mub_splice_test_{}", Uuid::new_v4()));
@@ -2638,6 +3269,7 @@ mod tests {
                 deduplicate_chunks: true,
                 insert_handoff_markers: true,
                 drop_clip_ids: Vec::new(),
+                threads: 0,
             },
             |_| {},
             None,
@@ -3154,6 +3786,7 @@ mod tests {
                 deduplicate_chunks: true,
                 insert_handoff_markers: false,
                 drop_clip_ids: Vec::new(),
+                threads: 0,
             },
             |_| {},
             None,
@@ -3261,4 +3894,5 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

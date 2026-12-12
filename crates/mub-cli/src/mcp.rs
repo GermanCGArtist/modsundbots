@@ -667,6 +667,7 @@ fn tool_definitions() -> Vec<Value> {
                     "deduplicate_chunks": { "type": "boolean", "description": "Deduplicate chunk cache packets via SHA-1 (default true)" },
                     "insert_handoff_markers": { "type": "boolean", "description": "Insert color-coded handoff/rotation/recovery markers (default true)" },
                     "drop_clip_ids": { "type": "array", "items": { "type": "string" }, "description": "Clip IDs to omit from splicing" },
+                    "threads": { "type": "integer", "description": "Worker threads for the splice (default 0 = one per CPU core)" },
                     "send_to": { "type": "string", "description": "Optional MUB profile ID/name, Modrinth target, or directory path to send the spliced replay to" }
                 },
                 "required": ["session_id"]
@@ -1779,6 +1780,11 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let threads = args
+                .get("threads")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(0);
 
             let paths = state.paths.clone();
             let profiles = state.load_profiles()?;
@@ -1803,6 +1809,7 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Value> {
                     deduplicate_chunks,
                     insert_handoff_markers,
                     drop_clip_ids,
+                    threads,
                 };
                 let (res, rec) = splice_session(
                     &paths,
