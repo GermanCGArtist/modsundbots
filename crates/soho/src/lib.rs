@@ -290,14 +290,15 @@ pub struct VerifyReport {
 }
 
 fn is_lock_contention(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::WouldBlock {
-        return true;
-    }
+    let would_block = err.kind() == std::io::ErrorKind::WouldBlock;
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(32 | 33)) {
-        return true;
+    {
+        would_block || matches!(err.raw_os_error(), Some(32 | 33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        would_block
+    }
 }
 
 /// Returns `true` if `root` looks like an initialized Soho v1 repository.
