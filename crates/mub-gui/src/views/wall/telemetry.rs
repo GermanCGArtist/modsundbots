@@ -1,36 +1,36 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::time::{Duration, Instant};
 
-use mub_core::{AppPaths, BotTelemetry, InstanceStatus, LogSummary, resolve_bot_telemetry};
+use mub_core::{
+    BotTelemetry, InstanceStatus, LogSummary, extract_log_telemetry, merge_bot_telemetry,
+};
 
-const TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+use super::capture::DiskTelemetry;
 
 #[derive(Clone)]
 pub struct CachedTileTelemetry {
     log_len: usize,
     last_line_hash: Option<u64>,
-    polled_at: Instant,
-    pub summary: LogSummary,
-    pub telemetry: Option<BotTelemetry>,
+    summary: LogSummary,
+    log_tel: Option<BotTelemetry>,
+    disk_rev: u64,
+    merged_tel: Option<BotTelemetry>,
 }
 
-/// Per-profile cache avoiding full log rescans and sidecar disk reads on every GUI frame.
+/// Zero-I/O cache on the GUI thread: only re-parses logs when a bot's log buffer changes and
+/// only re-merges when logs change or background disk telemetry advances `disk_rev`.
 #[derive(Default)]
 pub struct WallTelemetryCache {
     entries: HashMap<String, CachedTileTelemetry>,
     #[cfg(test)]
-    pub recompute_count: usize,
+    pub log_recompute_count: usize,
+    #[cfg(test)]
+    pub merge_count: usize,
 }
 
 impl WallTelemetryCache {
-    pub fn get_or_update(
-        &mut self,
-        paths: &AppPaths,
-        status: &InstanceStatus,
-    ) -> (&LogSummary, Option<&BotTelemetry>) {
-        let now = Instant::now();
+    pub fn update(&mut self, status: &InstanceStatus, disk: Option<&DiskTelemetry>, disk_rev: u64) {
         let cur_len = status.logs.len();
         let cur_hash = status.logs.back().map(|s| {
             let mut h = DefaultHasher::new();
@@ -38,36 +38,59 @@ impl WallTelemetryCache {
             h.finish()
         });
 
-        let needs_refresh = match self.entries.get(&status.profile_id) {
-            Some(c) => {
-                c.log_len != cur_len
-                    || c.last_line_hash != cur_hash
-                    || now.duration_since(c.polled_at) >= TELEMETRY_POLL_INTERVAL
-            }
-            None => true,
+        let (logs_changed, rev_changed) = match self.entries.get(&status.profile_id) {
+            Some(c) => (
+                c.log_len != cur_len || c.last_line_hash != cur_hash,
+                c.disk_rev != disk_rev,
+            ),
+            None => (true, true),
         };
 
-        if needs_refresh {
-            let (summary, telemetry) =
-                resolve_bot_telemetry(paths, &status.profile_id, &status.logs);
+        if !logs_changed && !rev_changed {
+            return;
+        }
+
+        if logs_changed {
+            let (summary, log_tel) = extract_log_telemetry(&status.logs);
+            let merged_tel = merge_bot_telemetry(
+                log_tel.clone(),
+                disk.and_then(|d| d.json_tel.clone()),
+                disk.and_then(|d| d.replay_sidecar.clone()),
+            );
             self.entries.insert(
                 status.profile_id.clone(),
                 CachedTileTelemetry {
                     log_len: cur_len,
                     last_line_hash: cur_hash,
-                    polled_at: now,
                     summary,
-                    telemetry,
+                    log_tel,
+                    disk_rev,
+                    merged_tel,
                 },
             );
             #[cfg(test)]
             {
-                self.recompute_count += 1;
+                self.log_recompute_count += 1;
+                self.merge_count += 1;
+            }
+        } else if let Some(entry) = self.entries.get_mut(&status.profile_id) {
+            entry.merged_tel = merge_bot_telemetry(
+                entry.log_tel.clone(),
+                disk.and_then(|d| d.json_tel.clone()),
+                disk.and_then(|d| d.replay_sidecar.clone()),
+            );
+            entry.disk_rev = disk_rev;
+            #[cfg(test)]
+            {
+                self.merge_count += 1;
             }
         }
+    }
 
-        let entry = &self.entries[&status.profile_id];
-        (&entry.summary, entry.telemetry.as_ref())
+    pub fn get(&self, profile_id: &str) -> Option<(&LogSummary, Option<&BotTelemetry>)> {
+        self.entries
+            .get(profile_id)
+            .map(|e| (&e.summary, e.merged_tel.as_ref()))
     }
 
     pub fn retain_ids(&mut self, active: &std::collections::HashSet<&str>) {
@@ -91,13 +114,11 @@ pub fn is_warn_line(line: &str) -> bool {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use mub_core::InstanceState;
+    use mub_core::{BotPosition, BotTelemetryFile, InstanceState, TelemetrySource};
     use std::collections::VecDeque;
 
     #[test]
-    fn wall_telemetry_cache_hits_when_unchanged_and_invalidates_on_new_log() {
-        let dir = std::env::temp_dir().join(format!("mub_wall_tel_{}", std::process::id()));
-        let paths = AppPaths::from_root(&dir);
+    fn wall_telemetry_cache_skips_redundant_parses_and_separates_disk_merges() {
         let mut cache = WallTelemetryCache::default();
 
         let mut logs = VecDeque::new();
@@ -116,18 +137,42 @@ mod tests {
             adopted: false,
         };
 
-        let _ = cache.get_or_update(&paths, &status);
-        let _ = cache.get_or_update(&paths, &status);
-        assert_eq!(cache.recompute_count, 1);
+        cache.update(&status, None, 0);
+        cache.update(&status, None, 0);
+        assert_eq!(cache.log_recompute_count, 1);
+        assert_eq!(cache.merge_count, 1);
 
         status.logs.push_back(
             "[12:00:05] [Manhattan/INFO]: Building layer 3 (42%) at x=10 y=64 z=-20".into(),
         );
-        let (_, tel) = cache.get_or_update(&paths, &status);
+        cache.update(&status, None, 0);
+        let (_, tel) = cache.get("bot-1").unwrap();
         let has_pos = tel.and_then(|t| t.position).is_some();
-        assert_eq!(cache.recompute_count, 2);
+        assert_eq!(cache.log_recompute_count, 2);
+        assert_eq!(cache.merge_count, 2);
         assert!(has_pos);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Disk telemetry refresh triggers a merge without re-scanning logs
+        let disk = DiskTelemetry {
+            json_tel: Some(BotTelemetryFile {
+                schema_version: 1,
+                objective: Some("Tower 90%".into()),
+                position: Some(BotPosition {
+                    x: 42.0,
+                    y: 80.0,
+                    z: -12.0,
+                    yaw: Some(90.0),
+                }),
+                ..Default::default()
+            }),
+            replay_sidecar: None,
+        };
+        cache.update(&status, Some(&disk), 1);
+        let (_, tel2) = cache.get("bot-1").unwrap();
+        let tel2 = tel2.unwrap();
+        assert_eq!(cache.log_recompute_count, 2);
+        assert_eq!(cache.merge_count, 3);
+        assert_eq!(tel2.source, TelemetrySource::JsonSidecar);
+        assert_eq!(tel2.position.unwrap().x, 42.0);
     }
 }

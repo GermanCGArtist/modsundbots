@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
-use mub_core::{BotTelemetry, InstanceState, InstanceStatus, LogSummary, ProfileKind};
+use mub_core::{AppPaths, BotTelemetry, InstanceState, InstanceStatus, LogSummary, ProfileKind};
 
-use self::capture::{CAPTURE_EVERY, SharedCapture, Thumb, WindowTelemetry, capture_loop};
+use self::capture::{
+    CAPTURE_EVERY, DiskTelemetry, SharedCapture, Thumb, WindowTelemetry, capture_loop,
+};
 use self::telemetry::WallTelemetryCache;
 use self::tiles::{TileViewItem, has_issue, render_tile, sort_rank};
 use crate::app::AppCtx;
@@ -46,6 +48,8 @@ pub struct WallState {
     stop: Arc<AtomicBool>,
     thumbs: HashMap<String, Thumb>,
     win_telemetry: HashMap<String, WindowTelemetry>,
+    disk_telemetry: HashMap<String, DiskTelemetry>,
+    disk_telemetry_rev: u64,
     telemetry_cache: WallTelemetryCache,
     filter: WallFilter,
     search: String,
@@ -62,7 +66,7 @@ impl Drop for WallState {
 }
 
 impl WallState {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(ctx: &egui::Context, paths: AppPaths) -> Self {
         let shared = Arc::new(Mutex::new(SharedCapture::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Arc::clone(&shared);
@@ -70,13 +74,15 @@ impl WallState {
         let ctx_c = ctx.clone();
         std::thread::Builder::new()
             .name("mub-wall-capture".into())
-            .spawn(move || capture_loop(worker, ctx_c, worker_stop))
+            .spawn(move || capture_loop(worker, paths, ctx_c, worker_stop))
             .expect("spawn wall capture thread");
         Self {
             shared,
             stop,
             thumbs: HashMap::new(),
             win_telemetry: HashMap::new(),
+            disk_telemetry: HashMap::new(),
+            disk_telemetry_rev: 0,
             telemetry_cache: WallTelemetryCache::default(),
             filter: WallFilter::All,
             search: String::new(),
@@ -117,29 +123,32 @@ impl WallState {
             .collect();
         self.telemetry_cache.retain_ids(&visible_ids);
 
-        // Update telemetry cache first, then collect immutable snapshots for sorting & map rendering.
+        // Update telemetry cache first (zero disk I/O), then borrow immutable slices for rendering.
         for s in statuses.values() {
             if visible_ids.contains(s.profile_id.as_str()) {
-                self.telemetry_cache.get_or_update(ctx.paths, s);
+                let disk = self.disk_telemetry.get(&s.profile_id);
+                self.telemetry_cache
+                    .update(s, disk, self.disk_telemetry_rev);
             }
         }
 
         struct Row<'a> {
             status: &'a InstanceStatus,
-            summary: LogSummary,
-            bot_tel: Option<BotTelemetry>,
+            summary: &'a LogSummary,
+            bot_tel: Option<&'a BotTelemetry>,
         }
 
         let mut all_visible: Vec<Row<'_>> = statuses
             .values()
             .filter(|s| visible_ids.contains(s.profile_id.as_str()))
-            .map(|s| {
-                let (sum, bt) = self.telemetry_cache.get_or_update(ctx.paths, s);
-                Row {
-                    status: s,
-                    summary: sum.clone(),
-                    bot_tel: bt.cloned(),
-                }
+            .filter_map(|s| {
+                self.telemetry_cache
+                    .get(&s.profile_id)
+                    .map(|(summary, bot_tel)| Row {
+                        status: s,
+                        summary,
+                        bot_tel,
+                    })
             })
             .collect();
 
@@ -170,7 +179,7 @@ impl WallState {
                 has_issue(
                     r.status,
                     self.win_telemetry.get(&r.status.profile_id),
-                    &r.summary,
+                    r.summary,
                 )
             })
             .map(|r| r.status.profile_id.clone())
@@ -302,7 +311,7 @@ impl WallState {
             let markers: Vec<FleetMapMarker> = all_visible
                 .iter()
                 .filter_map(|r| {
-                    let bt = r.bot_tel.as_ref()?;
+                    let bt = r.bot_tel?;
                     let pos = bt.position?;
                     Some(FleetMapMarker {
                         profile_id: r.status.profile_id.clone(),
@@ -315,7 +324,7 @@ impl WallState {
                         has_issue: has_issue(
                             r.status,
                             self.win_telemetry.get(&r.status.profile_id),
-                            &r.summary,
+                            r.summary,
                         ),
                         is_bot: is_bot(r.status),
                     })
@@ -338,7 +347,7 @@ impl WallState {
                 WallFilter::Issues => has_issue(
                     r.status,
                     self.win_telemetry.get(&r.status.profile_id),
-                    &r.summary,
+                    r.summary,
                 ),
             })
             .filter(|r| {
@@ -418,8 +427,8 @@ impl WallState {
                                     status: r.status,
                                     profile: profiles.get(pid),
                                     is_bot: is_bot(r.status),
-                                    log: &r.summary,
-                                    bot_tel: r.bot_tel.as_ref(),
+                                    log: r.summary,
+                                    bot_tel: r.bot_tel,
                                     win_tel: self.win_telemetry.get(pid),
                                     thumb: self.thumbs.get(pid),
                                     highlighted: self.highlighted_profile_id.as_deref()
@@ -444,6 +453,7 @@ impl WallState {
     fn sync_with_capture(&mut self, ctx: &egui::Context, live: &[&InstanceStatus]) {
         let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.visible_until = Some(Instant::now() + Duration::from_millis(1500));
+        sh.telemetry_ids = live.iter().map(|s| s.profile_id.clone()).collect();
         sh.targets = live
             .iter()
             .filter(|s| s.state == InstanceState::Running)
@@ -454,6 +464,14 @@ impl WallState {
         self.thumbs.retain(|id, _| wanted.contains(id.as_str()));
         self.win_telemetry
             .retain(|id, _| wanted.contains(id.as_str()));
+
+        if sh.disk_telemetry_rev != self.disk_telemetry_rev {
+            self.disk_telemetry_rev = sh.disk_telemetry_rev;
+            self.disk_telemetry = sh.disk_telemetry.clone();
+        }
+        let live_ids: HashSet<&str> = live.iter().map(|s| s.profile_id.as_str()).collect();
+        self.disk_telemetry
+            .retain(|id, _| live_ids.contains(id.as_str()));
 
         for (id, cap) in sh.frames.iter_mut() {
             self.win_telemetry.insert(id.clone(), cap.telemetry.clone());

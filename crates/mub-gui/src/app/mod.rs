@@ -407,6 +407,7 @@ impl MubApp {
         });
 
         let archive = ArchiveViewState::new(&paths);
+        let wall = WallState::new(&cc.egui_ctx, paths.clone());
 
         Self {
             rt,
@@ -483,7 +484,7 @@ impl MubApp {
             importing_pack: false,
             instance_detail: InstanceDetailState::new(first_profile_id.clone().unwrap_or_default()),
             mods_view: ModsViewState::new(first_profile_id.clone()),
-            wall: WallState::new(&cc.egui_ctx),
+            wall,
             replays: ReplaysViewState::new(),
             archive,
             new_offline_name: String::new(),

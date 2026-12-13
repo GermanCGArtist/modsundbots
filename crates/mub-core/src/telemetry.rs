@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -153,8 +153,73 @@ pub fn read_inprogress_replay_sidecar(
     best.map(|(_, s)| s)
 }
 
+/// Scan `replays/raw/` once and return the newest `.inprogress.manhattan-clip.json` sidecar
+/// keyed by `profile_id`.
+pub fn read_all_inprogress_replay_sidecars(paths: &AppPaths) -> HashMap<String, InProgressSidecar> {
+    let mut out = HashMap::new();
+    let raw_dir = paths.replays_raw_dir();
+    if !raw_dir.is_dir() {
+        return out;
+    }
+    let mut best: HashMap<String, (SystemTime, InProgressSidecar)> = HashMap::new();
+    scan_all_inprogress_sidecars(&raw_dir, 2, &mut best);
+    for (pid, (_, sidecar)) in best {
+        out.insert(pid, sidecar);
+    }
+    out
+}
+
+fn scan_all_inprogress_sidecars(
+    dir: &Path,
+    depth: usize,
+    best: &mut HashMap<String, (SystemTime, InProgressSidecar)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let p = entry.path();
+        if ft.is_dir() {
+            if depth > 0 {
+                scan_all_inprogress_sidecars(&p, depth - 1, best);
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(INPROGRESS_SIDECAR_SUFFIX) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(sidecar) = serde_json::from_str::<InProgressSidecar>(&raw) else {
+            continue;
+        };
+        let Some(pid) = sidecar.profile_id.clone().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        let replace = best.get(&pid).is_none_or(|(prev, _)| mtime > *prev);
+        if replace {
+            best.insert(pid, (mtime, sidecar));
+        }
+    }
+}
+
 fn scan_inprogress_sidecars(
-    dir: &PathBuf,
+    dir: &Path,
     profile_id: &str,
     depth: usize,
     best: &mut Option<(SystemTime, InProgressSidecar)>,
@@ -163,11 +228,17 @@ fn scan_inprogress_sidecars(
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             if depth > 0 {
                 scan_inprogress_sidecars(&p, profile_id, depth - 1, best);
             }
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -340,19 +411,15 @@ pub fn extract_log_telemetry(logs: &VecDeque<String>) -> (LogSummary, Option<Bot
     (summary, telemetry)
 }
 
-/// Resolve full Bot Wall telemetry using Priority 1 (`mub-telemetry.json`), Priority 2
-/// (`.inprogress.manhattan-clip.json`), and Priority 3 (log heuristics).
-pub fn resolve_bot_telemetry(
-    paths: &AppPaths,
-    profile_id: &str,
-    logs: &VecDeque<String>,
-) -> (LogSummary, Option<BotTelemetry>) {
-    let (summary, log_tel) = extract_log_telemetry(logs);
-    let json_tel = read_telemetry_file(paths, profile_id, 60);
-    let replay_sidecar = read_inprogress_replay_sidecar(paths, profile_id);
-
+/// Merge already-parsed telemetry inputs using Priority 1 (`mub-telemetry.json`), Priority 2
+/// (`.inprogress.manhattan-clip.json`), and Priority 3 (log heuristics), performing zero disk I/O.
+pub fn merge_bot_telemetry(
+    log_tel: Option<BotTelemetry>,
+    json_tel: Option<BotTelemetryFile>,
+    replay_sidecar: Option<InProgressSidecar>,
+) -> Option<BotTelemetry> {
     if json_tel.is_none() && replay_sidecar.is_none() {
-        return (summary, log_tel);
+        return log_tel;
     }
 
     let mut merged = log_tel.unwrap_or(BotTelemetry {
@@ -416,7 +483,21 @@ pub fn resolve_bot_telemetry(
         }
     }
 
-    (summary, Some(merged))
+    Some(merged)
+}
+
+/// Resolve full Bot Wall telemetry using Priority 1 (`mub-telemetry.json`), Priority 2
+/// (`.inprogress.manhattan-clip.json`), and Priority 3 (log heuristics).
+pub fn resolve_bot_telemetry(
+    paths: &AppPaths,
+    profile_id: &str,
+    logs: &VecDeque<String>,
+) -> (LogSummary, Option<BotTelemetry>) {
+    let (summary, log_tel) = extract_log_telemetry(logs);
+    let json_tel = read_telemetry_file(paths, profile_id, 60);
+    let replay_sidecar = read_inprogress_replay_sidecar(paths, profile_id);
+    let merged = merge_bot_telemetry(log_tel, json_tel, replay_sidecar);
+    (summary, merged)
 }
 
 fn parse_dimension_from_line(lower: &str) -> Option<String> {
@@ -625,6 +706,65 @@ mod tests {
         assert_eq!(tel2.dimension.as_deref(), Some("minecraft:the_nether"));
         assert_eq!(tel2.objective.as_deref(), Some("Placing Tower Layer 3/10"));
         assert_eq!(tel2.position.unwrap().x, 10.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_sidecar_scan_and_merge_priority_respects_order() {
+        let dir = std::env::temp_dir().join(format!("mub-batch-tel-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_root(&dir);
+        let sess_dir = paths.replays_raw_dir().join("sess-1");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let sc_old = InProgressSidecar {
+            schema_version: 1,
+            job_id: "job-old".into(),
+            project_name: "OldProj".into(),
+            session_id: "sess-1".into(),
+            slot_id: "slot-0".into(),
+            segment_seq: 1,
+            bot_name: "BotA".into(),
+            bot_uuid: "00000000-0000-0000-0000-000000000001".into(),
+            profile_id: Some("bot-a".into()),
+            world: None,
+            dimension: "minecraft:overworld".into(),
+            mc_version: "1.21.4".into(),
+            start_utc_ms: 1000,
+            start_reason: "manual".into(),
+            pid: 1,
+            flashback_temp_dir: None,
+        };
+        let mut sc_new = sc_old.clone();
+        sc_new.project_name = "NewProj".into();
+        sc_new.job_id = "job-new".into();
+        sc_new.segment_seq = 2;
+
+        std::fs::write(
+            sess_dir.join(format!("clip_old{INPROGRESS_SIDECAR_SUFFIX}")),
+            serde_json::to_string(&sc_old).unwrap(),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            sess_dir.join(format!("clip_new{INPROGRESS_SIDECAR_SUFFIX}")),
+            serde_json::to_string(&sc_new).unwrap(),
+        )
+        .unwrap();
+
+        let map = read_all_inprogress_replay_sidecars(&paths);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["bot-a"].project_name, "NewProj");
+
+        let jf = BotTelemetryFile {
+            schema_version: 1,
+            objective: Some("Direct JSON Objective".into()),
+            ..Default::default()
+        };
+        let merged = merge_bot_telemetry(None, Some(jf), map.get("bot-a").cloned()).unwrap();
+        assert_eq!(merged.source, TelemetrySource::JsonSidecar);
+        assert_eq!(merged.objective.as_deref(), Some("Direct JSON Objective"));
+        assert_eq!(merged.project_name.as_deref(), Some("NewProj"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

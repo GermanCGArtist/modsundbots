@@ -93,7 +93,8 @@ pub use running::{RunningRecord, RunningStore};
 pub use soho;
 pub use telemetry::{
     BotActivity, BotPosition, BotTelemetry, BotTelemetryFile, LogSummary, TelemetrySource,
-    resolve_bot_telemetry, telemetry_file_path,
+    extract_log_telemetry, merge_bot_telemetry, read_all_inprogress_replay_sidecars,
+    read_telemetry_file, resolve_bot_telemetry, telemetry_file_path,
 };
 pub use updater::{
     CURRENT_VERSION as APP_VERSION, InstalledUpdateResult, UpdateCheckResult, check_for_updates,
