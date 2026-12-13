@@ -50,14 +50,15 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn is_transient_rename_error(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
+    let denied = err.kind() == std::io::ErrorKind::PermissionDenied;
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
-        return true;
+    {
+        denied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        denied
+    }
 }
 
 /// Atomically serialize `value` as pretty JSON to `path`.
