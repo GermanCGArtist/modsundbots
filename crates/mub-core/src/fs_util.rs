@@ -105,6 +105,9 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
 /// Validate and normalize a relative archive entry path against zip-slip traversal.
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
     let normalized = raw.replace('\\', "/");
+    if normalized.contains(':') || normalized.contains('\0') {
+        return Err(MubError::Modpack(format!("Unsafe path '{raw}' in archive")));
+    }
     let mut clean = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
