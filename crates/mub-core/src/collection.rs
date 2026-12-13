@@ -74,12 +74,7 @@ impl BotCollectionStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        crate::fs_util::atomic_write_json(path, self)
     }
 
     pub fn get(&self, id: &str) -> Option<&BotCollection> {

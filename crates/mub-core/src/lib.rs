@@ -3,11 +3,13 @@ pub mod archive;
 pub mod catalog;
 pub mod collection;
 pub mod curseforge;
+pub mod diagnostics;
 pub mod error;
+pub mod fs_util;
 pub mod github;
+pub mod http;
 pub mod java;
 pub mod launcher;
-pub mod window;
 pub mod modpack;
 pub mod modrinth;
 pub mod mojang;
@@ -15,25 +17,29 @@ pub mod paths;
 pub mod profile;
 pub mod replay;
 pub mod running;
+pub mod telemetry;
 pub mod updater;
+pub mod window;
 
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
 pub use archive::{
     ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
-    ArchiveRepoStore, ArchiveSnapshot, ImportedResticInfo, RebuildScope, RebuildTarget, RepoSource,
-    SohoBackupMode, SohoIndexReport, SohoVerifyReport, ToolHealth, available_disk_bytes,
+    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, ImportedResticInfo, RebuildRequest,
+    RebuildScope, RebuildTarget, RepoSource, SohoBackupMode, SohoBackupReport, SohoIndexReport,
+    SohoRepoStats, SohoVerifyReport, ToolHealth, available_disk_bytes, backup_soho_snapshot,
     check_repo, check_tool_health, compare_day_labels, connect_google_drive,
-    import_existing_restic_repo, import_existing_soho_repo, index_soho_repo, init_local_repo,
-    init_local_soho_repo, install_rclone_tool, install_restic_tool, list_snapshots,
-    measure_local_repo_bytes, rebuild_snapshots, repair_soho_repo, resolve_tool_binary,
-    run_archive_queue, scan_dropped_paths, sync_repo_to_gdrive,
+    import_existing_restic_repo, import_existing_soho_repo, index_soho_repo, index_soho_repo_path,
+    init_local_repo, init_local_soho_repo, install_rclone_tool, install_restic_tool,
+    list_snapshots, list_soho_stats, measure_local_repo_bytes, rebuild_snapshots, repair_soho_repo,
+    repair_soho_repo_path, resolve_tool_binary, restore_soho_snapshot, run_archive_queue,
+    scan_dropped_paths, sync_repo_to_gdrive, verify_soho_repo,
 };
-pub use soho;
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
     CatalogSearchResponse, CatalogSort, CatalogVersion, ContentKind, ContentSource,
-    ContentUpdateInfo, DownloadProgress, InstalledContentItem, InstalledContentMeta, SourceFilter,
-    WorldInfo, list_installed_content, list_saved_worlds, remove_installed_content,
+    ContentUpdateInfo, DownloadProgress, FleetUpdateOptions, FleetUpdateProgress,
+    FleetUpdateReport, InstalledContentItem, InstalledContentMeta, ProfileUpdateSummary,
+    SourceFilter, WorldInfo, list_installed_content, list_saved_worlds, remove_installed_content,
     sync_content_to_profiles, toggle_installed_content,
 };
 pub use collection::{BotCollection, BotCollectionStore};
@@ -43,6 +49,7 @@ pub use curseforge::{
     CfFingerprintResult, CfHash, CfLinks, CfMod, CfPagination, CfSearchResponse, CurseForgeClient,
     MC_GAME_ID, compute_murmur2_fingerprint,
 };
+pub use diagnostics::build_instance_diagnostics;
 pub use error::{MubError, Result};
 pub use github::{
     DEFAULT_GITHUB_OWNER, FEATURED_GITHUB_REPOS, GhAsset, GhRelease, GhRepo, GitHubClient,
@@ -57,7 +64,6 @@ pub use launcher::{
     InstanceManager, InstanceState, InstanceStatus, detect_session_restart_error,
     prepare_profile_version,
 };
-pub use running::{RunningRecord, RunningStore};
 pub use modpack::{
     ModpackImportResult, MrpackEnv, MrpackFile, MrpackIndex, RestrictedPackFile, export_mrpack,
     import_curseforge_pack, import_mrpack, install_modpack_from_catalog,
@@ -65,7 +71,7 @@ pub use modpack::{
 pub use modrinth::{
     InstalledMod, ModrinthClient, ModrinthEnvironment, ModrinthGalleryItem, ModrinthHit,
     ModrinthLicense, ModrinthProject, ModrinthSearchResponse, ModrinthSort, ModrinthVersion,
-    list_installed_mods, list_installed_project_ids, remove_installed_mod, toggle_installed_mod,
+    list_installed_mods, remove_installed_mod,
 };
 pub use mojang::{LoaderVersionInfo, PreparedVersion, VersionManager};
 pub use paths::{AppPaths, open_in_file_manager};
@@ -78,10 +84,16 @@ pub use replay::{
     MARKER_COLOR_ROTATION, OrphanedTempRecording, PathSample, ReplayClip, ReplayIndex,
     ReplaySession, ReplaySessionStatus, ReplayWorkspaceScan, SpliceOptions, SpliceProgress,
     SpliceResult, SplicedReplayRecord, TimelineGap, archive_raw_session, clip_preview_path,
-    delete_raw_session, detect_modrinth_replay_targets, extract_clip_icon, is_pid_alive, load_replay_index,
-    record_replay_export, record_spliced_replay, recover_orphaned_recording,
+    delete_raw_session, detect_modrinth_replay_targets, extract_clip_icon, is_pid_alive,
+    load_replay_index, record_replay_export, record_spliced_replay, recover_orphaned_recording,
     resolve_replay_target_dir, resolve_spliced_replay_path, save_replay_index,
     scan_replay_workspace, send_replay_to_target, splice_replays, splice_session,
+};
+pub use running::{RunningRecord, RunningStore};
+pub use soho;
+pub use telemetry::{
+    BotActivity, BotPosition, BotTelemetry, BotTelemetryFile, LogSummary, TelemetrySource,
+    resolve_bot_telemetry, telemetry_file_path,
 };
 pub use updater::{
     CURRENT_VERSION as APP_VERSION, InstalledUpdateResult, UpdateCheckResult, check_for_updates,
@@ -173,10 +185,12 @@ mod tests {
         let reloaded_settings = LauncherSettings::load(&paths.settings_file()).unwrap();
         assert_eq!(reloaded_settings.theme_palette, "tokyo_night");
         assert!(reloaded_settings.is_github_repo_disabled("GermanCGArtist/Stage"));
-        assert!(reloaded_settings
-            .github_mod_repos
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case("GermanCGArtist/Neurath")));
+        assert!(
+            reloaded_settings
+                .github_mod_repos
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case("GermanCGArtist/Neurath"))
+        );
 
         // Legacy profiles.json without group, playtime_secs, source_pack
         let legacy_profiles_json = r#"{
@@ -226,7 +240,11 @@ mod tests {
         let reloaded = ProfileStore::load(&paths.profiles_file()).unwrap();
         assert_eq!(reloaded.profiles.len(), 2);
         assert_eq!(
-            reloaded.find_by_name("QuiltClone").unwrap().group.as_deref(),
+            reloaded
+                .find_by_name("QuiltClone")
+                .unwrap()
+                .group
+                .as_deref(),
             Some("builders")
         );
 
@@ -428,19 +446,13 @@ mod tests {
         assert_eq!(imported.profile.source_pack.as_deref(), Some("PackSource"));
         assert_eq!(imported.extracted_overrides, 2);
         assert_eq!(
-            std::fs::read_to_string(
-                paths.config_dir(&imported.profile.id).join("sample.toml")
-            )
-            .unwrap(),
+            std::fs::read_to_string(paths.config_dir(&imported.profile.id).join("sample.toml"))
+                .unwrap(),
             "key = true\n"
         );
         assert_eq!(
-            std::fs::read_to_string(
-                paths
-                    .instance_dir(&imported.profile.id)
-                    .join("options.txt")
-            )
-            .unwrap(),
+            std::fs::read_to_string(paths.instance_dir(&imported.profile.id).join("options.txt"))
+                .unwrap(),
             "fov:1.0\n"
         );
 

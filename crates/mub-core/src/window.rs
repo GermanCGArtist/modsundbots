@@ -188,10 +188,10 @@ mod imp {
         GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, HWND_BOTTOM, IsHungAppWindow, IsIconic, IsWindowVisible,
         PostMessageW, RemovePropW, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_ASYNCWINDOWPOS, SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE,
+        SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
         SWP_NOZORDER, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        ShowWindowAsync, WA_INACTIVE, WM_ACTIVATE, WM_KILLFOCUS, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        ShowWindowAsync, WA_INACTIVE, WM_ACTIVATE, WM_KILLFOCUS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
 
     const PW_CLIENTONLY: u32 = 1;
@@ -277,7 +277,11 @@ mod imp {
     }
 
     pub fn set_parked(h: Hwnd, park: bool) -> bool {
-        let (p_parked, p_pos, p_ex) = (prop_name(PROP_PARKED), prop_name(PROP_POS), prop_name(PROP_EXSTYLE));
+        let (p_parked, p_pos, p_ex) = (
+            prop_name(PROP_PARKED),
+            prop_name(PROP_POS),
+            prop_name(PROP_EXSTYLE),
+        );
         dpi_aware(|| unsafe {
             let w = hwnd(h);
             if park {
@@ -296,7 +300,9 @@ mod imp {
                     & !(WS_EX_APPWINDOW as isize);
                 SetWindowLongPtrW(w, GWL_EXSTYLE, new_ex);
                 // Far right of the whole virtual desktop, so no monitor ever shows it, and drop to bottom of Z-order.
-                let x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 4000;
+                let x = GetSystemMetrics(SM_XVIRTUALSCREEN)
+                    + GetSystemMetrics(SM_CXVIRTUALSCREEN)
+                    + 4000;
                 let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
                 let moved = SetWindowPos(
                     w,
@@ -451,11 +457,27 @@ mod imp {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             let mut ok = PrintWindow(hwnd(h), mdc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
-                && GetDIBits(mdc, bmp, 0, hgt as u32, buf.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS) != 0
+                && GetDIBits(
+                    mdc,
+                    bmp,
+                    0,
+                    hgt as u32,
+                    buf.as_mut_ptr().cast(),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                ) != 0
                 && buf.iter().any(|&b| b != 0);
             if !ok {
                 ok = PrintWindow(hwnd(h), mdc, PW_CLIENTONLY) != 0
-                    && GetDIBits(mdc, bmp, 0, hgt as u32, buf.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS) != 0;
+                    && GetDIBits(
+                        mdc,
+                        bmp,
+                        0,
+                        hgt as u32,
+                        buf.as_mut_ptr().cast(),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    ) != 0;
             }
             SelectObject(mdc, old);
             DeleteObject(bmp);
@@ -476,7 +498,11 @@ mod imp {
         }
     }
 
-    fn with_process<T>(pid: u32, access: u32, f: impl FnOnce(*mut c_void) -> Option<T>) -> Option<T> {
+    fn with_process<T>(
+        pid: u32,
+        access: u32,
+        f: impl FnOnce(*mut c_void) -> Option<T>,
+    ) -> Option<T> {
         unsafe {
             let h = OpenProcess(access, 0, pid);
             if h.is_null() {
@@ -509,8 +535,7 @@ mod imp {
         with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
             let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
             pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            (K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0)
-                .then_some(pmc.WorkingSetSize as u64)
+            (K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0).then_some(pmc.WorkingSetSize as u64)
         })
     }
 
@@ -547,6 +572,17 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::{Frame, Hwnd};
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn sysconf(name: std::os::raw::c_int) -> std::os::raw::c_long;
+    }
+
     pub fn all_top_windows() -> Vec<(Hwnd, u32)> {
         Vec::new()
     }
@@ -571,15 +607,46 @@ mod imp {
         None
     }
     pub fn process_alive(pid: u32) -> bool {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        #[cfg(unix)]
+        {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return false;
+            }
+            let rc = unsafe { kill(pid as std::os::raw::c_int, 0) };
+            if rc == 0 {
+                return true;
+            }
+            const EPERM: i32 = 1;
+            std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
     }
     pub fn process_start_time(_pid: u32) -> Option<u64> {
         None
     }
     pub fn process_memory_bytes(pid: u32) -> Option<u64> {
-        let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-        let rss_pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
-        Some(rss_pages.saturating_mul(4096))
+        #[cfg(target_os = "linux")]
+        {
+            let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+            let rss_pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
+            const SC_PAGESIZE: std::os::raw::c_int = 30;
+            let page_size = unsafe { sysconf(SC_PAGESIZE) };
+            let page = if page_size > 0 {
+                page_size as u64
+            } else {
+                4096
+            };
+            Some(rss_pages.saturating_mul(page))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            None
+        }
     }
     pub fn process_cpu_time_100ns(_pid: u32) -> Option<u64> {
         None
@@ -587,8 +654,20 @@ mod imp {
     pub fn process_exe_path(_pid: u32) -> Option<String> {
         None
     }
-    pub fn terminate(_pid: u32) -> bool {
-        false
+    pub fn terminate(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return false;
+            }
+            const SIGTERM: std::os::raw::c_int = 15;
+            unsafe { kill(pid as std::os::raw::c_int, SIGTERM) == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
     }
 }
 
@@ -619,6 +698,12 @@ mod tests {
         assert!(!process_alive(pid));
         assert!(process_start_time(pid).is_none());
         assert_eq!(hide_pid(pid), 0);
+    }
+
+    #[test]
+    fn own_process_is_alive() {
+        let pid = std::process::id();
+        assert!(process_alive(pid));
     }
 
     #[cfg(windows)]

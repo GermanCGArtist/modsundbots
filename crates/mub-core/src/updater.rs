@@ -9,6 +9,7 @@ use tar::Archive;
 use zip::ZipArchive;
 
 use crate::error::{MubError, Result};
+use crate::http;
 
 pub const GITHUB_OWNER: &str = "GermanCGArtist";
 pub const GITHUB_REPO: &str = "modsundbots";
@@ -45,17 +46,20 @@ enum BinaryRole {
 
 fn classify_binary_role(name: &str) -> BinaryRole {
     let mut stem = name.trim().to_ascii_lowercase();
-    loop {
-        if let Some(stripped) = stem.strip_suffix(".old").or_else(|| stem.strip_suffix(".new")) {
-            stem = stripped.to_string();
-        } else {
-            break;
-        }
+    while let Some(stripped) = stem
+        .strip_suffix(".old")
+        .or_else(|| stem.strip_suffix(".new"))
+    {
+        stem = stripped.to_string();
     }
     if let Some(stripped) = stem.strip_suffix(".exe") {
         stem = stripped.to_string();
     }
-    if stem == "mub" || stem.starts_with("mub ") || stem.starts_with("mub-") || stem.starts_with("mub_") {
+    if stem == "mub"
+        || stem.starts_with("mub ")
+        || stem.starts_with("mub-")
+        || stem.starts_with("mub_")
+    {
         BinaryRole::Cli
     } else {
         BinaryRole::Gui
@@ -63,7 +67,10 @@ fn classify_binary_role(name: &str) -> BinaryRole {
 }
 
 fn paths_same_filename(a: &Path, b: &Path) -> bool {
-    let (Some(na), Some(nb)) = (a.file_name().and_then(|s| s.to_str()), b.file_name().and_then(|s| s.to_str())) else {
+    let (Some(na), Some(nb)) = (
+        a.file_name().and_then(|s| s.to_str()),
+        b.file_name().and_then(|s| s.to_str()),
+    ) else {
         return false;
     };
     if cfg!(windows) {
@@ -127,16 +134,26 @@ fn preferred_asset_names(running_bin_name: &str) -> Vec<&'static str> {
     match (os, arch) {
         ("windows", "x86_64") => {
             if classify_binary_role(running_bin_name) == BinaryRole::Cli {
-                vec!["modsundbots-windows-x86_64.zip", "mub.exe", "modsundbots.exe"]
+                vec![
+                    "modsundbots-windows-x86_64.zip",
+                    "mub.exe",
+                    "modsundbots.exe",
+                ]
             } else {
                 vec!["modsundbots-windows-x86_64.zip", "modsundbots.exe"]
             }
         }
-        ("windows", "aarch64") => vec!["modsundbots-windows-arm64.zip", "modsundbots-windows-x86_64.zip"],
+        ("windows", "aarch64") => vec![
+            "modsundbots-windows-arm64.zip",
+            "modsundbots-windows-x86_64.zip",
+        ],
         ("macos", "aarch64") => vec!["modsundbots-macos-arm64.tar.gz"],
         ("macos", "x86_64") => vec!["modsundbots-macos-x86_64.tar.gz"],
         ("linux", "x86_64") => vec!["modsundbots-linux-x86_64.tar.gz"],
-        ("linux", "aarch64") => vec!["modsundbots-linux-arm64.tar.gz", "modsundbots-linux-aarch64.tar.gz"],
+        ("linux", "aarch64") => vec![
+            "modsundbots-linux-arm64.tar.gz",
+            "modsundbots-linux-aarch64.tar.gz",
+        ],
         _ => vec![],
     }
 }
@@ -144,28 +161,24 @@ fn preferred_asset_names(running_bin_name: &str) -> Vec<&'static str> {
 fn select_asset<'a>(assets: &'a [GhAsset], running_bin_name: &str) -> Option<&'a GhAsset> {
     let candidates = preferred_asset_names(running_bin_name);
     for candidate in candidates {
-        if let Some(found) = assets.iter().find(|a| a.name.eq_ignore_ascii_case(candidate)) {
+        if let Some(found) = assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(candidate))
+        {
             return Some(found);
         }
     }
     None
 }
 
-fn build_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| MubError::Launch(format!("Failed to initialize HTTP client: {e}")))
-}
-
 /// Checks GitHub Releases for the latest version of ModsUndBots.
 pub async fn check_for_updates(github_token: Option<&str>) -> Result<UpdateCheckResult> {
-    let client = build_client()?;
+    let client = http::api_client()?;
     let url = format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
 
     let mut req = client
         .get(&url)
-        .header(USER_AGENT, format!("ModsUndBots/{CURRENT_VERSION}"))
+        .header(USER_AGENT, http::USER_AGENT)
         .header(ACCEPT, "application/vnd.github+json");
 
     let token = github_token.map(str::trim).filter(|t| !t.is_empty());
@@ -184,7 +197,7 @@ pub async fn check_for_updates(github_token: Option<&str>) -> Result<UpdateCheck
             let body = resp.text().await.unwrap_or_default();
             format!("GitHub update check failed ({status}): {body}")
         };
-        return Err(MubError::Launch(detail));
+        return Err(MubError::Update(detail));
     }
 
     let release: GhRelease = resp.json().await?;
@@ -219,62 +232,69 @@ pub async fn download_and_install_update(
     check: &UpdateCheckResult,
     github_token: Option<&str>,
 ) -> Result<InstalledUpdateResult> {
-    let asset_name = check.asset_name.as_deref().ok_or_else(|| {
-        MubError::Launch(format!(
-            "No compatible release asset found for {}/{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ))
-    })?;
+    let asset_name = check
+        .asset_name
+        .as_deref()
+        .ok_or_else(|| {
+            MubError::Update(format!(
+                "No compatible release asset found for {}/{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
+        })?
+        .to_string();
 
     let token = github_token.map(str::trim).filter(|t| !t.is_empty());
-    let client = build_client()?;
+    let client = http::download_client()?;
 
     let bytes = if let (Some(tok), Some(api_url)) = (token, check.asset_api_url.as_deref()) {
         let resp = client
             .get(api_url)
-            .header(USER_AGENT, format!("ModsUndBots/{CURRENT_VERSION}"))
+            .header(USER_AGENT, http::USER_AGENT)
             .header(ACCEPT, "application/octet-stream")
             .header(AUTHORIZATION, format!("Bearer {tok}"))
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(MubError::Launch(format!(
-                "Failed to download update asset ({}): HTTP {}",
-                asset_name,
+            return Err(MubError::Update(format!(
+                "Failed to download update asset ({asset_name}): HTTP {}",
                 resp.status()
             )));
         }
-        resp.bytes().await?
+        resp.bytes().await?.to_vec()
     } else if let Some(dl_url) = check.asset_download_url.as_deref() {
         let resp = client
             .get(dl_url)
-            .header(USER_AGENT, format!("ModsUndBots/{CURRENT_VERSION}"))
+            .header(USER_AGENT, http::USER_AGENT)
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(MubError::Launch(format!(
-                "Failed to download update asset ({}): HTTP {}",
-                asset_name,
+            return Err(MubError::Update(format!(
+                "Failed to download update asset ({asset_name}): HTTP {}",
                 resp.status()
             )));
         }
-        resp.bytes().await?
+        resp.bytes().await?.to_vec()
     } else {
-        return Err(MubError::Launch("Release asset has no download URL".into()));
+        return Err(MubError::Update("Release asset has no download URL".into()));
     };
 
-    let current_exe = std::env::current_exe()
-        .map_err(|e| MubError::Launch(format!("Cannot locate current executable: {e}")))?;
+    let new_version = check.latest_version.clone();
+    tokio::task::spawn_blocking(move || -> Result<InstalledUpdateResult> {
+        let current_exe = std::env::current_exe()
+            .map_err(|e| MubError::Update(format!("Cannot locate current executable: {e}")))?;
 
-    let extracted = extract_binaries_from_asset(asset_name, &bytes)?;
-    if extracted.is_empty() {
-        return Err(MubError::Launch(format!(
-            "Update archive '{asset_name}' did not contain any expected binaries"
-        )));
-    }
+        let extracted = extract_binaries_from_asset(&asset_name, &bytes)?;
+        if extracted.is_empty() {
+            return Err(MubError::Update(format!(
+                "Update archive '{asset_name}' did not contain any expected binaries"
+            )));
+        }
 
-    install_extracted_binaries(&current_exe, &check.latest_version, asset_name, extracted)
+        install_extracted_binaries(&current_exe, &new_version, &asset_name, extracted)
+    })
+    .await
+    .map_err(|e| MubError::Update(format!("Update install task failed: {e}")))?
 }
 
 fn install_extracted_binaries(
@@ -326,10 +346,7 @@ fn install_extracted_binaries(
 }
 
 fn is_expected_binary(name: &str) -> bool {
-    matches!(
-        name,
-        "modsundbots" | "modsundbots.exe" | "mub" | "mub.exe"
-    )
+    matches!(name, "modsundbots" | "modsundbots.exe" | "mub" | "mub.exe")
 }
 
 fn extract_binaries_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
@@ -459,7 +476,9 @@ fn is_update_leftover_for_prefix(file_name_lower: &str, prefix_lower: &str) -> b
         return true;
     }
     // Also match PID-suffixed staging files like `<name>.<pid>.old` or `<name>.<pid>.new`
-    if let Some(mid) = rest.strip_suffix(".old").or_else(|| rest.strip_suffix(".new"))
+    if let Some(mid) = rest
+        .strip_suffix(".old")
+        .or_else(|| rest.strip_suffix(".new"))
         && let Some(digits) = mid.strip_prefix('.')
     {
         return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
@@ -479,7 +498,10 @@ fn cleanup_old_update_files_for(current: &Path) {
     ];
     if let Some(cur_name) = current.file_name().and_then(|n| n.to_str()) {
         let lower = cur_name.to_ascii_lowercase();
-        let trimmed = lower.trim_end_matches(".old").trim_end_matches(".new").to_string();
+        let trimmed = lower
+            .trim_end_matches(".old")
+            .trim_end_matches(".new")
+            .to_string();
         if !trimmed.is_empty() && !prefixes.contains(&trimmed) {
             prefixes.push(trimmed);
         }
@@ -497,7 +519,10 @@ fn cleanup_old_update_files_for(current: &Path) {
             continue;
         };
         let lower = fname.to_ascii_lowercase();
-        if prefixes.iter().any(|p| is_update_leftover_for_prefix(&lower, p)) {
+        if prefixes
+            .iter()
+            .any(|p| is_update_leftover_for_prefix(&lower, p))
+        {
             let _ = fs::remove_file(&path);
         }
     }
@@ -561,7 +586,10 @@ mod tests {
     fn classify_binary_role_handles_browser_renamed_exes() {
         assert_eq!(classify_binary_role("modsundbots.exe"), BinaryRole::Gui);
         assert_eq!(classify_binary_role("modsundbots (3).exe"), BinaryRole::Gui);
-        assert_eq!(classify_binary_role("ModsUndBots (1).exe.old"), BinaryRole::Gui);
+        assert_eq!(
+            classify_binary_role("ModsUndBots (1).exe.old"),
+            BinaryRole::Gui
+        );
         assert_eq!(classify_binary_role("mub.exe"), BinaryRole::Cli);
         assert_eq!(classify_binary_role("mub (2).exe"), BinaryRole::Cli);
         assert_eq!(classify_binary_role("mub"), BinaryRole::Cli);

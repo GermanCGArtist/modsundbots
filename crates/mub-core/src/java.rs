@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use futures_util::StreamExt;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{MubError, Result};
+use crate::fs_util;
+use crate::http;
 use crate::paths::AppPaths;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,12 +226,7 @@ fn scan_runtime_tree(dir: &Path, exe_name: &str, depth: usize, out: &mut Vec<Pat
 fn probe_java(path: &Path) -> Option<JavaInstallation> {
     let mut cmd = Command::new(path);
     cmd.arg("-version");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    fs_util::configure_background_std_command(&mut cmd);
     let output = cmd.output().ok()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -425,7 +421,7 @@ pub fn adoptium_jre_url(major: u32) -> Result<String> {
     } else if cfg!(target_os = "linux") {
         "linux"
     } else {
-        return Err(MubError::Launch(
+        return Err(MubError::Java(
             "Automatic Java download is not supported on this operating system".into(),
         ));
     };
@@ -435,7 +431,7 @@ pub fn adoptium_jre_url(major: u32) -> Result<String> {
     } else if cfg!(target_arch = "aarch64") {
         "aarch64"
     } else {
-        return Err(MubError::Launch(
+        return Err(MubError::Java(
             "Automatic Java download is not supported on this CPU architecture".into(),
         ));
     };
@@ -449,7 +445,11 @@ fn runtime_download_lock(major: u32) -> Arc<AsyncMutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<u32, Arc<AsyncMutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(guard.entry(major).or_insert_with(|| Arc::new(AsyncMutex::new(()))))
+    Arc::clone(
+        guard
+            .entry(major)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
 }
 
 /// Resolve a compatible Java executable for `mc_version`, automatically downloading and caching
@@ -491,6 +491,22 @@ pub async fn ensure_java_for_mc(
     let lock = runtime_download_lock(download_major);
     let _guard = lock.lock().await;
 
+    // Cross-process lock so concurrent CLI/MCP/GUI launches don't race on `runtimes/java-{major}`.
+    let runtimes_dir_for_lock = paths.runtimes_dir();
+    let _cross_lock = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        std::fs::create_dir_all(&runtimes_dir_for_lock)?;
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(runtimes_dir_for_lock.join(format!(".java-{download_major}.lock")))?;
+        lock_file.lock_exclusive()?;
+        Ok(lock_file)
+    })
+    .await
+    .map_err(|e| MubError::Java(format!("Java lock task failed: {e}")))??;
+
     // Re-check after acquiring lock in case a concurrent bot launch just finished downloading it.
     let paths_recheck = paths.clone();
     let mc_recheck = mc_version.to_string();
@@ -508,7 +524,7 @@ pub async fn ensure_java_for_mc(
 
     let url = adoptium_jre_url(download_major)?;
     let runtimes_dir = paths.runtimes_dir();
-    std::fs::create_dir_all(&runtimes_dir)?;
+    tokio::fs::create_dir_all(&runtimes_dir).await?;
     let target_dir = runtimes_dir.join(format!("java-{download_major}"));
     let tmp_archive = runtimes_dir.join(format!(
         ".java-{download_major}-{}.download",
@@ -523,34 +539,25 @@ pub async fn ensure_java_for_mc(
         "Java {download_major} not found locally — downloading Eclipse Temurin JRE..."
     ));
 
-    let client = reqwest::Client::builder()
-        .user_agent("ModsUndBots/0.5")
-        .build()?;
-    let resp = client.get(&url).send().await?.error_for_status()?;
-    let total_bytes = resp.content_length();
-    let mut stream = resp.bytes_stream();
-    let mut file = std::fs::File::create(&tmp_archive)?;
-    let mut downloaded: u64 = 0;
+    let client = http::download_client()?;
     let mut last_report: u64 = 0;
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes)?;
-        downloaded += bytes.len() as u64;
+    http::download_to_file_with_progress(client.get(&url), &tmp_archive, |downloaded, total| {
         if downloaded.saturating_sub(last_report) >= 2 * 1024 * 1024 {
             last_report = downloaded;
             let mb = downloaded as f64 / (1024.0 * 1024.0);
-            if let Some(total) = total_bytes {
+            if let Some(total) = total {
                 let total_mb = total as f64 / (1024.0 * 1024.0);
                 on_progress(format!(
                     "Downloading Java {download_major} JRE... {mb:.1} / {total_mb:.1} MB"
                 ));
             } else {
-                on_progress(format!("Downloading Java {download_major} JRE... {mb:.1} MB"));
+                on_progress(format!(
+                    "Downloading Java {download_major} JRE... {mb:.1} MB"
+                ));
             }
         }
-    }
-    drop(file);
+    })
+    .await?;
 
     on_progress(format!("Extracting Java {download_major} JRE..."));
     let archive_path = tmp_archive.clone();
@@ -568,7 +575,7 @@ pub async fn ensure_java_for_mc(
             let mut found = Vec::new();
             scan_runtime_tree(&final_dir, exe_name, 4, &mut found);
             let java_bin = found.into_iter().next().ok_or_else(|| {
-                MubError::Launch(format!(
+                MubError::Java(format!(
                     "Downloaded Java {download_major} archive did not contain {exe_name}"
                 ))
             })?;
@@ -591,7 +598,7 @@ pub async fn ensure_java_for_mc(
         res
     })
     .await
-    .map_err(|e| MubError::Launch(format!("Java extraction task failed: {e}")))??;
+    .map_err(|e| MubError::Java(format!("Java extraction task failed: {e}")))??;
 
     on_progress(format!("Java {download_major} JRE ready."));
     Ok(extracted_java.to_string_lossy().into_owned())

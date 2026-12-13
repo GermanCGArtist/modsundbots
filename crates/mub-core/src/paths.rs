@@ -23,7 +23,7 @@ impl AppPaths {
             });
         }
         let proj = ProjectDirs::from("dev", "modsundbots", "ModsUndBots")
-            .ok_or_else(|| MubError::Launch("Unable to determine OS app data directory".into()))?;
+            .ok_or_else(|| MubError::Paths("Unable to determine OS app data directory".into()))?;
         Ok(Self {
             root: proj.data_local_dir().to_path_buf(),
         })

@@ -1,12 +1,11 @@
-use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::ContentKind;
+use crate::catalog::types::ContentKind;
 use crate::error::{MubError, Result};
+use crate::http;
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
-const USER_AGENT_VALUE: &str = concat!("ModsUndBots/", env!("CARGO_PKG_VERSION"));
 
 pub const DEFAULT_GITHUB_OWNER: &str = "GermanCGArtist";
 
@@ -92,15 +91,8 @@ impl GitHubClient {
         let token = token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("failed to build GitHub reqwest client");
-        let download_http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("failed to build GitHub download reqwest client");
+        let http = http::api_client().unwrap_or_else(|_| reqwest::Client::new());
+        let download_http = http::download_client().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             http,
             download_http,
@@ -119,7 +111,7 @@ impl GitHubClient {
 
     fn apply_api_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut req = req
-            .header(USER_AGENT, USER_AGENT_VALUE)
+            .header(USER_AGENT, http::USER_AGENT)
             .header(ACCEPT, "application/vnd.github+json");
         if let Some(tok) = &self.token {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -145,7 +137,7 @@ impl GitHubClient {
         let mut req = self
             .http
             .get(&url)
-            .header(USER_AGENT, USER_AGENT_VALUE)
+            .header(USER_AGENT, http::USER_AGENT)
             .header(ACCEPT, "application/vnd.github.raw+json");
         if let Some(tok) = &self.token {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -191,7 +183,10 @@ impl GitHubClient {
             let auth_url = format!(
                 "{GITHUB_API_BASE}/user/repos?affiliation=owner&sort=updated&per_page={limit}"
             );
-            if let Ok(resp) = self.apply_api_headers(self.http.get(&auth_url)).send().await
+            if let Ok(resp) = self
+                .apply_api_headers(self.http.get(&auth_url))
+                .send()
+                .await
                 && resp.status().is_success()
                 && let Ok(repos) = resp.json::<Vec<GhRepo>>().await
             {
@@ -205,8 +200,7 @@ impl GitHubClient {
             }
         }
 
-        let url =
-            format!("{GITHUB_API_BASE}/users/{owner}/repos?sort=updated&per_page={limit}");
+        let url = format!("{GITHUB_API_BASE}/users/{owner}/repos?sort=updated&per_page={limit}");
         let resp = self.apply_api_headers(self.http.get(&url)).send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -225,41 +219,22 @@ impl GitHubClient {
     pub async fn download_bytes_with_progress<F>(
         &self,
         url: &str,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<Vec<u8>>
     where
         F: FnMut(u64, Option<u64>),
     {
-        let mut req = self.download_http.get(url).header(USER_AGENT, USER_AGENT_VALUE);
+        let mut req = self
+            .download_http
+            .get(url)
+            .header(USER_AGENT, http::USER_AGENT);
         if url.starts_with("https://api.github.com/") {
             req = req.header(ACCEPT, "application/octet-stream");
             if let Some(tok) = &self.token {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
             }
         }
-        let resp = req.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MubError::Download(format!(
-                "GitHub asset download failed ({status}): {body}"
-            )));
-        }
-        let total = resp.content_length();
-        let mut buf = match total {
-            Some(sz) if sz <= 512 * 1024 * 1024 => Vec::with_capacity(sz as usize),
-            _ => Vec::new(),
-        };
-        on_progress(0, total);
-        let mut downloaded: u64 = 0;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            buf.extend_from_slice(&chunk);
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            on_progress(downloaded, total);
-        }
-        Ok(buf)
+        http::download_bytes_with_progress(req, on_progress).await
     }
 
     pub fn asset_download_url(&self, asset: &GhAsset) -> String {
@@ -484,8 +459,7 @@ mod tests {
 
     #[test]
     fn extracts_mc_versions_and_loaders() {
-        let (vers, loaders) =
-            extract_mc_versions_and_loaders("manhattan-fabric-1.21.4-v1.0.2.jar");
+        let (vers, loaders) = extract_mc_versions_and_loaders("manhattan-fabric-1.21.4-v1.0.2.jar");
         assert_eq!(vers, vec!["1.21.4"]);
         assert_eq!(loaders, vec!["fabric"]);
 
@@ -502,24 +476,25 @@ mod tests {
 
     #[test]
     fn classifies_minecraft_mod_vs_non_mod_repos() {
-        let make_repo = |name: &str, lang: Option<&str>, archived: bool, desc: Option<&str>| GhRepo {
-            id: 1,
-            name: name.to_string(),
-            full_name: format!("GermanCGArtist/{name}"),
-            owner: GhOwner {
-                login: "GermanCGArtist".to_string(),
-                avatar_url: None,
-            },
-            description: desc.map(ToString::to_string),
-            html_url: format!("https://github.com/GermanCGArtist/{name}"),
-            stargazers_count: 0,
-            topics: Vec::new(),
-            license: None,
-            private: false,
-            archived,
-            language: lang.map(ToString::to_string),
-            updated_at: None,
-        };
+        let make_repo =
+            |name: &str, lang: Option<&str>, archived: bool, desc: Option<&str>| GhRepo {
+                id: 1,
+                name: name.to_string(),
+                full_name: format!("GermanCGArtist/{name}"),
+                owner: GhOwner {
+                    login: "GermanCGArtist".to_string(),
+                    avatar_url: None,
+                },
+                description: desc.map(ToString::to_string),
+                html_url: format!("https://github.com/GermanCGArtist/{name}"),
+                stargazers_count: 0,
+                topics: Vec::new(),
+                license: None,
+                private: false,
+                archived,
+                language: lang.map(ToString::to_string),
+                updated_at: None,
+            };
         let jar_release = GhRelease {
             id: 10,
             tag_name: "v2.35.1".to_string(),
@@ -572,7 +547,11 @@ mod tests {
         ));
 
         let blender = make_repo("blender-batch-renderer", Some("Python"), true, None);
-        assert!(!classify_minecraft_mod_repo(&blender, None, ContentKind::Mod));
+        assert!(!classify_minecraft_mod_repo(
+            &blender,
+            None,
+            ContentKind::Mod
+        ));
 
         let liskov = make_repo("Liskov", Some("Java"), false, None);
         assert!(classify_minecraft_mod_repo(&liskov, None, ContentKind::Mod));

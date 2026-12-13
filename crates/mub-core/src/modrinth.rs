@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
 
 use crate::error::{MubError, Result};
+use crate::fs_util;
+use crate::http;
 use crate::paths::AppPaths;
 use crate::profile::ModLoader;
 
@@ -183,11 +183,7 @@ impl Default for ModrinthClient {
 
 impl ModrinthClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .user_agent("ModsUndBots/0.2.0 (https://github.com/modsundbots)")
-            .pool_max_idle_per_host(16)
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let http = http::api_client().unwrap_or_else(|_| Client::new());
         Self { http }
     }
 
@@ -447,33 +443,12 @@ impl ModrinthClient {
     pub(crate) async fn download_bytes_with_progress<F>(
         &self,
         url: &str,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<Vec<u8>>
     where
         F: FnMut(u64, Option<u64>),
     {
-        let resp = self.http.get(url).send().await?;
-        if !resp.status().is_success() {
-            return Err(MubError::Download(format!(
-                "GET {url} failed with status {}",
-                resp.status()
-            )));
-        }
-        let total = resp.content_length();
-        let mut buf = match total {
-            Some(sz) if sz <= 512 * 1024 * 1024 => Vec::with_capacity(sz as usize),
-            _ => Vec::new(),
-        };
-        on_progress(0, total);
-        let mut downloaded: u64 = 0;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            buf.extend_from_slice(&chunk);
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            on_progress(downloaded, total);
-        }
-        Ok(buf)
+        http::download_bytes_with_progress(self.http.get(url), on_progress).await
     }
 
     /// Download and install a `ModrinthVersion` AND its required dependencies into `profile_ids`.
@@ -554,9 +529,7 @@ impl ModrinthClient {
 
         let bytes = resp.bytes().await?;
         if let Some(expected_sha1) = file.hashes.get("sha1") {
-            let mut hasher = Sha1::new();
-            hasher.update(&bytes);
-            let actual = hex::encode(hasher.finalize());
+            let actual = fs_util::sha1_hex(&bytes);
             if !actual.eq_ignore_ascii_case(expected_sha1) {
                 return Err(MubError::Download(format!(
                     "SHA-1 mismatch for '{}': expected {expected_sha1}, got {actual}",
@@ -565,21 +538,22 @@ impl ModrinthClient {
             }
         }
 
+        let safe_name = fs_util::sanitize_filename(&file.filename)?;
         for pid in profile_ids {
             let mods_dir = paths.mods_dir(pid);
             std::fs::create_dir_all(&mods_dir)?;
-            std::fs::write(mods_dir.join(&file.filename), &bytes)?;
+            fs_util::atomic_write_bytes(&mods_dir.join(&safe_name), &bytes)?;
             record_installed_mod(
                 paths,
                 pid,
                 &version.project_id,
                 &version.id,
                 &version.version_number,
-                &file.filename,
+                &safe_name,
             )?;
         }
 
-        Ok(file.filename.clone())
+        Ok(safe_name)
     }
 }
 
@@ -623,31 +597,8 @@ fn record_installed_mod(
             filename: filename.to_string(),
         },
     );
-    std::fs::write(path, serde_json::to_string_pretty(&manifest)?)?;
+    fs_util::atomic_write_json(&path, &manifest)?;
     Ok(())
-}
-
-/// Returns the set of Modrinth `project_id`s currently installed (and present on disk) in `profile_id`.
-pub fn list_installed_project_ids(paths: &AppPaths, profile_id: &str) -> HashSet<String> {
-    let path = manifest_path(paths, profile_id);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return HashSet::new();
-    };
-    let Ok(manifest) = serde_json::from_str::<InstalledModManifest>(&raw) else {
-        return HashSet::new();
-    };
-    let mods_dir = paths.mods_dir(profile_id);
-    manifest
-        .mods
-        .into_iter()
-        .filter(|(_, entry)| {
-            mods_dir.join(&entry.filename).exists()
-                || mods_dir
-                    .join(format!("{}.disabled", entry.filename))
-                    .exists()
-        })
-        .map(|(pid, _)| pid)
-        .collect()
 }
 
 pub fn list_installed_mods(paths: &AppPaths, profile_id: &str) -> Result<Vec<InstalledMod>> {
@@ -683,21 +634,6 @@ pub fn list_installed_mods(paths: &AppPaths, profile_id: &str) -> Result<Vec<Ins
     }
     mods.sort_by_key(|a| a.filename.to_lowercase());
     Ok(mods)
-}
-
-pub fn toggle_installed_mod(paths: &AppPaths, profile_id: &str, filename: &str) -> Result<()> {
-    let mods_dir = paths.mods_dir(profile_id);
-    let src = mods_dir.join(filename);
-    if !src.exists() {
-        return Ok(());
-    }
-    let new_name = if let Some(stripped) = filename.strip_suffix(".disabled") {
-        stripped.to_string()
-    } else {
-        format!("{filename}.disabled")
-    };
-    std::fs::rename(src, mods_dir.join(new_name))?;
-    Ok(())
 }
 
 pub fn remove_installed_mod(paths: &AppPaths, profile_id: &str, filename: &str) -> Result<()> {

@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 soho = { path = "../soho" }
-anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,6 +20,7 @@ hex.workspace = true
 futures-util.workspace = true
 zip.workspace = true
 flate2.workspace = true
+fs2.workspace = true
 tar.workspace = true
 
 [target.'cfg(windows)'.dependencies]

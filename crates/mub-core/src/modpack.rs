@@ -1,22 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
 use tokio::sync::Semaphore;
 use zip::ZipArchive;
 use zip::write::SimpleFileOptions;
 
 use crate::catalog::{
     CatalogClient, CatalogVersion, ContentKind, ContentSource, InstalledContentMeta,
-    list_all_tracked_meta, upsert_content_meta,
+    manifest::list_all_tracked_meta, upsert_content_meta,
 };
 use crate::curseforge::{CfFile, CurseForgeClient, compute_murmur2_fingerprint};
 use crate::error::{MubError, Result};
+use crate::fs_util::{self, sanitize_rel_path, sha1_hex};
+use crate::http;
 use crate::paths::AppPaths;
 use crate::profile::{ModLoader, Profile, ProfileKind};
 
@@ -135,12 +135,17 @@ where
     paths.ensure_dirs()?;
     on_progress("Reading .mrpack index...".to_string());
 
-    let (index, overrides_entries) = read_mrpack_archive(mrpack_path)?;
+    let mrpack_owned = mrpack_path.to_path_buf();
+    let index = tokio::task::spawn_blocking(move || read_mrpack_index(&mrpack_owned))
+        .await
+        .map_err(|e| MubError::Modpack(format!("Failed reading .mrpack: {e}")))??;
     let mc_version = index
         .dependencies
         .get("minecraft")
         .cloned()
-        .ok_or_else(|| MubError::Modpack("modrinth.index.json missing 'minecraft' dependency".into()))?;
+        .ok_or_else(|| {
+            MubError::Modpack("modrinth.index.json missing 'minecraft' dependency".into())
+        })?;
     let mod_loader = parse_mrpack_loader(&index.dependencies);
     let final_name = profile_name
         .map(str::trim)
@@ -151,7 +156,7 @@ where
     profile.source_pack = Some(index.name.clone());
 
     let instance_dir = paths.instance_dir(&profile.id);
-    std::fs::create_dir_all(&instance_dir)?;
+    tokio::fs::create_dir_all(&instance_dir).await?;
 
     // Prepare concurrent download tasks with zip-slip protection
     let mut download_tasks = Vec::new();
@@ -163,9 +168,11 @@ where
         }
         let rel = sanitize_rel_path(&file.path)?;
         let dest = instance_dir.join(rel);
-        let url = file.downloads.first().cloned().ok_or_else(|| {
-            MubError::Modpack(format!("No download URL for '{}'", file.path))
-        })?;
+        let url = file
+            .downloads
+            .first()
+            .cloned()
+            .ok_or_else(|| MubError::Modpack(format!("No download URL for '{}'", file.path)))?;
         let sha1 = file.hashes.get("sha1").cloned();
         download_tasks.push((url, dest, sha1));
     }
@@ -176,18 +183,13 @@ where
         run_concurrent_downloads(download_tasks, max_concurrent, &on_progress).await?;
     }
 
-    // Write overrides and client-overrides (already ordered overrides first, client-overrides second)
-    let extracted_overrides = overrides_entries.len();
-    if extracted_overrides > 0 {
-        on_progress(format!("Extracting {extracted_overrides} override files..."));
-        for (rel, bytes) in overrides_entries {
-            let dest = instance_dir.join(rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(dest, bytes)?;
-        }
-    }
+    on_progress("Extracting modpack overrides...".to_string());
+    let mrpack_owned = mrpack_path.to_path_buf();
+    let inst_owned = instance_dir.clone();
+    let extracted_overrides =
+        tokio::task::spawn_blocking(move || extract_mrpack_overrides(&mrpack_owned, &inst_owned))
+            .await
+            .map_err(|e| MubError::Modpack(format!("Override extraction failed: {e}")))??;
 
     on_progress(format!("Imported modpack '{}'", profile.name));
     Ok(ModpackImportResult {
@@ -214,7 +216,10 @@ where
     paths.ensure_dirs()?;
     on_progress("Reading CurseForge manifest.json...".to_string());
 
-    let (manifest, overrides_entries) = read_cf_pack_archive(zip_path)?;
+    let zip_owned = zip_path.to_path_buf();
+    let manifest = tokio::task::spawn_blocking(move || read_cf_manifest(&zip_owned))
+        .await
+        .map_err(|e| MubError::Modpack(format!("Failed reading CurseForge zip: {e}")))??;
     let mod_loader = parse_cf_loader(&manifest.minecraft.mod_loaders);
     let final_name = profile_name
         .map(str::trim)
@@ -234,7 +239,10 @@ where
     std::fs::create_dir_all(&mods_dir)?;
 
     let file_ids: Vec<u64> = manifest.files.iter().map(|f| f.file_id).collect();
-    on_progress(format!("Resolving {} CurseForge pack files...", file_ids.len()));
+    on_progress(format!(
+        "Resolving {} CurseForge pack files...",
+        file_ids.len()
+    ));
 
     let mut resolved_files: Vec<CfFile> = Vec::new();
     for chunk in file_ids.chunks(100) {
@@ -246,7 +254,11 @@ where
     let mut restricted_pending: Vec<CfFile> = Vec::new();
 
     for cf_file in resolved_files {
-        if let Some(url) = cf_file.download_url.clone().filter(|u| !u.trim().is_empty()) {
+        if let Some(url) = cf_file
+            .download_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+        {
             let safe_name = sanitize_rel_path(&cf_file.file_name)?;
             let dest = mods_dir.join(safe_name);
             let sha1 = cf_file.sha1_hash().map(ToString::to_string);
@@ -328,17 +340,15 @@ where
         }
     }
 
-    let extracted_overrides = overrides_entries.len();
-    if extracted_overrides > 0 {
-        on_progress(format!("Extracting {extracted_overrides} override files..."));
-        for (rel, bytes) in overrides_entries {
-            let dest = instance_dir.join(rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(dest, bytes)?;
-        }
-    }
+    let zip_owned = zip_path.to_path_buf();
+    let inst_owned = instance_dir.clone();
+    let overrides_dir_name = manifest.overrides.clone();
+    on_progress("Extracting CurseForge override files...".to_string());
+    let extracted_overrides = tokio::task::spawn_blocking(move || {
+        extract_cf_overrides(&zip_owned, &overrides_dir_name, &inst_owned)
+    })
+    .await
+    .map_err(|e| MubError::Modpack(format!("CurseForge override extraction failed: {e}")))??;
 
     on_progress(format!("Imported CurseForge pack '{}'", profile.name));
     Ok(ModpackImportResult {
@@ -435,7 +445,13 @@ pub fn export_mrpack(
     zip.write_all(index_json.as_bytes())?;
 
     // Bundle untracked content & config files into overrides/
-    let override_subdirs = ["mods", "resourcepacks", "shaderpacks", "datapacks", "config"];
+    let override_subdirs = [
+        "mods",
+        "resourcepacks",
+        "shaderpacks",
+        "datapacks",
+        "config",
+    ];
     for sub in &override_subdirs {
         let sub_dir = instance_dir.join(sub);
         if sub_dir.is_dir() {
@@ -500,7 +516,10 @@ where
         }
     };
 
-    on_progress(format!("Downloading modpack archive '{}'...", file.filename));
+    on_progress(format!(
+        "Downloading modpack archive '{}'...",
+        file.filename
+    ));
     let bytes = match version.source {
         ContentSource::Modrinth => catalog.modrinth().download_bytes(&download_url).await?,
         ContentSource::CurseForge => {
@@ -513,13 +532,10 @@ where
     };
 
     let tmp_dir = paths.shared_dir().join("cache");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let tmp_path = tmp_dir.join(format!(
-        "pack_{}_{}",
-        uuid::Uuid::new_v4(),
-        file.filename
-    ));
-    std::fs::write(&tmp_path, &bytes)?;
+    tokio::fs::create_dir_all(&tmp_dir).await?;
+    let safe_fname = fs_util::sanitize_filename(&file.filename)?;
+    let tmp_path = tmp_dir.join(format!("pack_{}_{}", uuid::Uuid::new_v4(), safe_fname));
+    tokio::fs::write(&tmp_path, &bytes).await?;
 
     let res = if file.filename.to_lowercase().ends_with(".mrpack")
         || version.source == ContentSource::Modrinth
@@ -575,10 +591,7 @@ fn write_dir_to_overrides<W: Write + std::io::Seek>(
             let rel = path
                 .strip_prefix(instance_dir)
                 .map_err(|e| MubError::Modpack(e.to_string()))?;
-            let zip_name = format!(
-                "overrides/{}",
-                rel.to_string_lossy().replace('\\', "/")
-            );
+            let zip_name = format!("overrides/{}", rel.to_string_lossy().replace('\\', "/"));
             zip.start_file(zip_name, options)?;
             zip.write_all(&std::fs::read(&path)?)?;
         }
@@ -586,68 +599,67 @@ fn write_dir_to_overrides<W: Write + std::io::Seek>(
     Ok(())
 }
 
-type OverridesList = Vec<(PathBuf, Vec<u8>)>;
-
-fn read_mrpack_archive(mrpack_path: &Path) -> Result<(MrpackIndex, OverridesList)> {
+fn read_mrpack_index(mrpack_path: &Path) -> Result<MrpackIndex> {
     let file = std::fs::File::open(mrpack_path)?;
     let mut archive = ZipArchive::new(file)?;
+    let mut entry = archive
+        .by_name("modrinth.index.json")
+        .map_err(|_| MubError::Modpack("Archive is missing modrinth.index.json".into()))?;
+    let mut raw = String::new();
+    entry.read_to_string(&mut raw)?;
+    Ok(serde_json::from_str(&raw)?)
+}
 
-    let mut index: Option<MrpackIndex> = None;
-    let mut base_overrides = Vec::new();
-    let mut client_overrides = Vec::new();
+fn extract_mrpack_overrides(mrpack_path: &Path, instance_dir: &Path) -> Result<usize> {
+    let file = std::fs::File::open(mrpack_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut count = 0usize;
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        if entry.is_dir() {
-            continue;
-        }
-        let name = entry.name().replace('\\', "/");
-        if name == "modrinth.index.json" {
-            let mut raw = String::new();
-            entry.read_to_string(&mut raw)?;
-            index = Some(serde_json::from_str(&raw)?);
-        } else if let Some(rest) = name.strip_prefix("overrides/") {
-            if !rest.is_empty() {
-                let rel = sanitize_rel_path(rest)?;
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                base_overrides.push((rel, buf));
+    for prefix in ["overrides/", "client-overrides/"] {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
             }
-        } else if let Some(rest) = name.strip_prefix("client-overrides/")
-            && !rest.is_empty()
-        {
-            let rel = sanitize_rel_path(rest)?;
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
-            client_overrides.push((rel, buf));
+            let name = entry.name().replace('\\', "/");
+            if let Some(rest) = name.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                let rel = sanitize_rel_path(rest)?;
+                let dest = instance_dir.join(rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = std::fs::File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                count += 1;
+            }
         }
     }
 
-    let index = index.ok_or_else(|| {
-        MubError::Modpack("Archive is missing modrinth.index.json".into())
-    })?;
-    base_overrides.extend(client_overrides);
-    Ok((index, base_overrides))
+    Ok(count)
 }
 
-fn read_cf_pack_archive(zip_path: &Path) -> Result<(CurseForgeManifest, OverridesList)> {
+fn read_cf_manifest(zip_path: &Path) -> Result<CurseForgeManifest> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
+    let mut manifest_entry = archive.by_name("manifest.json").map_err(|_| {
+        MubError::Modpack("CurseForge pack archive is missing manifest.json".into())
+    })?;
+    let mut raw = String::new();
+    manifest_entry.read_to_string(&mut raw)?;
+    Ok(serde_json::from_str(&raw)?)
+}
 
-    let manifest: CurseForgeManifest = {
-        let mut manifest_entry = archive.by_name("manifest.json").map_err(|_| {
-            MubError::Modpack("CurseForge pack archive is missing manifest.json".into())
-        })?;
-        let mut raw = String::new();
-        manifest_entry.read_to_string(&mut raw)?;
-        serde_json::from_str(&raw)?
-    };
-
-    let overrides_prefix = format!(
-        "{}/",
-        manifest.overrides.trim_matches('/').replace('\\', "/")
-    );
-    let mut overrides = Vec::new();
+fn extract_cf_overrides(
+    zip_path: &Path,
+    overrides_dir: &str,
+    instance_dir: &Path,
+) -> Result<usize> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let overrides_prefix = format!("{}/", overrides_dir.trim_matches('/').replace('\\', "/"));
+    let mut count = 0usize;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -659,39 +671,17 @@ fn read_cf_pack_archive(zip_path: &Path) -> Result<(CurseForgeManifest, Override
             && !rest.is_empty()
         {
             let rel = sanitize_rel_path(rest)?;
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
-            overrides.push((rel, buf));
-        }
-    }
-
-    Ok((manifest, overrides))
-}
-
-fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
-    let normalized = raw.replace('\\', "/");
-    let p = Path::new(&normalized);
-    if p.is_absolute() {
-        return Err(MubError::Modpack(format!(
-            "Unsafe absolute path in modpack: '{raw}'"
-        )));
-    }
-    let mut clean = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(MubError::Modpack(format!(
-                    "Unsafe path traversal in modpack: '{raw}'"
-                )));
+            let dest = instance_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
             }
+            let mut out = std::fs::File::create(&dest)?;
+            std::io::copy(&mut entry, &mut out)?;
+            count += 1;
         }
     }
-    if clean.as_os_str().is_empty() {
-        return Err(MubError::Modpack("Empty path in modpack".into()));
-    }
-    Ok(clean)
+
+    Ok(count)
 }
 
 fn parse_mrpack_loader(deps: &HashMap<String, String>) -> ModLoader {
@@ -754,11 +744,7 @@ async fn run_concurrent_downloads<F>(
 where
     F: Fn(String) + Send + Sync,
 {
-    let http = Client::builder()
-        .user_agent("ModsUndBots/0.2.0 (https://github.com/modsundbots)")
-        .pool_max_idle_per_host(16)
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let http = http::download_client()?;
 
     let total = tasks.len();
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -775,9 +761,6 @@ where
                     .await
                     .map_err(|e| MubError::Download(format!("Semaphore error: {e}")))?;
 
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
                 let resp = http.get(&url).send().await?;
                 if !resp.status().is_success() {
                     return Err(MubError::Download(format!(
@@ -785,7 +768,7 @@ where
                         resp.status()
                     )));
                 }
-                let bytes = resp.bytes().await?;
+                let bytes = resp.bytes().await?.to_vec();
                 if let Some(expected) = expected_sha1 {
                     let actual = sha1_hex(&bytes);
                     if !actual.eq_ignore_ascii_case(&expected) {
@@ -794,7 +777,9 @@ where
                         )));
                     }
                 }
-                std::fs::write(&dest, &bytes)?;
+                tokio::task::spawn_blocking(move || fs_util::atomic_write_bytes(&dest, &bytes))
+                    .await
+                    .map_err(|e| MubError::Modpack(format!("Write task failed: {e}")))??;
                 let count = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if count.is_multiple_of(10) || count == total {
                     on_progress(format!("Pack files {count}/{total}"));
@@ -810,10 +795,4 @@ where
         r?;
     }
     Ok(())
-}
-
-fn sha1_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
 }

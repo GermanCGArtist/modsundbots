@@ -1,3 +1,14 @@
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+
+use crate::{Entry, H, Snap, Store, hash, safe, shard};
+
 type PackCell = std::sync::OnceLock<std::io::Result<memmap2::Mmap>>;
 struct Reader<'a> {
     st: &'a Store,
@@ -22,10 +33,8 @@ impl Part<'_> {
             if slot.is_none() {
                 *slot = Some(zstd::bulk::Decompressor::new()?)
             }
-            let n = slot
-                .as_mut()
-                .unwrap()
-                .decompress_to_buffer(self.data, out)?;
+            let decoder = slot.as_mut().context("missing zstd decompressor")?;
+            let n = decoder.decompress_to_buffer(self.data, out)?;
             ensure!(n == out.len(), "short decoded object");
             Ok(())
         })
@@ -83,11 +92,11 @@ fn assemble(e: &Entry, parts: &[Part<'_>]) -> Result<Vec<u8>> {
     Ok(b)
 }
 #[cfg(test)]
-fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<()> {
+pub(crate) fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<()> {
     restore_with_hooks(st, s, dst, zipout, None, &mut |_, _| {})
 }
 
-fn restore_with_hooks(
+pub(crate) fn restore_with_hooks(
     st: &Store,
     s: &Snap,
     dst: &Path,
@@ -139,7 +148,9 @@ fn restore_with_hooks(
                 if e.name.ends_with('/') {
                     fs::create_dir_all(out)?
                 } else {
-                    fs::create_dir_all(out.parent().unwrap())?;
+                    if let Some(parent) = out.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
                     File::create_new(&out)
                         .with_context(|| format!("creating {}", out.display()))?
                         .write_all(&b)?;
@@ -198,97 +209,6 @@ fn restore_with_hooks(
     }
     if let Some(z) = zip {
         z.finish()?.flush()?
-    }
-    Ok(())
-}
-#[cfg(test)]
-fn compare(s: &Snap, dst: &Path, base: &Path) -> Result<usize> {
-    let expected = s.files.iter().filter(|e| !e.name.ends_with('/')).count();
-    let count = |p: &Path| -> Result<usize> {
-        let mut n = 0;
-        for f in walkdir::WalkDir::new(p) {
-            if f?.file_type().is_file() {
-                n += 1
-            }
-        }
-        Ok(n)
-    };
-    ensure!(count(dst)? == expected, "restored file count");
-    let mut different = 0;
-    if base.is_dir() {
-        different = s
-            .files
-            .par_iter()
-            .filter(|e| !e.name.ends_with('/'))
-            .map(|e| -> Result<usize> {
-                let b = fs::read(dst.join(&e.name))?;
-                ensure!(hash(&b) == e.digest, "output changed");
-                Ok(usize::from(
-                    fs::read(base.join(&e.name)).ok().as_ref() != Some(&b),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .iter()
-            .sum();
-        different += count(base)?.saturating_sub(expected);
-    }
-    if !base.is_dir() || different > 0 {
-        let mut z = ZipArchive::new(File::open(base.with_extension("zip"))?)?;
-        ensure!(z.len() == s.files.len(), "archive size");
-        for (i, e) in s.files.iter().enumerate() {
-            let mut f = z.by_index(i)?;
-            ensure!(e.name == f.name(), "zip order");
-            if !f.is_dir() {
-                let mut b = vec![];
-                f.read_to_end(&mut b)?;
-                ensure!(fs::read(dst.join(&e.name))? == b, "zip mismatch")
-            }
-        }
-    }
-    Ok(different)
-}
-#[cfg(test)]
-fn run(st: &Store, root: &Path, src: &Path) -> Result<()> {
-    let mut sorted: Vec<_> = st.snaps.iter().collect();
-    sorted.sort_by_key(|s| &s.id);
-    let scratch = root.join("rebuild.tmp");
-    ensure!(!scratch.exists(), "scratch exists");
-    for (i, s) in sorted.iter().enumerate() {
-        let mut base = None;
-        for item in src.join(&s.id).read_dir()? {
-            let p = item?.path();
-            if p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("archive-")
-                && p.extension().is_some_and(|x| x == "zip")
-            {
-                base = Some(p.with_extension(""))
-            }
-        }
-        let base = base.context("missing archive")?;
-        let n = s.files.iter().map(|e| e.size).sum::<u64>();
-        ensure!(usage(root)? + n < 396_000_000_000, "budget");
-        space(root, n)?;
-        for rep in 0..if i == 0 || i == sorted.len() / 2 || i + 1 == sorted.len() {
-            3
-        } else {
-            1
-        } {
-            let t = Instant::now();
-            restore(st, s, &scratch, false)?;
-            let seconds = t.elapsed().as_secs_f64();
-            let diff = if rep == 0 {
-                compare(s, &scratch, &base)?
-            } else {
-                0
-            };
-            println!(
-                "{}",
-                serde_json::json!({"id":s.id,"restore":seconds,"rep":rep,"files":s.files.len(),"folder":base.is_dir(),"differences":diff})
-            );
-            fs::remove_dir_all(&scratch)?;
-        }
     }
     Ok(())
 }

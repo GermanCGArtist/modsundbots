@@ -35,7 +35,30 @@ pub enum MubError {
     #[error("Launcher error: {0}")]
     Launch(String),
 
-    #[error("CurseForge file '{filename}' has third-party distribution disabled; download manually at {website_url}")]
+    #[error("Archive error: {0}")]
+    Archive(String),
+
+    #[error("Archive operation cancelled")]
+    ArchiveCancelled,
+
+    #[error("Duplicate archive snapshot: {0}")]
+    ArchiveDuplicate(String),
+
+    #[error("Soho error: {0}")]
+    Soho(String),
+
+    #[error("Update error: {0}")]
+    Update(String),
+
+    #[error("Java runtime error: {0}")]
+    Java(String),
+
+    #[error("Path resolution error: {0}")]
+    Paths(String),
+
+    #[error(
+        "CurseForge file '{filename}' has third-party distribution disabled; download manually at {website_url}"
+    )]
     CurseForgeDistributionRestricted {
         filename: String,
         website_url: String,

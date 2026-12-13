@@ -8,10 +8,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
-authors = ["ModsUndBots Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -28,8 +27,9 @@ directories = "6.0"
 sha1 = "0.10"
 hex = "0.4"
 futures-util = "0.3"
-zip = "2.2"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
 flate2 = "1.0"
+fs2 = "0.4"
 tar = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 eframe = "0.31"

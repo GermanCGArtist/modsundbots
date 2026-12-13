@@ -1,9 +1,9 @@
-use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MubError, Result};
+use crate::http;
 
 const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com/v1";
 
@@ -224,8 +224,10 @@ impl CurseForgeClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let http = Client::builder()
-            .user_agent("ModsUndBots/0.2.0 (https://github.com/modsundbots)")
+            .user_agent(http::USER_AGENT)
             .default_headers(headers)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(16)
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -494,33 +496,12 @@ impl CurseForgeClient {
     pub async fn download_bytes_with_progress<F>(
         &self,
         url: &str,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<Vec<u8>>
     where
         F: FnMut(u64, Option<u64>),
     {
-        let resp = self.http.get(url).send().await?;
-        if !resp.status().is_success() {
-            return Err(MubError::Download(format!(
-                "GET {url} failed with status {}",
-                resp.status()
-            )));
-        }
-        let total = resp.content_length();
-        let mut buf = match total {
-            Some(sz) if sz <= 512 * 1024 * 1024 => Vec::with_capacity(sz as usize),
-            _ => Vec::new(),
-        };
-        on_progress(0, total);
-        let mut downloaded: u64 = 0;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            buf.extend_from_slice(&chunk);
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            on_progress(downloaded, total);
-        }
-        Ok(buf)
+        http::download_bytes_with_progress(self.http.get(url), on_progress).await
     }
 }
 

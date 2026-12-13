@@ -1,63 +1,81 @@
+mod backup;
+mod index;
+mod mapped;
+mod restore;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use backup::backup_with_hooks;
+pub(crate) use index::{build_index, open_restore};
+pub(crate) use mapped::{MAP_NAME, MappedIndex, generations};
+pub(crate) use restore::restore_with_hooks;
+
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use zip::ZipArchive;
 
-type H = [u8; 32];
+pub(crate) type H = [u8; 32];
 
-fn hash(b: &[u8]) -> H {
+pub(crate) fn hash(b: &[u8]) -> H {
     *blake3::hash(b).as_bytes()
 }
 
-fn hex(h: H) -> String {
+pub(crate) fn hex(h: H) -> String {
     blake3::Hash::from(h).to_hex().to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Entry {
-    name: String,
-    digest: H,
-    size: u64,
-    raw: Option<H>,
-    crc: u32,
-    parts: Vec<H>,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) digest: H,
+    pub(crate) size: u64,
+    pub(crate) raw: Option<H>,
+    pub(crate) crc: u32,
+    pub(crate) parts: Vec<H>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
-struct Loc {
-    shard: u8,
-    off: u64,
-    len: u32,
-    orig: u32,
+pub(crate) struct Loc {
+    pub(crate) shard: u8,
+    pub(crate) off: u64,
+    pub(crate) len: u32,
+    pub(crate) orig: u32,
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct Snap {
-    id: String,
-    files: Vec<Entry>,
-    new: Vec<(H, Loc)>,
-    checks: Vec<(u64, H)>,
+pub(crate) struct Snap {
+    pub(crate) id: String,
+    pub(crate) files: Vec<Entry>,
+    pub(crate) new: Vec<(H, Loc)>,
+    pub(crate) checks: Vec<(u64, H)>,
 }
 
 #[derive(Default)]
-struct Store {
-    mapped: Option<MappedIndex>,
-    index: HashMap<H, (usize, Loc)>,
-    paths: Vec<PathBuf>,
-    snaps: Vec<Snap>,
+pub(crate) struct Store {
+    pub(crate) mapped: Option<MappedIndex>,
+    pub(crate) index: HashMap<H, (usize, Loc)>,
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) snaps: Vec<Snap>,
 }
 
-const BLOCK: usize = 1048576;
+pub(crate) const BLOCK: usize = 1048576;
 
-fn meta(dir: &Path) -> Result<(Snap, Vec<u8>)> {
+pub(crate) fn is_generation_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.file_name().is_some_and(|n| n != "pending")
+        && (dir.join("manifest").is_file() || dir.join("mirror").is_file())
+}
+
+pub(crate) fn meta(dir: &Path) -> Result<(Snap, Vec<u8>)> {
     for n in ["manifest", "mirror"] {
         if let Ok(b) = fs::read(dir.join(n))
             && dir.ends_with(hex(hash(&b)))
@@ -68,13 +86,9 @@ fn meta(dir: &Path) -> Result<(Snap, Vec<u8>)> {
     bail!("lost both manifests: {}", dir.display())
 }
 
-fn open(root: &Path) -> Result<Store> {
+pub(crate) fn open(root: &Path) -> Result<Store> {
     let mut st = Store::default();
-    for item in fs::read_dir(root)? {
-        let dir = item?.path();
-        if !dir.is_dir() || dir.file_name().is_some_and(|n| n == "pending") {
-            continue;
-        }
+    for dir in generations(root)? {
         let (mut s, _) = meta(&dir)?;
         for (h, l) in std::mem::take(&mut s.new) {
             st.index.insert(h, (st.paths.len(), l));
@@ -85,7 +99,7 @@ fn open(root: &Path) -> Result<Store> {
     Ok(st)
 }
 
-fn space(root: &Path, n: u64) -> Result<()> {
+pub(crate) fn space(root: &Path, n: u64) -> Result<()> {
     ensure!(
         fs2::available_space(root)? > n + 2_000_000_000,
         "insufficient disk space"
@@ -93,7 +107,7 @@ fn space(root: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 
-fn usage(root: &Path) -> Result<u64> {
+pub(crate) fn usage(root: &Path) -> Result<u64> {
     let mut n = 0;
     for f in walkdir::WalkDir::new(root) {
         let f = f?;
@@ -104,18 +118,18 @@ fn usage(root: &Path) -> Result<u64> {
     Ok(n)
 }
 
-fn check(p: &Path) -> Result<(u64, H)> {
+pub(crate) fn check(p: &Path) -> Result<(u64, H)> {
     let mut f = File::open(p)?;
     let mut h = blake3::Hasher::new();
     h.update_reader(&mut f)?;
     Ok((f.metadata()?.len(), *h.finalize().as_bytes()))
 }
 
-fn shard(dir: &Path, i: usize) -> PathBuf {
+pub(crate) fn shard(dir: &Path, i: usize) -> PathBuf {
     dir.join(format!("{i}.pack"))
 }
 
-fn xor(dir: &Path, lens: &[u64], target: usize, out: &Path) -> Result<()> {
+pub(crate) fn xor(dir: &Path, lens: &[u64], target: usize, out: &Path) -> Result<()> {
     let mut inputs = vec![];
     for (i, &n) in lens.iter().enumerate() {
         if i != target {
@@ -141,7 +155,7 @@ fn xor(dir: &Path, lens: &[u64], target: usize, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_gen(dir: &Path, repair: bool) -> Result<bool> {
+pub(crate) fn verify_gen(dir: &Path, repair: bool) -> Result<bool> {
     let (s, b) = meta(dir)?;
     let mut repaired = false;
     for name in ["manifest", "mirror"] {
@@ -173,7 +187,7 @@ fn verify_gen(dir: &Path, repair: bool) -> Result<bool> {
     Ok(repaired)
 }
 
-fn safe(n: &str) -> Result<()> {
+pub(crate) fn safe(n: &str) -> Result<()> {
     ensure!(
         !n.is_empty()
             && !n.contains(['\\', ':', '\0'])
@@ -184,25 +198,6 @@ fn safe(n: &str) -> Result<()> {
     );
     Ok(())
 }
-
-include!("restore.rs");
-include!("index.rs");
-include!("mapped.rs");
-include!("backup.rs");
-
-#[cfg(test)]
-fn verify(dir: &Path, repair: bool) -> Result<bool> {
-    verify_gen(dir, repair)
-}
-
-#[cfg(test)]
-include!("trial.rs");
-
-#[cfg(test)]
-include!("replay.rs");
-
-#[cfg(test)]
-mod tests;
 
 /// Storage mode for Soho snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -333,19 +328,39 @@ fn lock_repo(
     cancel: Option<&AtomicBool>,
 ) -> Result<File> {
     let marker = root.join("SOHO");
-    if allow_repair_marker && !is_repo(root) {
-        let valid = root
-            .read_dir()?
-            .filter_map(Result::ok)
-            .any(|p| p.path().is_dir() && meta(&p.path()).is_ok());
-        ensure!(valid, "no valid Soho generation found in {}", root.display());
-        fs::write(&marker, b"1")?;
-    }
-    let mut lock = File::options()
-        .read(true)
-        .write(true)
-        .open(&marker)
-        .with_context(|| format!("opening Soho marker {}", marker.display()))?;
+    let mut lock = match File::options().read(true).write(true).open(&marker) {
+        Ok(f) => f,
+        Err(err) if allow_repair_marker && err.kind() == std::io::ErrorKind::NotFound => {
+            let valid = root
+                .read_dir()?
+                .filter_map(Result::ok)
+                .any(|p| is_generation_dir(&p.path()) && meta(&p.path()).is_ok());
+            ensure!(
+                valid,
+                "no valid Soho generation found in {}",
+                root.display()
+            );
+            match File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+            {
+                Ok(mut f) => {
+                    f.write_all(b"1")?;
+                    f.sync_all()?;
+                    f
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    File::options().read(true).write(true).open(&marker)?
+                }
+                Err(e) => return Err(e).with_context(|| format!("creating {}", marker.display())),
+            }
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("opening Soho marker {}", marker.display()));
+        }
+    };
     let deadline = Instant::now() + wait;
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -368,9 +383,16 @@ fn lock_repo(
         }
     }
     // On Windows a second handle cannot read a locked range, even in this process.
+    use std::io::Seek;
+    lock.seek(std::io::SeekFrom::Start(0))?;
     let mut version = Vec::new();
     lock.read_to_end(&mut version)?;
-    ensure!(version == b"1", "unknown Soho repository version");
+    if allow_repair_marker && version.is_empty() {
+        lock.write_all(b"1")?;
+        lock.sync_all()?;
+    } else {
+        ensure!(version == b"1", "unknown Soho repository version");
+    }
     Ok(lock)
 }
 
@@ -448,16 +470,12 @@ pub fn index_repo(root: &Path) -> Result<IndexReport> {
 /// Verify all manifests and packs in a Soho repository.
 pub fn verify_repo(root: &Path) -> Result<VerifyReport> {
     let _lock = lock_repo(root, false, Duration::from_secs(60), None)?;
-    let mut checked = 0usize;
-    for p in root.read_dir()? {
-        let p = p?.path();
-        if p.is_dir() && !p.ends_with("pending") {
-            verify_gen(&p, false)?;
-            checked += 1;
-        }
+    let dirs = generations(root)?;
+    for p in &dirs {
+        verify_gen(p, false)?;
     }
     Ok(VerifyReport {
-        generations_checked: checked,
+        generations_checked: dirs.len(),
         repaired_generations: 0,
     })
 }
@@ -465,19 +483,15 @@ pub fn verify_repo(root: &Path) -> Result<VerifyReport> {
 /// Verify and repair single-pack or single-manifest corruption (or missing SOHO marker).
 pub fn repair_repo(root: &Path) -> Result<VerifyReport> {
     let _lock = lock_repo(root, true, Duration::from_secs(60), None)?;
-    let mut checked = 0usize;
+    let dirs = generations(root)?;
     let mut repaired = 0usize;
-    for p in root.read_dir()? {
-        let p = p?.path();
-        if p.is_dir() && !p.ends_with("pending") {
-            if verify_gen(&p, true)? {
-                repaired += 1;
-            }
-            checked += 1;
+    for p in &dirs {
+        if verify_gen(p, true)? {
+            repaired += 1;
         }
     }
     Ok(VerifyReport {
-        generations_checked: checked,
+        generations_checked: dirs.len(),
         repaired_generations: repaired,
     })
 }

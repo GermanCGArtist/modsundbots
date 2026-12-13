@@ -96,12 +96,7 @@ impl AccountStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        crate::fs_util::atomic_write_json(path, self)
     }
 
     pub fn get(&self, id: &str) -> Option<&Account> {
@@ -116,6 +111,58 @@ impl AccountStore {
         self.accounts
             .iter()
             .find(|a| a.username.eq_ignore_ascii_case(username))
+    }
+
+    pub fn resolve(&self, id_or_name: &str) -> Option<&Account> {
+        self.get(id_or_name)
+            .or_else(|| self.find_by_username(id_or_name))
+    }
+
+    pub fn resolve_mut(&mut self, id_or_name: &str) -> Option<&mut Account> {
+        if let Some(idx) = self
+            .accounts
+            .iter()
+            .position(|a| a.id == id_or_name || a.username.eq_ignore_ascii_case(id_or_name))
+        {
+            Some(&mut self.accounts[idx])
+        } else {
+            None
+        }
+    }
+
+    /// Ensure an account's Minecraft token is valid (or within `proactive_hours` of expiry
+    /// when `Some`), refreshing via MSA if needed and returning `(account, was_refreshed)`.
+    pub async fn ensure_fresh_account(
+        &mut self,
+        account_id: &str,
+        msa_client_id: &str,
+        proactive_hours: Option<i64>,
+    ) -> Result<(Account, bool)> {
+        let acc = self
+            .get(account_id)
+            .cloned()
+            .ok_or_else(|| MubError::AccountNotFound(account_id.to_string()))?;
+
+        if !acc.is_msa() {
+            return Ok((acc, false));
+        }
+
+        let needs_refresh = if !acc.is_token_valid() {
+            true
+        } else if let Some(hours) = proactive_hours {
+            acc.needs_proactive_refresh(chrono::Duration::hours(hours))
+        } else {
+            false
+        };
+
+        if !needs_refresh {
+            return Ok((acc, false));
+        }
+
+        let client = MsaAuthClient::new(msa_client_id);
+        let refreshed = client.refresh_account(&acc).await?;
+        self.upsert(refreshed.clone());
+        Ok((refreshed, true))
     }
 
     pub fn upsert(&mut self, account: Account) {
@@ -204,7 +251,7 @@ const LIVE_SCOPE: &str = "XboxLive.signin offline_access";
 impl MsaAuthClient {
     pub fn new(client_id: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: crate::http::api_client().unwrap_or_else(|_| Client::new()),
             client_id: client_id.into(),
         }
     }
@@ -228,9 +275,7 @@ impl MsaAuthClient {
         role: AccountRole,
     ) -> Result<Account> {
         let code = extract_auth_code(code_or_url).ok_or_else(|| {
-            MubError::Auth(
-                "Could not find '?code=...' in the pasted URL or code string.".into(),
-            )
+            MubError::Auth("Could not find '?code=...' in the pasted URL or code string.".into())
         })?;
 
         let resp = self
@@ -253,7 +298,7 @@ impl MsaAuthClient {
         }
 
         let msa: MsaTokenResponse = resp.json().await?;
-        self.complete_mc_auth(&msa.access_token, msa.refresh_token, role, None, true)
+        self.complete_mc_auth(&msa.access_token, msa.refresh_token, role, None)
             .await
     }
 
@@ -271,7 +316,9 @@ impl MsaAuthClient {
 
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(MubError::Auth(format!("Device code request failed: {text}")));
+            return Err(MubError::Auth(format!(
+                "Device code request failed: {text}"
+            )));
         }
 
         Ok(resp.json().await?)
@@ -288,7 +335,9 @@ impl MsaAuthClient {
 
         loop {
             if std::time::Instant::now() >= deadline {
-                return Err(MubError::Auth("Device code expired before sign-in completed".into()));
+                return Err(MubError::Auth(
+                    "Device code expired before sign-in completed".into(),
+                ));
             }
 
             tokio::time::sleep(interval).await;
@@ -307,7 +356,7 @@ impl MsaAuthClient {
             if resp.status().is_success() {
                 let msa: MsaTokenResponse = resp.json().await?;
                 return self
-                    .complete_mc_auth(&msa.access_token, msa.refresh_token, role, None, true)
+                    .complete_mc_auth(&msa.access_token, msa.refresh_token, role, None)
                     .await;
             }
 
@@ -332,10 +381,9 @@ impl MsaAuthClient {
             .as_deref()
             .ok_or_else(|| MubError::Auth("Account has no MSA refresh token".into()))?;
 
-        let (token_url, prefix_d, form) = if self.uses_live_flow() {
+        let (token_url, form) = if self.uses_live_flow() {
             (
                 "https://login.live.com/oauth20_token.srf",
-                true,
                 vec![
                     ("client_id", DEFAULT_MSA_CLIENT_ID),
                     ("refresh_token", refresh_token),
@@ -347,7 +395,6 @@ impl MsaAuthClient {
         } else {
             (
                 "https://login.microsoftonline.com/consumers/oauth2/v2.0/token",
-                true,
                 vec![
                     ("grant_type", "refresh_token"),
                     ("client_id", self.client_id.as_str()),
@@ -369,14 +416,8 @@ impl MsaAuthClient {
             .refresh_token
             .or_else(|| account.msa_refresh_token.clone());
 
-        self.complete_mc_auth(
-            &msa.access_token,
-            next_refresh,
-            account.role,
-            Some(account),
-            prefix_d,
-        )
-        .await
+        self.complete_mc_auth(&msa.access_token, next_refresh, account.role, Some(account))
+            .await
     }
 
     async fn complete_mc_auth(
@@ -385,13 +426,8 @@ impl MsaAuthClient {
         msa_refresh_token: Option<String>,
         role: AccountRole,
         existing: Option<&Account>,
-        prefix_d: bool,
     ) -> Result<Account> {
-        let rps_ticket = if prefix_d {
-            format!("d={msa_access_token}")
-        } else {
-            msa_access_token.to_string()
-        };
+        let rps_ticket = format!("d={msa_access_token}");
         // 1. Xbox Live
         let xbl_resp = self
             .http
@@ -453,7 +489,9 @@ impl MsaAuthClient {
 
         if !mc_resp.status().is_success() {
             let text = mc_resp.text().await.unwrap_or_default();
-            return Err(MubError::Auth(format!("Minecraft login_with_xbox failed: {text}")));
+            return Err(MubError::Auth(format!(
+                "Minecraft login_with_xbox failed: {text}"
+            )));
         }
         let mc_auth: McAuthResponse = mc_resp.json().await?;
 

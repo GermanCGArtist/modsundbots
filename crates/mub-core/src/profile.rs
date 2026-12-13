@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::fs_util;
+use crate::paths::AppPaths;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -171,6 +173,44 @@ impl Profile {
         cloned.playtime_secs = 0;
         cloned
     }
+
+    /// Clone this profile and optionally copy `mods/`, `config/`, `resourcepacks/`,
+    /// `shaderpacks/`, and `.mub-content.json` from `source` on disk.
+    pub fn clone_with_content(
+        paths: &AppPaths,
+        source: &Profile,
+        name: impl Into<String>,
+        copy_content: bool,
+    ) -> Result<Self> {
+        let cloned = source.clone_with_name(name);
+        if copy_content {
+            let dst_root = paths.instance_dir(&cloned.id);
+            std::fs::create_dir_all(&dst_root)?;
+            for (src_dir, dst_dir) in [
+                (paths.mods_dir(&source.id), paths.mods_dir(&cloned.id)),
+                (paths.config_dir(&source.id), paths.config_dir(&cloned.id)),
+                (
+                    paths.resourcepacks_dir(&source.id),
+                    paths.resourcepacks_dir(&cloned.id),
+                ),
+                (
+                    paths.shaderpacks_dir(&source.id),
+                    paths.shaderpacks_dir(&cloned.id),
+                ),
+                (
+                    paths.datapacks_dir(&source.id),
+                    paths.datapacks_dir(&cloned.id),
+                ),
+            ] {
+                fs_util::copy_dir_recursive(&src_dir, &dst_dir)?;
+            }
+            let src_manifest = paths.instance_dir(&source.id).join(".mub-content.json");
+            if src_manifest.is_file() {
+                std::fs::copy(&src_manifest, dst_root.join(".mub-content.json"))?;
+            }
+        }
+        Ok(cloned)
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -188,12 +228,7 @@ impl ProfileStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        fs_util::atomic_write_json(path, self)
     }
 
     pub fn get(&self, id: &str) -> Option<&Profile> {
@@ -208,6 +243,23 @@ impl ProfileStore {
         self.profiles
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn resolve(&self, id_or_name: &str) -> Option<&Profile> {
+        self.get(id_or_name)
+            .or_else(|| self.find_by_name(id_or_name))
+    }
+
+    pub fn resolve_mut(&mut self, id_or_name: &str) -> Option<&mut Profile> {
+        if let Some(idx) = self
+            .profiles
+            .iter()
+            .position(|p| p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name))
+        {
+            Some(&mut self.profiles[idx])
+        } else {
+            None
+        }
     }
 
     pub fn upsert(&mut self, profile: Profile) {
@@ -272,6 +324,8 @@ pub struct LauncherSettings {
     pub replay_default_target: Option<String>,
     #[serde(default)]
     pub replay_external_targets: Vec<ExternalReplayTarget>,
+    #[serde(default)]
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for LauncherSettings {
@@ -289,6 +343,7 @@ impl Default for LauncherSettings {
             replay_auto_splice: false,
             replay_default_target: None,
             replay_external_targets: Vec::new(),
+            check_updates_on_startup: false,
         }
     }
 }
@@ -303,12 +358,7 @@ impl LauncherSettings {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        fs_util::atomic_write_json(path, self)
     }
 
     /// Returns the CurseForge API key from settings if non-empty, else from `MUB_CURSEFORGE_API_KEY`.

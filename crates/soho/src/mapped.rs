@@ -1,30 +1,49 @@
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::{
+    H, Loc, Store, hash,
+    index::{lookup_file, read_lookup},
+    is_generation_dir, meta, space,
+};
+
 // The index is disposable. Each row is hash + generation + Loc, all little endian.
 // Slots are one-based row numbers, zero denotes an empty slot.
 const ROW: usize = 53;
-const MAP_NAME: &str = "restore.soho-map1";
-struct MappedIndex {
+pub(crate) const MAP_NAME: &str = "restore.soho-map1";
+
+pub(crate) struct MappedIndex {
     bytes: memmap2::Mmap,
     offset: usize,
     slots: usize,
 }
-fn le32(b: &[u8]) -> usize {
-    u32::from_le_bytes(b[..4].try_into().unwrap()) as usize
+
+fn le32(b: &[u8]) -> Result<usize> {
+    Ok(u32::from_le_bytes(b.get(..4).context("short index int")?.try_into()?) as usize)
 }
-fn bucket(key: &H, n: usize) -> usize {
-    le32(key) % n
+
+fn bucket(key: &H, n: usize) -> Result<usize> {
+    Ok(le32(key)? % n)
 }
-fn generations(root: &Path) -> Result<Vec<PathBuf>> {
+
+pub(crate) fn generations(root: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for d in root.read_dir()? {
         let p = d?.path();
-        if p.is_dir() && !p.ends_with("pending") {
+        if is_generation_dir(&p) {
             dirs.push(p)
         }
     }
     dirs.sort();
     Ok(dirs)
 }
-fn compile_map(root: &Path) -> Result<()> {
+
+pub(crate) fn compile_map(root: &Path) -> Result<()> {
     let dirs = generations(root)?;
     let mut count = 0usize;
     for dir in &dirs {
@@ -41,9 +60,14 @@ fn compile_map(root: &Path) -> Result<()> {
     let mut names = vec![];
     for (p, dir) in dirs.iter().enumerate() {
         let (id, entries): (String, Vec<(H, Loc)>) = bincode::deserialize(&read_lookup(dir)?)?;
-        names.push((dir.file_name().unwrap().to_string_lossy().to_string(), id));
+        let dir_name = dir
+            .file_name()
+            .with_context(|| format!("missing generation directory name: {}", dir.display()))?
+            .to_string_lossy()
+            .to_string();
+        names.push((dir_name, id));
         for (h, l) in entries {
-            let mut j = bucket(&h, slots);
+            let mut j = bucket(&h, slots)?;
             while table[j] != 0 {
                 j = (j + 1) % slots;
             }
@@ -71,10 +95,10 @@ fn compile_map(root: &Path) -> Result<()> {
     f.sync_all()?;
     drop(f);
     fs::rename(tmp, root.join(MAP_NAME))?;
-    let _ = (header.len(), rows.len());
     Ok(())
 }
-fn mapped_open(root: &Path, id: &str) -> Result<Store> {
+
+pub(crate) fn mapped_open(root: &Path, id: &str) -> Result<Store> {
     let f = File::open(root.join(MAP_NAME))?;
     // The exclusive repo lock prevents replacement by other Soho commands.
     let bytes = unsafe { memmap2::Mmap::map(&f)? };
@@ -114,30 +138,31 @@ fn mapped_open(root: &Path, id: &str) -> Result<Store> {
         ..Store::default()
     })
 }
+
 impl Store {
-    fn locate(&self, h: &H) -> Result<(usize, Loc)> {
+    pub(crate) fn locate(&self, h: &H) -> Result<(usize, Loc)> {
         let Some(m) = &self.mapped else {
             return self.index.get(h).copied().context("missing object");
         };
         let b = &m.bytes[m.offset..m.bytes.len() - 32];
-        let mut j = bucket(h, m.slots);
+        let mut j = bucket(h, m.slots)?;
         for _ in 0..m.slots {
-            let row = le32(&b[j * 4..]);
+            let row = le32(&b[j * 4..])?;
             if row == 0 {
                 break;
             }
             let i = m.slots * 4 + (row - 1) * ROW;
             let r = b.get(i..i + ROW).context("bad index row")?;
             if &r[..32] == h {
-                let p = le32(&r[32..]);
+                let p = le32(&r[32..])?;
                 ensure!(p < self.paths.len(), "invalid generation");
                 return Ok((
                     p,
                     Loc {
                         shard: r[36],
                         off: u64::from_le_bytes(r[37..45].try_into()?),
-                        len: le32(&r[45..]) as u32,
-                        orig: le32(&r[49..]) as u32,
+                        len: le32(&r[45..])? as u32,
+                        orig: le32(&r[49..])? as u32,
                     },
                 ));
             }

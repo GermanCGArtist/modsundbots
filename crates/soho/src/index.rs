@@ -1,27 +1,32 @@
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::{H, Loc, Store, generations, mapped::compile_map, mapped::mapped_open, meta, space};
+
 // Disposable per-generation lookup tables. Only a verified manifest supplies file
 // paths and hashes. The cache key is the hash of the immutable source manifest.
-fn lookup_file(dir: &Path) -> PathBuf {
+pub(crate) fn lookup_file(dir: &Path) -> PathBuf {
     dir.with_extension("soho-idx1")
 }
 
-fn build_index(root: &Path) -> Result<()> {
-    let mut count = 0;
-    let mut total = 0;
-    for item in root.read_dir()? {
-        let dir = item?.path();
-        if !dir.is_dir() || dir.ends_with("pending") {
-            continue;
-        }
+pub(crate) fn build_index(root: &Path) -> Result<()> {
+    for dir in generations(root)? {
         let path = lookup_file(&dir);
-        if let Ok(bytes) = read_lookup(&dir) {
-            total += bytes.len() + 32;
+        if read_lookup(&dir).is_ok() {
             continue;
         }
         let (s, _) = meta(&dir)?;
         let mut bytes = bincode::serialize(&(s.id, s.new))?;
+        let dir_name = dir
+            .file_name()
+            .with_context(|| format!("missing generation directory name: {}", dir.display()))?;
         let mut h = blake3::Hasher::new();
-        h.update(dir.file_name().unwrap().as_encoded_bytes())
-            .update(&bytes);
+        h.update(dir_name.as_encoded_bytes()).update(&bytes);
         bytes.extend_from_slice(h.finalize().as_bytes());
         space(root, bytes.len() as u64)?;
         let tmp = path.with_extension(format!("idx-tmp-{}", std::process::id()));
@@ -30,21 +35,20 @@ fn build_index(root: &Path) -> Result<()> {
         f.sync_all()?;
         drop(f);
         fs::rename(tmp, path)?;
-        total += bytes.len();
-        count += 1;
     }
-    let _ = (count, total);
     compile_map(root)?;
     Ok(())
 }
 
-fn read_lookup(dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_lookup(dir: &Path) -> Result<Vec<u8>> {
     let mut bytes = fs::read(lookup_file(dir))?;
     ensure!(bytes.len() >= 32, "short lookup");
     let n = bytes.len() - 32;
+    let dir_name = dir
+        .file_name()
+        .with_context(|| format!("missing generation directory name: {}", dir.display()))?;
     let mut h = blake3::Hasher::new();
-    h.update(dir.file_name().unwrap().as_encoded_bytes())
-        .update(&bytes[..n]);
+    h.update(dir_name.as_encoded_bytes()).update(&bytes[..n]);
     ensure!(
         h.finalize().as_bytes() == &bytes[n..],
         "bad lookup checksum"
@@ -53,20 +57,17 @@ fn read_lookup(dir: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn open_restore(root: &Path, id: &str) -> Result<Store> {
-    if let Ok(st) = mapped_open(root,id) { return Ok(st); }
+pub(crate) fn open_restore(root: &Path, id: &str) -> Result<Store> {
+    if let Ok(st) = mapped_open(root, id) {
+        return Ok(st);
+    }
     let mut st = Store::default();
-    let mut dirs = Vec::new();
-    let mut objects = 0;
-    for item in root.read_dir()? {
-        let dir = item?.path();
-        if !dir.is_dir() || dir.ends_with("pending") {
-            continue;
-        }
-        if let Ok(m) = lookup_file(&dir).metadata() {
+    let dirs = generations(root)?;
+    let mut objects = 0u64;
+    for dir in &dirs {
+        if let Ok(m) = lookup_file(dir).metadata() {
             objects += m.len() / 49;
         }
-        dirs.push(dir);
     }
     st.index.try_reserve(objects.min(20_000_000) as usize)?;
     for dir in dirs {

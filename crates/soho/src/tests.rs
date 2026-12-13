@@ -1,60 +1,7 @@
 use super::*;
-#[test]
-fn cache_is_byte_bounded_and_promotes_hits() {
-    let mut c = ChunkCache::new(4);
-    c.put((0, 0), Arc::from([1, 2]));
-    c.put((1, 0), Arc::from([3, 4]));
-    assert!(c.get((0, 0)).is_some());
-    c.put((2, 0), Arc::from([5, 6]));
-    assert!(c.get((1, 0)).is_none());
-    c.put((3, 0), Arc::from([0; 5]));
-    assert_eq!(c.used, 4);
-    let mut disabled = ChunkCache::new(0);
-    disabled.put((1, 0), Arc::from([1]));
-    assert!(disabled.items.is_empty());
-}
+use crate::{backup::backup, backup::ranges, restore::restore};
+use zip::ZipArchive;
 
-#[test]
-fn replay_negative_coordinates_and_corruption() -> Result<()> {
-    let root = std::env::temp_dir().join(format!(
-        "soho-replay-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    let input = root.join("input");
-    let repo = root.join("repo");
-    fs::create_dir_all(&input)?;
-    fs::create_dir(&repo)?;
-    let mut b = region();
-    b.copy_within(0..4, 4092);
-    b[..4].fill(0);
-    fs::write(input.join("r.-1.-1.mca"), b)?;
-    let mut st = Store::default();
-    backup(&repo, &input, "view".into(), "zstd", &mut st)?;
-    build_index(&repo)?;
-    let st = open_restore(&repo, "view")?;
-    assert!(st.mapped.is_some());
-    let h = st.snaps[0].files[0].parts[1];
-    let (p, l) = st.locate(&h)?;
-    {
-        let t = Terrain::new(&st, &st.snaps[0], ".")?;
-        assert_eq!(&*t.read((-1, -1))?.unwrap(), &[42]);
-        assert!(t.read((-2, -1))?.is_none());
-        assert!(t.read((0, 0))?.is_none());
-    }
-    let pack = shard(&st.paths[p], l.shard as usize);
-    let mut bytes = fs::read(&pack)?;
-    bytes[l.off as usize] ^= 1;
-    fs::write(pack, bytes)?;
-    let t = Terrain::new(&st, &st.snaps[0], ".")?;
-    assert!(t.read((-1, -1)).is_err());
-    drop(t);
-    drop(st);
-    fs::remove_dir_all(root)?;
-    Ok(())
-}
 fn region() -> Vec<u8> {
     let mut b = vec![0; 16384];
     b[2] = 2;
@@ -66,6 +13,7 @@ fn region() -> Vec<u8> {
     b[16000] = 33;
     b
 }
+
 #[test]
 fn layout() {
     let mut b = region();
@@ -83,6 +31,7 @@ fn layout() {
         assert!(safe(bad).is_err())
     }
 }
+
 #[test]
 fn end_to_end() -> Result<()> {
     let root = std::env::temp_dir().join(format!(
@@ -109,12 +58,24 @@ fn end_to_end() -> Result<()> {
     fs::write(repo.join("pending/0.pack"), b"unfinished")?;
     let cancelled = AtomicBool::new(true);
     let result = backup_with_hooks(
-        &repo, &src, "two".into(), "zstd", &mut st, Some(&cancelled), &mut |_, _| {},
+        &repo,
+        &src,
+        "two".into(),
+        "zstd",
+        &mut st,
+        Some(&cancelled),
+        &mut |_, _| {},
     );
     assert_eq!(result.err().unwrap().to_string(), "backup cancelled");
     assert!(!repo.join("pending").exists());
-    let saved = root.read_dir()?.flatten()
-        .find(|e| e.file_name().to_string_lossy().starts_with("repo.interrupted-"))
+    let saved = root
+        .read_dir()?
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("repo.interrupted-")
+        })
         .context("missing interrupted backup")?;
     assert_eq!(fs::read(saved.path().join("0.pack"))?, b"unfinished");
     let zip = root.join("test.zip");
@@ -128,7 +89,7 @@ fn end_to_end() -> Result<()> {
     )?;
     w.write_all(&b)?;
     w.finish()?;
-    // Reproduce the exporter’s empty directory with bogus central-directory metadata.
+    // Reproduce the exporter's empty directory with bogus central-directory metadata.
     let mut bytes = fs::read(&zip)?;
     let header = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
     bytes[header + 16..header + 20].copy_from_slice(&0x30000000u32.to_le_bytes());
@@ -145,12 +106,12 @@ fn end_to_end() -> Result<()> {
         } else {
             fs::write(p, b"truncated")?
         }
-        assert!(verify(&dir, false).is_err());
-        verify(&dir, true)?;
-        verify(&dir, false)?;
+        assert!(verify_gen(&dir, false).is_err());
+        verify_gen(&dir, true)?;
+        verify_gen(&dir, false)?;
     }
     fs::remove_file(dir.join("manifest"))?;
-    verify(&dir, true)?;
+    verify_gen(&dir, true)?;
     let st = open(&repo)?;
     for s in &st.snaps {
         let out = root.join(&s.id);
@@ -169,7 +130,7 @@ fn end_to_end() -> Result<()> {
     assert!(!ZipArchive::new(File::open(dst)?)?.is_empty());
     fs::remove_file(shard(&dir, 0))?;
     fs::remove_file(shard(&dir, 1))?;
-    assert!(verify(&dir, true).is_err());
+    assert!(verify_gen(&dir, true).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -230,6 +191,59 @@ fn lock_repo_waits_for_release_and_honors_cancel() -> Result<()> {
     let err = lock_repo(&repo, false, Duration::from_secs(5), Some(&cancelled)).unwrap_err();
     assert!(err.to_string().contains("cancelled"));
     drop(lock);
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn public_index_verify_repair_and_stray_dirs() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-public-ops-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let repo = root.join("repo");
+    let src = root.join("world");
+    fs::create_dir_all(&src)?;
+    fs::write(src.join("r.0.0.mca"), region())?;
+    init(&repo)?;
+
+    let report = backup_snapshot(
+        &repo,
+        &src,
+        "day1".into(),
+        BackupMode::Zstd,
+        None,
+        &mut |_, _| {},
+    )?;
+    assert_eq!(report.id, "day1");
+
+    // Stray non-generation folders (e.g. OS or cloud sync metadata) must not break operations.
+    fs::create_dir_all(repo.join(".DS_Store_dir"))?;
+
+    let idx = index_repo(&repo)?;
+    assert_eq!(idx.generations, 1);
+    assert!(idx.has_mapped_index);
+
+    let v = verify_repo(&repo)?;
+    assert_eq!(v.generations_checked, 1);
+    assert_eq!(v.repaired_generations, 0);
+
+    // Delete SOHO marker and corrupt one pack; repair_repo restores both.
+    fs::remove_file(repo.join("SOHO"))?;
+    let gen_dir = generations(&repo)?.into_iter().next().unwrap();
+    fs::write(shard(&gen_dir, 2), b"corrupt")?;
+    let r = repair_repo(&repo)?;
+    assert_eq!(r.generations_checked, 1);
+    assert_eq!(r.repaired_generations, 1);
+    assert!(is_repo(&repo));
+
+    let out = root.join("restored");
+    restore_snapshot(&repo, "day1", &out, false, None, &mut |_, _| {})?;
+    assert_eq!(fs::read(out.join("r.0.0.mca"))?, region());
 
     fs::remove_dir_all(root)?;
     Ok(())

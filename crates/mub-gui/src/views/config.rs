@@ -1,0 +1,712 @@
+use eframe::egui::{self, RichText};
+use mub_core::{
+    APP_VERSION, CurseForgeClient, detect_java_installations, open_in_file_manager,
+    spawn_updated_relaunch_at,
+};
+
+use crate::app::{BgEvent, CfKeyStatus, MubApp, ToastTone};
+use crate::widgets::theme::{self, ButtonTone, Palette, ThemePreset};
+
+impl MubApp {
+    pub fn ui_config(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
+        ui.label(
+            RichText::new("CONFIGURATION")
+                .monospace()
+                .size(16.0)
+                .strong()
+                .color(palette.ink),
+        );
+        ui.label(
+            RichText::new(
+                "Terminal color palettes, API tokens (CurseForge & GitHub), Java auto-detection, and swarm tuning.",
+            )
+            .monospace()
+            .size(11.5)
+            .color(palette.ink_muted),
+        );
+        theme::term_divider(ui, palette);
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. Terminal Color Palettes (persisted immediately)
+            theme::term_surface(ui, palette, |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_header(
+                    ui,
+                    palette,
+                    "TERMINAL COLOR PALETTE (PERSISTED)",
+                    palette.focus,
+                );
+                ui.add_space(8.0);
+                let mut chosen = self.theme_preset;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                    for preset in ThemePreset::ALL {
+                        if theme::theme_swatch_card(
+                            ui,
+                            palette,
+                            preset,
+                            self.theme_preset == preset,
+                        )
+                        .clicked()
+                        {
+                            chosen = preset;
+                        }
+                    }
+                });
+                if chosen != self.theme_preset {
+                    self.set_theme_preset(ctx, chosen);
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 2. API Tokens (CurseForge & GitHub) + Java & Swarm Engine
+            ui.columns(2, |cols| {
+                cols[0].vertical(|ui| {
+                    theme::term_surface(ui, palette, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            theme::section_header(ui, palette, "CURSEFORGE API v1", palette.cf);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    match self.cf_key_status {
+                                        CfKeyStatus::Valid => {
+                                            theme::term_badge(
+                                                ui,
+                                                "CONNECTED",
+                                                palette.mr,
+                                                palette.mr_bg,
+                                            );
+                                        }
+                                        CfKeyStatus::Testing => {
+                                            theme::term_badge(
+                                                ui,
+                                                "TESTING...",
+                                                palette.focus,
+                                                palette.focus_bg,
+                                            );
+                                        }
+                                        CfKeyStatus::Invalid => {
+                                            theme::term_badge(
+                                                ui,
+                                                "INVALID KEY",
+                                                palette.danger,
+                                                palette.danger_bg,
+                                            );
+                                        }
+                                        CfKeyStatus::Untested => {
+                                            theme::term_badge(
+                                                ui,
+                                                "KEY SET",
+                                                palette.cf,
+                                                palette.cf_bg,
+                                            );
+                                        }
+                                        CfKeyStatus::Unset => {
+                                            theme::term_badge(
+                                                ui,
+                                                "NOT SET",
+                                                palette.warn,
+                                                palette.warn_bg,
+                                            );
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("API KEY (x-api-key or env MUB_CURSEFORGE_API_KEY)")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.curseforge_api_key)
+                                    .password(!self.show_cf_key)
+                                    .hint_text("paste CurseForge API v1 key...")
+                                    .font(egui::FontId::monospace(12.0))
+                                    .desired_width((ui.available_width() - 140.0).max(100.0)),
+                            );
+                            if resp.changed() {
+                                self.cf_key_status =
+                                    if self.settings.effective_curseforge_api_key().is_some() {
+                                        CfKeyStatus::Untested
+                                    } else {
+                                        CfKeyStatus::Unset
+                                    };
+                                self.mods_view.invalidate_catalog();
+                            }
+
+                            let eye_lbl = if self.show_cf_key { "HIDE" } else { "SHOW" };
+                            if theme::term_button(ui, palette, eye_lbl, ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.show_cf_key = !self.show_cf_key;
+                            }
+
+                            let testing = self.cf_key_status == CfKeyStatus::Testing;
+                            if ui
+                                .add_enabled_ui(!testing, |ui| {
+                                    theme::term_button(ui, palette, "TEST", ButtonTone::CurseForge)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                if let Some(key) = self.settings.effective_curseforge_api_key() {
+                                    self.cf_key_status = CfKeyStatus::Testing;
+                                    let tx = self.tx.clone();
+                                    let ctx = ctx.clone();
+                                    self.rt.spawn(async move {
+                                        let client = CurseForgeClient::new(key);
+                                        let res = client
+                                            .test_api_key()
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(BgEvent::CfKeyTested(res));
+                                        ctx.request_repaint();
+                                    });
+                                } else {
+                                    self.cf_key_status = CfKeyStatus::Unset;
+                                    self.push_toast(
+                                        ToastTone::Warn,
+                                        "Enter a CurseForge API key or set MUB_CURSEFORGE_API_KEY first.",
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Unlocks CurseForge mod/modpack/shader search, Murmur2 fingerprint update checks, and CF .zip pack import.",
+                            )
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Get key:")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_muted),
+                            );
+                            ui.hyperlink_to(
+                                RichText::new("https://console.curseforge.com/")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.player),
+                                "https://console.curseforge.com/",
+                            );
+                        });
+
+                        ui.add_space(10.0);
+                        theme::term_divider(ui, palette);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            theme::section_header(
+                                ui,
+                                palette,
+                                "GITHUB API TOKEN (RELEASES & MODS)",
+                                palette.meta,
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if self.settings.effective_github_update_token().is_some() {
+                                        theme::term_badge(
+                                            ui,
+                                            "TOKEN SET",
+                                            palette.mr,
+                                            palette.mr_bg,
+                                        );
+                                    } else {
+                                        theme::term_badge(
+                                            ui,
+                                            "ANON RATE",
+                                            palette.ink_muted,
+                                            palette.surface,
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("PAT (or env MUB_GITHUB_TOKEN / GH_TOKEN)")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            let gh_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.github_update_token)
+                                    .password(!self.show_gh_token)
+                                    .hint_text("ghp_... or github_pat_... (avoids 60 req/hr cap)")
+                                    .font(egui::FontId::monospace(12.0))
+                                    .desired_width((ui.available_width() - 80.0).max(120.0)),
+                            );
+                            if gh_resp.changed() {
+                                self.mods_view.invalidate_catalog();
+                            }
+                            let eye_lbl = if self.show_gh_token { "HIDE" } else { "SHOW" };
+                            if theme::term_button(ui, palette, eye_lbl, ButtonTone::Secondary)
+                                .clicked()
+                            {
+                                self.show_gh_token = !self.show_gh_token;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Raises GitHub API rate limit to 5,000 req/hr for Baritone/GitHub mod updates & app self-updates.",
+                            )
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                        );
+                    });
+                });
+
+                // Right: Java & Swarm Engine
+                cols[1].vertical(|ui| {
+                    theme::term_surface(ui, palette, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            theme::section_header(
+                                ui,
+                                palette,
+                                "JAVA & SWARM ENGINE",
+                                palette.meta,
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let lbl = if self.detecting_javas {
+                                        "[↻] SCANNING..."
+                                    } else {
+                                        "[↻] AUTO-DETECT"
+                                    };
+                                    if ui
+                                        .add_enabled_ui(!self.detecting_javas, |ui| {
+                                            theme::term_button(
+                                                ui,
+                                                palette,
+                                                lbl,
+                                                ButtonTone::Player,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        self.detecting_javas = true;
+                                        let tx = self.tx.clone();
+                                        let ctx = ctx.clone();
+                                        self.rt.spawn(async move {
+                                            let javas =
+                                                tokio::task::spawn_blocking(detect_java_installations)
+                                                    .await
+                                                    .unwrap_or_default();
+                                            let _ = tx.send(BgEvent::JavasDetected(javas));
+                                            ctx.request_repaint();
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        // Shared Data Directory + [DIR] OPEN
+                        ui.label(
+                            RichText::new("SHARED DATA DIRECTORY")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            let path_w = (ui.available_width() - 108.0).max(100.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(path_w, 20.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(self.paths.root().display().to_string())
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(palette.meta),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::term_button(
+                                        ui,
+                                        palette,
+                                        "[DIR] OPEN",
+                                        ButtonTone::Secondary,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = open_in_file_manager(self.paths.root());
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        if !self.detected_javas.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "DETECTED RUNTIMES ({}) — CLICK TO APPLY AS DEFAULT",
+                                    self.detected_javas.len()
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.ink_muted),
+                            );
+                            let mut picked_java: Option<(String, u32, String)> = None;
+                            for j in &self.detected_javas {
+                                let j_path = j.path.to_string_lossy().into_owned();
+                                let is_cur = self.settings.default_java_path == j_path;
+                                theme::term_row(ui, palette, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let lbl_w = (ui.available_width() - 90.0).max(100.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(lbl_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "JAVA {} · {} {}",
+                                                            j.major, j.vendor, j.version
+                                                        ))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(palette.ink),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if theme::term_button(
+                                                    ui,
+                                                    palette,
+                                                    if is_cur { "ACTIVE" } else { "USE" },
+                                                    if is_cur {
+                                                        ButtonTone::Focus
+                                                    } else {
+                                                        ButtonTone::Secondary
+                                                    },
+                                                )
+                                                .clicked()
+                                                {
+                                                    picked_java = Some((
+                                                        j_path.clone(),
+                                                        j.major,
+                                                        j.version.clone(),
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(2.0);
+                            }
+                            if let Some((path, major, ver)) = picked_java {
+                                self.settings.default_java_path = path;
+                                self.push_toast(
+                                    ToastTone::Player,
+                                    format!("Default Java -> Java {major} ({ver})"),
+                                );
+                            }
+                            ui.add_space(4.0);
+                        }
+
+                        ui.label(
+                            RichText::new("DEFAULT JAVA PATH")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.default_java_path)
+                                .font(egui::FontId::monospace(11.5))
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(6.0);
+
+                        ui.label(
+                            RichText::new("MSA CLIENT ID")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.msa_client_id)
+                                .font(egui::FontId::monospace(11.5))
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("BATCH STAGGER (MS)")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.ink_muted),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.settings.batch_launch_stagger_ms)
+                                        .speed(50),
+                                );
+                            });
+                            ui.add_space(16.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("MAX CONCURRENT DL")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.ink_muted),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.settings.max_concurrent_downloads,
+                                    )
+                                    .range(1..=64),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        theme::term_toggle(
+                            ui,
+                            palette,
+                            &mut self.settings.check_updates_on_startup,
+                            "Check for app updates on startup",
+                            palette.focus,
+                        );
+
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::term_button(ui, palette, "SAVE CONFIG", ButtonTone::Cta)
+                                .clicked()
+                            {
+                                self.settings.theme_palette = self.theme_preset.id().to_string();
+                                match self.settings.save(&self.paths.settings_file()) {
+                                    Ok(()) => {
+                                        self.refresh_settings_mtime();
+                                        self.mods_view.invalidate_catalog();
+                                        self.push_toast(
+                                            ToastTone::Focus,
+                                            "Configuration saved to settings.json",
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.push_toast(
+                                            ToastTone::Danger,
+                                            format!("Failed to save settings: {e}"),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
+            self.render_mcp_config_card(ui, palette);
+
+            ui.add_space(12.0);
+            self.render_app_updates_card(ui, ctx, palette);
+        });
+    }
+
+    fn render_mcp_config_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let exe_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.parent()
+                    .map(|d| d.join(if cfg!(windows) { "mub.exe" } else { "mub" }))
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mub".to_string());
+
+        let escaped = exe_path.replace('\\', "\\\\");
+        let snippet = format!(
+            "{{\n  \"mcpServers\": {{\n    \"modsundbots\": {{\n      \"command\": \"{escaped}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}"
+        );
+
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_header(ui, palette, "MCP SERVER (LLM AUTOMATION)", palette.focus);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Control ModsUndBots from Claude, Cursor, Antigravity, or any MCP client (`mub mcp` over stdio). Changes sync live into the GUI.",
+                )
+                .monospace()
+                .size(11.0)
+                .color(palette.ink_muted),
+            );
+            ui.add_space(6.0);
+            theme::term_raised(ui, palette, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(&snippet)
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::term_button(ui, palette, "COPY MCP CONFIG JSON", ButtonTone::Focus)
+                    .clicked()
+                {
+                    ui.ctx().copy_text(snippet);
+                    self.push_toast(
+                        ToastTone::Focus,
+                        "Copied MCP server config JSON to clipboard",
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_app_updates_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::section_header(ui, palette, "APP UPDATES (GITHUB RELEASES)", palette.focus);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::term_badge(ui, &format!("v{APP_VERSION}"), palette.ink, palette.surface);
+                    if let Some(installed) = &self.app_update_installed {
+                        theme::term_badge(
+                            ui,
+                            &format!("INSTALLED v{}", installed.new_version),
+                            palette.focus,
+                            palette.focus_bg,
+                        );
+                    } else if let Some(check) = &self.app_update_check {
+                        if check.update_available {
+                            theme::term_badge(
+                                ui,
+                                &format!("AVAILABLE {}", check.tag_name),
+                                palette.warn,
+                                palette.warn_bg,
+                            );
+                        } else {
+                            theme::term_badge(ui, "UP TO DATE", palette.focus, palette.focus_bg);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let busy = self.checking_app_update || self.installing_app_update;
+                let check_lbl = if self.checking_app_update {
+                    "[↻] CHECKING..."
+                } else {
+                    "[↻] CHECK FOR UPDATES"
+                };
+                if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        theme::term_button(ui, palette, check_lbl, ButtonTone::Secondary)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.trigger_app_update_check(ctx, false);
+                }
+
+                if let Some(check) = &self.app_update_check
+                    && check.update_available
+                    && self.app_update_installed.is_none()
+                {
+                    let install_lbl = if self.installing_app_update {
+                        "INSTALLING..."
+                    } else {
+                        "DOWNLOAD & INSTALL"
+                    };
+                    if ui
+                        .add_enabled_ui(!busy && check.asset_name.is_some(), |ui| {
+                            theme::term_button(ui, palette, install_lbl, ButtonTone::Cta)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_app_update_install(ctx);
+                    }
+                }
+
+                if let Some(installed) = &self.app_update_installed
+                    && theme::term_button(ui, palette, "RESTART NOW", ButtonTone::Focus).clicked()
+                {
+                    match spawn_updated_relaunch_at(&installed.relaunch_path) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}"));
+                        }
+                    }
+                }
+            });
+
+            if let Some(err) = &self.app_update_error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(err)
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.danger),
+                );
+            } else if let Some(check) = &self.app_update_check {
+                ui.add_space(6.0);
+                let asset_info = check
+                    .asset_name
+                    .as_deref()
+                    .unwrap_or("no matching binary for this OS/arch");
+                ui.label(
+                    RichText::new(format!(
+                        "Latest: {}  ·  Asset: {asset_info}",
+                        check.tag_name
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(palette.ink_muted),
+                );
+                if !check.release_notes.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(check.release_notes.trim())
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_dim),
+                    );
+                }
+            }
+        });
+    }
+}

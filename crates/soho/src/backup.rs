@@ -1,5 +1,22 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{BufWriter, Read, Write},
+    path::Path,
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+use zip::ZipArchive;
+
+use crate::{
+    BLOCK, BackupReport, Entry, H, Loc, Snap, Store, check, hash, hex, safe, shard, space, usage,
+    xor,
+};
+
 // Cover all input bytes, including free sectors. Invalid layouts stay opaque.
-fn ranges(b: &[u8]) -> Option<Vec<(usize, usize)>> {
+pub(crate) fn ranges(b: &[u8]) -> Option<Vec<(usize, usize)>> {
     if b.len() < 8192 || !b.len().is_multiple_of(4096) {
         return None;
     }
@@ -164,7 +181,13 @@ fn prepare(
     })
 }
 #[cfg(test)]
-fn backup(root: &Path, src: &Path, id: String, mode: &str, st: &mut Store) -> Result<()> {
+pub(crate) fn backup(
+    root: &Path,
+    src: &Path,
+    id: String,
+    mode: &str,
+    st: &mut Store,
+) -> Result<()> {
     backup_with_hooks(root, src, id, mode, st, None, &mut |_, _| {})?;
     Ok(())
 }
@@ -188,22 +211,24 @@ fn start_pending(dir: &Path) -> Result<PendingBackup<'_>> {
             dir.display()
         );
         let root = dir.parent().context("missing Soho root")?.canonicalize()?;
-        let mut name = root.file_name().context("missing Soho repository name")?.to_owned();
+        let mut name = root
+            .file_name()
+            .context("missing Soho repository name")?
+            .to_owned();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         name.push(format!(".interrupted-{stamp}"));
         let saved = root.with_file_name(name);
         ensure!(!saved.try_exists()?, "already exists: {}", saved.display());
-        fs::rename(dir, &saved).with_context(|| {
-            format!("moving {} to {}", dir.display(), saved.display())
-        })?;
+        fs::rename(dir, &saved)
+            .with_context(|| format!("moving {} to {}", dir.display(), saved.display()))?;
     }
     fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(PendingBackup(dir))
 }
 
-fn backup_with_hooks(
+pub(crate) fn backup_with_hooks(
     root: &Path,
     src: &Path,
     id: String,
@@ -244,7 +269,6 @@ fn backup_with_hooks(
     let count = archive.as_ref().map_or(files.len(), |a| a.len());
     let dir = root.join("pending");
     let pending = start_pending(&dir)?;
-    let used = usage(root)?;
     let mut s = Snap {
         id,
         ..Default::default()
@@ -280,7 +304,8 @@ fn backup_with_hooks(
                         && !f.encrypted()
                         && !f.is_symlink()
                         && (!f.is_dir() || f.size() == 0 || f.compressed_size() == 0),
-                    "encrypted, linked, malformed directory or non UTF-8 entry: {}", f.name()
+                    "encrypted, linked, malformed directory or non UTF-8 entry: {}",
+                    f.name()
                 );
                 // Some world exporters record filesystem directory sizes and a
                 // dummy CRC despite writing no bytes for the directory.
@@ -321,7 +346,9 @@ fn backup_with_hooks(
             if w.objects.is_empty() {
                 reused += 1
             }
-            let i = (0..8).min_by_key(|&j| lens[j]).unwrap();
+            let i = (0..8)
+                .min_by_key(|&j| lens[j])
+                .context("missing shard writer")?;
             for (h, orig, data) in w.objects {
                 if st.index.contains_key(&h) {
                     continue;
@@ -333,10 +360,6 @@ fn backup_with_hooks(
                     orig,
                 };
                 lens[i] += data.len() as u64;
-                ensure!(
-                    used + lens.iter().sum::<u64>() + *lens.iter().max().unwrap() < 375_000_000_000,
-                    "storage budget"
-                );
                 writers[i].write_all(&data)?;
                 sums[i].update(&data);
                 st.index.insert(h, (st.paths.len(), l));
@@ -344,7 +367,8 @@ fn backup_with_hooks(
             }
             s.files.push(w.entry);
         }
-        space(root, *lens.iter().max().unwrap())?;
+        let max_len = lens.iter().copied().max().unwrap_or(0);
+        space(root, max_len)?;
         on_progress((first + 32).min(count), count);
     }
     for (mut w, h) in writers.into_iter().zip(sums) {
@@ -353,14 +377,11 @@ fn backup_with_hooks(
         s.checks
             .push((w.get_ref().metadata()?.len(), *h.finalize().as_bytes()))
     }
-    lens[8] = *lens.iter().max().unwrap();
+    lens[8] = lens.iter().copied().max().unwrap_or(0);
     xor(&dir, &lens, 8, &shard(&dir, 8))?;
     s.checks.push(check(&shard(&dir, 8))?);
     let b = zstd::encode_all(&bincode::serialize(&s)?[..], 1)?;
-    ensure!(
-        usage(root)? + 2 * (b.len() as u64) < 378_000_000_000,
-        "budget"
-    );
+    space(root, (2 * b.len()) as u64)?;
     for n in ["manifest", "mirror"] {
         let mut f = File::create_new(dir.join(n))?;
         f.write_all(&b)?;
