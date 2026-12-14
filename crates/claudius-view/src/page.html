@@ -11,6 +11,7 @@
   #panel { position: fixed; top: 8px; left: 8px; width: 320px; background: #20242cee;
     border: 1px solid #3a404c; border-radius: 6px; padding: 10px; }
   .row { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
+  [hidden] { display: none !important; }
   .row > label { width: 64px; color: #aab; flex-shrink: 0; }
   .row input[type=range] { flex: 1; min-width: 0; }
   .row output { min-width: 56px; max-width: 110px; text-align: right; overflow: hidden;
@@ -106,8 +107,10 @@ function layerOf(p, lv) {
   for (const [x, y] of list) {
     const e = tile("/tile?" + query(p) + `&z=${lv}&x=${x}&y=${y}`);
     if (!e || e.state === "loading") { missing++; continue; }
-    if (e.img) ctx.drawImage(e.img, Math.floor((x * blocks - left) * scale),
-      Math.floor((y * blocks - top) * scale), Math.ceil(size), Math.ceil(size));
+    // Both edges are rounded the same way as the neighbour's, so no seam can open.
+    const x0 = Math.round((x * blocks - left) * scale), x1 = Math.round(((x + 1) * blocks - left) * scale);
+    const y0 = Math.round((y * blocks - top) * scale), y1 = Math.round(((y + 1) * blocks - top) * scale);
+    if (e.img) ctx.drawImage(e.img, x0, y0, x1 - x0, y1 - y0);
   }
   return missing;
 }
