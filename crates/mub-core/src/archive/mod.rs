@@ -1,4 +1,5 @@
 mod gdrive;
+mod map;
 mod restic;
 mod scanner;
 mod soho;
@@ -14,6 +15,12 @@ pub use ::soho::{
 };
 pub use gdrive::{
     connect_google_drive, normalize_rclone_repo_target, strip_rclone_prefix, sync_repo_to_gdrive,
+};
+pub use map::{
+    DayReport, DimBounds, MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer,
+    ProbeHit, StoreDay, clear_map_tile_cache, ingest_soho_to_map, inspect_map_store,
+    open_map_renderer, parse_day_spec, resolve_client_jar, serve_map_web_blocking,
+    start_map_web_server, sweep_map_thumbs,
 };
 pub use restic::{
     check_repo, import_existing_restic_repo, init_local_repo, list_snapshots,
@@ -562,6 +569,247 @@ mod tests {
             b"soho-level-data"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_test_anvil_mca(block_name: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u16).to_be_bytes());
+            buf.extend(s.as_bytes());
+        };
+        let push_int = |buf: &mut Vec<u8>, k: &str, v: i32| {
+            buf.push(3);
+            push_str(buf, k);
+            buf.extend(v.to_be_bytes());
+        };
+        let push_str_tag = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            buf.push(8);
+            push_str(buf, k);
+            push_str(buf, v);
+        };
+        b.push(10);
+        push_str(&mut b, "");
+        push_int(&mut b, "DataVersion", 3465);
+        push_str_tag(&mut b, "Status", "minecraft:full");
+        push_int(&mut b, "xPos", 0);
+        push_int(&mut b, "zPos", 0);
+        push_int(&mut b, "yPos", -4);
+        b.push(9);
+        push_str(&mut b, "sections");
+        b.push(10);
+        b.extend(1i32.to_be_bytes());
+        b.push(1);
+        push_str(&mut b, "Y");
+        b.push(0);
+        b.push(10);
+        push_str(&mut b, "block_states");
+        b.push(9);
+        push_str(&mut b, "palette");
+        b.push(10);
+        b.extend(1i32.to_be_bytes());
+        push_str_tag(&mut b, "Name", block_name);
+        b.push(0);
+        b.push(0);
+        b.push(10);
+        push_str(&mut b, "biomes");
+        b.push(9);
+        push_str(&mut b, "palette");
+        b.push(8);
+        b.extend(1i32.to_be_bytes());
+        push_str(&mut b, "minecraft:plains");
+        b.push(0);
+        b.push(0);
+        b.push(0);
+
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&b).unwrap();
+        let compressed = enc.finish().unwrap();
+        let payload_len = 1 + compressed.len();
+        let sectors = (4 + payload_len).div_ceil(4096);
+        let mut mca = vec![0u8; (2 + sectors) * 4096];
+        mca[2] = 2;
+        mca[3] = sectors as u8;
+        mca[8192..8196].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        mca[8196] = 2;
+        mca[8197..8197 + compressed.len()].copy_from_slice(&compressed);
+        mca
+    }
+
+    #[tokio::test]
+    async fn end_to_end_claudius_map_ingest_render_and_web_server() {
+        // Minimal valid 1x1 opaque gray PNG (69 bytes).
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x90, 0x90, 0x90, 0xF8, 0x0F, 0x00, 0x04, 0x01, 0x01, 0xA0, 0x46, 0xAB,
+            0xA2, 0xD2, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = std::env::temp_dir().join(format!("mub_e2e_claudius_{}", Uuid::new_v4()));
+        let w1 = dir.join("w1");
+        let w2 = dir.join("w2");
+        let repo_dir = dir.join("soho_repo");
+        let store_dir = dir.join("map_store");
+        let jar_path = dir.join("client.jar");
+
+        fs::create_dir_all(w1.join("region")).unwrap();
+        fs::write(w1.join("level.dat"), b"level1").unwrap();
+        fs::write(
+            w1.join("region").join("r.0.0.mca"),
+            build_test_anvil_mca("minecraft:stone"),
+        )
+        .unwrap();
+
+        fs::create_dir_all(w2.join("region")).unwrap();
+        fs::write(w2.join("level.dat"), b"level2").unwrap();
+        fs::write(
+            w2.join("region").join("r.0.0.mca"),
+            build_test_anvil_mca("minecraft:grass_block"),
+        )
+        .unwrap();
+
+        init_local_soho_repo(&repo_dir).unwrap();
+        backup_soho_snapshot(&repo_dir, &w1, "Day_01", SohoBackupMode::Zstd, None).unwrap();
+        backup_soho_snapshot(&repo_dir, &w2, "Day_02", SohoBackupMode::Zstd, None).unwrap();
+
+        let summary = ingest_soho_to_map(&repo_dir, &store_dir, None, None, |_| {}).unwrap();
+        assert_eq!(summary.days_added, 2);
+        assert_eq!(summary.total_days, 2);
+
+        let status = inspect_map_store(&store_dir);
+        assert!(status.exists);
+        assert_eq!(status.days.len(), 2);
+        assert_eq!(status.days[0].snapshot, "Day_01");
+        assert_eq!(status.days[1].snapshot, "Day_02");
+        assert!(status.db_bytes > 0);
+
+        create_test_zip(
+            &jar_path,
+            &[
+                (
+                    "assets/minecraft/blockstates/stone.json",
+                    br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#,
+                ),
+                (
+                    "assets/minecraft/blockstates/grass_block.json",
+                    br#"{"variants":{"":{"model":"minecraft:block/grass_block"}}}"#,
+                ),
+                (
+                    "assets/minecraft/models/block/cube_all.json",
+                    br##"{"textures":{"all":"#all"}}"##,
+                ),
+                (
+                    "assets/minecraft/models/block/stone.json",
+                    br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone"}}"#,
+                ),
+                (
+                    "assets/minecraft/models/block/grass_block.json",
+                    br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone"}}"#,
+                ),
+                ("assets/minecraft/textures/block/stone.png", ONE_BY_ONE_PNG),
+            ],
+        );
+
+        let renderer = open_map_renderer(&store_dir, &jar_path, &[]).unwrap();
+        let v_day2 = MapView {
+            day: 2,
+            base: None,
+            dim: "minecraft:overworld".into(),
+            lo: -64,
+            hi: 319,
+            ghost: false,
+        };
+        let hit = renderer.probe(&v_day2, 0, 0).unwrap().unwrap();
+        assert_eq!(hit.block, "minecraft:grass_block");
+        assert_eq!(hit.y, 15);
+
+        let diff_rgba = renderer
+            .tile_rgba(
+                &MapView {
+                    base: Some(1),
+                    ..v_day2.clone()
+                },
+                0,
+                0,
+                0,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff_rgba.len(), 512 * 512 * 4);
+
+        let mut server = start_map_web_server(renderer, store_dir.clone(), Some(0), 1).unwrap();
+        let base_url = server.url();
+        let client = reqwest::Client::new();
+
+        let html = client
+            .get(&base_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("claudius view"));
+
+        let days_json: Vec<u32> = client
+            .get(format!("{base_url}days"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(days_json, vec![1, 2]);
+
+        let snaps_json: Vec<StoreDay> = client
+            .get(format!("{base_url}snapshots"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snaps_json.len(), 2);
+        assert_eq!(snaps_json[0].snapshot, "Day_01");
+        assert_eq!(snaps_json[1].snapshot, "Day_02");
+
+        let dims_json: serde_json::Value = client
+            .get(format!("{base_url}dims?d=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(dims_json.get("minecraft:overworld").is_some());
+
+        let probe_json: ProbeHit = client
+            .get(format!(
+                "{base_url}probe?d=2&dim=minecraft:overworld&lo=-64&hi=319&x=0&z=0"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(probe_json.block, "minecraft:grass_block");
+
+        let tile_bytes = client
+            .get(format!(
+                "{base_url}tile?d=2&base=1&dim=minecraft:overworld&lo=-64&hi=319&z=0&x=0&y=0"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(tile_bytes.starts_with(b"\x89PNG"));
+
+        server.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }

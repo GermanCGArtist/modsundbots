@@ -75,6 +75,8 @@ pub async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
         "soho_restore_snapshot" => archives::soho_restore_snapshot(args).await,
         "soho_verify_repo" => archives::soho_verify_repo(args).await,
         "soho_index_repo" => archives::soho_index_repo(args).await,
+        "soho_map_ingest" => archives::soho_map_ingest(state, args).await,
+        "soho_map_status" => archives::soho_map_status(state, args).await,
 
         other => anyhow::bail!("Unknown MCP tool '{other}'"),
     }
@@ -366,6 +368,8 @@ mod tests {
             "soho_restore_snapshot",
             "soho_verify_repo",
             "soho_index_repo",
+            "soho_map_ingest",
+            "soho_map_status",
         ] {
             assert!(
                 tools.iter().any(|t| t["name"] == required_tool),

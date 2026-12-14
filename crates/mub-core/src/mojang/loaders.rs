@@ -19,6 +19,50 @@ struct LoaderOverlaySpec<'a> {
 }
 
 impl VersionManager {
+    /// Ensure only the vanilla version metadata and client `.jar` for `mc_version` are present.
+    /// Useful for tools like Claudius map rendering without downloading all assets/libraries.
+    pub async fn ensure_client_jar(&self, paths: &AppPaths, mc_version: &str) -> Result<PathBuf> {
+        paths.ensure_dirs()?;
+        let version_dir = paths.versions_dir().join(mc_version);
+        tokio::fs::create_dir_all(&version_dir).await?;
+
+        let lock = shared_prep_lock(paths.root(), &format!("vanilla:{mc_version}"));
+        let _guard = lock.lock().await;
+
+        let meta_path = version_dir.join(format!("{mc_version}.json"));
+        let meta: VersionMeta = if meta_path.exists() {
+            let raw = tokio::fs::read_to_string(&meta_path).await?;
+            serde_json::from_str(&raw)?
+        } else {
+            let manifest = self.fetch_manifest().await?;
+            let entry = manifest
+                .versions
+                .into_iter()
+                .find(|v| v.id == mc_version)
+                .ok_or_else(|| {
+                    MubError::Download(format!("Minecraft version '{mc_version}' not found"))
+                })?;
+            let raw = self.http.get(&entry.url).send().await?.text().await?;
+            let meta_path_clone = meta_path.clone();
+            let raw_bytes = raw.as_bytes().to_vec();
+            tokio::task::spawn_blocking(move || {
+                fs_util::atomic_write_bytes(&meta_path_clone, &raw_bytes)
+            })
+            .await
+            .map_err(|e| MubError::Download(format!("Meta write task failed: {e}")))??;
+            serde_json::from_str(&raw)?
+        };
+
+        let client_jar = version_dir.join(format!("{mc_version}.jar"));
+        self.download_if_missing(
+            &meta.downloads.client.url,
+            &client_jar,
+            meta.downloads.client.sha1.as_deref(),
+        )
+        .await?;
+        Ok(client_jar)
+    }
+
     /// Ensure all shared assets, libraries, and client jar for `mc_version` are downloaded.
     pub async fn prepare_vanilla<F>(
         &self,
@@ -907,4 +951,43 @@ fn extract_natives(jar_path: &Path, natives_dir: &Path) -> Result<()> {
         fs_util::atomic_write_bytes(&out_path, &buf)?;
     }
     Ok(())
+}
+
+/// Scan `<shared>/versions/<ver>/<ver>.jar` and return `(mc_version, jar_path)` sorted newest-first.
+pub fn list_installed_client_jars(paths: &AppPaths) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(paths.versions_dir()) else {
+        return Vec::new();
+    };
+    let mut jars = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(ver) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let jar = dir.join(format!("{ver}.jar"));
+        if jar.is_file() {
+            jars.push((ver.to_string(), jar));
+        }
+    }
+    jars.sort_by(|a, b| compare_mc_versions(&b.0, &a.0));
+    jars
+}
+
+fn compare_mc_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> (Vec<u32>, bool) {
+        let is_release =
+            !s.contains('-') && !s.contains("pre") && !s.contains("rc") && !s.contains('w');
+        let nums = s
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        (nums, is_release)
+    };
+    let (na, ra) = parse(a);
+    let (nb, rb) = parse(b);
+    na.cmp(&nb).then_with(|| ra.cmp(&rb)).then_with(|| a.cmp(b))
 }

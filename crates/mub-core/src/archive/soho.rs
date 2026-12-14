@@ -183,6 +183,7 @@ pub async fn repair_soho_repo(cfg: &ArchiveRepoConfig) -> Result<SohoVerifyRepor
 
 pub(crate) async fn run_soho_archive_queue(
     cfg: ArchiveRepoConfig,
+    default_maps_dir: Option<PathBuf>,
     items: Vec<ArchiveQueueItem>,
     pause: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -429,6 +430,58 @@ pub(crate) async fn run_soho_archive_queue(
             Err(e) => {
                 let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
                     "Warning: Soho index task panicked: {e}"
+                )));
+            }
+        }
+    }
+
+    if processed > 0
+        && cfg.map_auto_ingest
+        && !was_cancelled
+        && let Some(store_dir) = cfg
+            .map_store_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .or(default_maps_dir)
+    {
+        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+            "Updating Claudius map store at {}...",
+            store_dir.display()
+        )));
+        let repo_clone = local_repo.clone();
+        let cancel_clone = Arc::clone(&cancel);
+        let ptx = progress_tx.clone();
+        match tokio::task::spawn_blocking(move || {
+            super::map::ingest_soho_to_map(
+                &repo_clone,
+                &store_dir,
+                None,
+                Some(&cancel_clone),
+                |r| {
+                    let _ = ptx.send(ArchiveProgressEvent::Log(format!(
+                        "[claudius] day={} ({}) +{} sections, {:.2}s",
+                        r.day, r.snapshot, r.new_sections, r.seconds
+                    )));
+                },
+            )
+        })
+        .await
+        {
+            Ok(Ok(summary)) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Claudius map updated: +{} day(s) ({} total in store).",
+                    summary.days_added, summary.total_days
+                )));
+            }
+            Ok(Err(e)) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Warning: Claudius map update failed: {e}"
+                )));
+            }
+            Err(e) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Warning: Claudius map update panicked: {e}"
                 )));
             }
         }

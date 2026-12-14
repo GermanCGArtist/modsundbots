@@ -1,0 +1,13 @@
+[package]
+name = "claudius-world"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+claudius-core = { path = "../claudius-core" }
+memmap2.workspace = true
+flate2.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true

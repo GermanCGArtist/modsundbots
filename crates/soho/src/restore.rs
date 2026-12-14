@@ -10,20 +10,20 @@ use rayon::prelude::*;
 use crate::{Entry, H, Snap, Store, hash, safe, shard};
 
 type PackCell = std::sync::OnceLock<std::io::Result<memmap2::Mmap>>;
-struct Reader<'a> {
-    st: &'a Store,
+pub(crate) struct Reader<'a> {
+    pub(crate) st: &'a Store,
     maps: Vec<PackCell>,
 }
 #[derive(Clone, Copy)]
-struct Part<'a> {
+pub(crate) struct Part<'a> {
     data: &'a [u8],
-    size: usize,
+    pub(crate) size: usize,
 }
 thread_local! {
     static DECODER:std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>>=const{std::cell::RefCell::new(None)};
 }
 impl Part<'_> {
-    fn write(self, out: &mut [u8]) -> Result<()> {
+    pub(crate) fn write(self, out: &mut [u8]) -> Result<()> {
         if self.size == self.data.len() {
             out.copy_from_slice(self.data);
             return Ok(());
@@ -41,7 +41,7 @@ impl Part<'_> {
     }
 }
 impl<'a> Reader<'a> {
-    fn new(st: &'a Store) -> Self {
+    pub(crate) fn new(st: &'a Store) -> Self {
         Self {
             st,
             maps: (0..st.paths.len() * 8)
@@ -49,7 +49,7 @@ impl<'a> Reader<'a> {
                 .collect(),
         }
     }
-    fn part(&self, h: &H) -> Result<Part<'_>> {
+    pub(crate) fn part(&self, h: &H) -> Result<Part<'_>> {
         let (p, l) = self.st.locate(h)?;
         ensure!(l.shard < 8, "invalid shard");
         if l.len == 0 {
@@ -74,7 +74,7 @@ impl<'a> Reader<'a> {
         })
     }
 }
-fn assemble(e: &Entry, parts: &[Part<'_>]) -> Result<Vec<u8>> {
+pub(crate) fn assemble(e: &Entry, parts: &[Part<'_>]) -> Result<Vec<u8>> {
     let mut b = vec![0; e.size as usize];
     let mut tail = &mut b[..];
     for part in parts {

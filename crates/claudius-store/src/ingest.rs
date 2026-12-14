@@ -1,0 +1,585 @@
+//! Soho snapshots -> block store.
+
+use crate::codec::{self, RawSection};
+use crate::{open_db, END, NETHER, OVERWORLD};
+use anyhow::{Context, Result};
+use claudius_core::RegionPos;
+use claudius_world::chunk::parse_chunk;
+use rayon::prelude::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use soho::{ChunkRef, Repo, Snapshot};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub struct IngestOptions {
+    pub soho: PathBuf,
+    pub store: PathBuf,
+    /// Day numbers to ingest; `None` = every snapshot.
+    pub days: Option<HashSet<u32>>,
+}
+
+/// What one day added.
+#[derive(Debug, Default, Serialize)]
+pub struct DayReport {
+    pub day: u32,
+    pub snapshot: String,
+    /// Regions per dimension.
+    pub dimensions: BTreeMap<String, u32>,
+    pub unchanged_regions: u32,
+    pub decoded_chunks: u32,
+    pub new_sections: u32,
+    pub new_section_bytes: u64,
+    pub errors: u32,
+    pub first_error: Option<String>,
+    pub seconds: f64,
+}
+
+/// Day number of a snapshot id: its last run of digits (`Day_700`, `DAy_537`, `07`).
+fn day_of(id: &str) -> Option<u32> {
+    let end = id.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let start = id[..end]
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    id[start..end].parse().ok()
+}
+
+/// Dimension and region of a block region file (`.../region/r.x.z.mca`); `None` for anything
+/// else, including entity and POI region files.
+fn classify(path: &str) -> Option<(String, RegionPos)> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let n = parts.len();
+    if n >= 2 && parts[n - 2] != "region" {
+        return None;
+    }
+    let pos = RegionPos::parse_file_name(parts[n - 1])?;
+    let dirs = &parts[..n.saturating_sub(2)];
+    let dim = if let Some(i) = dirs.iter().position(|d| *d == "dimensions") {
+        format!("{}:{}", dirs.get(i + 1)?, dirs.get(i + 2)?)
+    } else if dirs.contains(&"DIM-1") {
+        NETHER.into()
+    } else if dirs.contains(&"DIM1") {
+        END.into()
+    } else {
+        OVERWORLD.into()
+    };
+    Some((dim, pos))
+}
+
+struct RegionFile {
+    path: String,
+    digest: [u8; 32],
+    pos: RegionPos,
+}
+
+/// The region files of a snapshot, per dimension. If an archive holds several worlds, the one
+/// with the most data wins for each dimension.
+fn region_files(snap: &Snapshot) -> BTreeMap<String, Vec<RegionFile>> {
+    let mut by_dir: BTreeMap<(String, String), (u64, Vec<RegionFile>)> = BTreeMap::new();
+    for f in snap.files() {
+        if f.size == 0 {
+            continue;
+        }
+        let Some((dim, pos)) = classify(f.name) else {
+            continue;
+        };
+        let dir = f.name.rsplit_once('/').map_or("", |x| x.0).to_string();
+        let e = by_dir.entry((dim, dir)).or_default();
+        e.0 += f.size;
+        e.1.push(RegionFile {
+            path: f.name.to_string(),
+            digest: f.digest,
+            pos,
+        });
+    }
+    let mut best: BTreeMap<String, (u64, Vec<RegionFile>)> = BTreeMap::new();
+    for ((dim, _), v) in by_dir {
+        if best.get(&dim).is_none_or(|b| b.0 < v.0) {
+            best.insert(dim, v);
+        }
+    }
+    best.into_iter().map(|(d, (_, f))| (d, f)).collect()
+}
+
+/// A name -> id table of the database, cached in memory.
+struct Dictionary {
+    insert: &'static str,
+    ids: HashMap<String, u32>,
+}
+
+impl Dictionary {
+    fn load(db: &Connection, select: &str, insert: &'static str) -> Result<Self> {
+        let mut q = db.prepare(select)?;
+        let ids = q
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, u32>(0)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self { insert, ids })
+    }
+
+    fn id(&mut self, db: &Connection, name: &str) -> Result<u32> {
+        if let Some(id) = self.ids.get(name) {
+            return Ok(*id);
+        }
+        db.prepare_cached(self.insert)?.execute([name])?;
+        let id = u32::try_from(db.last_insert_rowid())?;
+        self.ids.insert(name.to_string(), id);
+        Ok(id)
+    }
+}
+
+/// Id of the row of `table` with this content, adding it if needed. Also the number of bytes
+/// added (0 if it was already there).
+fn intern(db: &Connection, table: &str, raw: &[u8]) -> Result<(u32, usize)> {
+    let hash = blake3::hash(raw);
+    let found: Option<u32> = db
+        .prepare_cached(&format!("SELECT id FROM {table} WHERE hash = ?1"))?
+        .query_row([hash.as_bytes().as_slice()], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = found {
+        return Ok((id, 0));
+    }
+    let data = zstd::bulk::compress(raw, 3)?;
+    db.prepare_cached(&format!("INSERT INTO {table}(hash, data) VALUES(?1, ?2)"))?
+        .execute(params![hash.as_bytes().as_slice(), data])?;
+    Ok((u32::try_from(db.last_insert_rowid())?, data.len()))
+}
+
+struct Writer<'a> {
+    db: &'a Connection,
+    states: &'a mut Dictionary,
+    biomes: &'a mut Dictionary,
+    report: DayReport,
+}
+
+impl Writer<'_> {
+    fn column(&mut self, sections: &[RawSection]) -> Result<u32> {
+        let mut list = Vec::with_capacity(sections.len());
+        for s in sections {
+            let states = s
+                .states
+                .iter()
+                .map(|n| self.states.id(self.db, n))
+                .collect::<Result<Vec<_>>>()?;
+            let biomes = s
+                .biomes
+                .iter()
+                .map(|n| self.biomes.id(self.db, n))
+                .collect::<Result<Vec<_>>>()?;
+            let raw = codec::encode_section(&states, &s.cells, &biomes, &s.biome_cells);
+            let (id, added) = intern(self.db, "sections", &raw)?;
+            if added > 0 {
+                self.report.new_sections += 1;
+                self.report.new_section_bytes += added as u64;
+            }
+            list.push((s.y, id));
+        }
+        Ok(intern(self.db, "columns", &codec::encode_column(&list))?.0)
+    }
+
+    fn error(&mut self, what: String) {
+        self.report.errors += 1;
+        self.report.first_error.get_or_insert(what);
+    }
+
+    fn memo(&self, sql: &str, key: &[u8; 32]) -> Result<Option<u32>> {
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_row([key.as_slice()], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn add_region(&mut self, dim: &str, pos: RegionPos, region: u32) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO day_regions(day, dim, x, z, region)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![self.report.day, dim, pos.x, pos.z, region])?;
+        *self.report.dimensions.entry(dim.to_string()).or_default() += 1;
+        Ok(())
+    }
+}
+
+/// Regions read together: enough to keep all cores busy, few enough to bound memory.
+const BATCH: usize = 32;
+
+fn region_batch(w: &mut Writer, snap: &Snapshot, dim: &str, files: &[&RegionFile]) -> Result<()> {
+    let refs: Vec<_> = files
+        .par_iter()
+        .map(|f| snap.region_chunks(&f.path))
+        .collect();
+
+    // Split into chunks that are known, and chunks to decode.
+    let mut columns: Vec<[u32; 1024]> = vec![[0; 1024]; files.len()];
+    let mut todo: Vec<(usize, ChunkRef)> = Vec::new();
+    let mut broken = vec![false; files.len()];
+    for (i, r) in refs.into_iter().enumerate() {
+        match r {
+            Ok(chunks) => {
+                for c in chunks {
+                    match w.memo("SELECT col FROM chunk_memo WHERE key = ?1", &c.key)? {
+                        Some(col) => columns[i][usize::from(c.slot)] = col,
+                        None => todo.push((i, c)),
+                    }
+                }
+            }
+            Err(e) => {
+                broken[i] = true;
+                w.error(format!("{}: {e:#}", files[i].path));
+            }
+        }
+    }
+
+    for part in todo.chunks(4096) {
+        let decoded: Vec<Result<Option<Vec<RawSection>>>> = part
+            .par_iter()
+            .map(|(i, c)| {
+                let nbt = snap.chunk_nbt(&files[*i].path, c)?;
+                let chunk = parse_chunk(&nbt)?;
+                Ok(chunk.is_full().then(|| codec::reduce(&chunk)))
+            })
+            .collect();
+        for ((i, c), d) in part.iter().zip(decoded) {
+            let col = match d {
+                Ok(Some(sections)) => w.column(&sections)?,
+                Ok(None) => 0,
+                Err(e) => {
+                    broken[*i] = true;
+                    w.error(format!("{} slot {}: {e:#}", files[*i].path, c.slot));
+                    continue;
+                }
+            };
+            w.report.decoded_chunks += 1;
+            columns[*i][usize::from(c.slot)] = col;
+            w.db.prepare_cached("INSERT OR IGNORE INTO chunk_memo(key, col) VALUES(?1, ?2)")?
+                .execute(params![c.key.as_slice(), col])?;
+        }
+    }
+
+    for ((f, cols), broken) in files.iter().zip(&columns).zip(broken) {
+        // A region with no generated chunk has no row: 0 in the memo.
+        let id = if cols.iter().all(|&c| c == 0) {
+            0
+        } else {
+            intern(w.db, "regions", &codec::encode_region(cols))?.0
+        };
+        if !broken {
+            w.db.prepare_cached("INSERT OR IGNORE INTO file_memo(digest, region) VALUES(?1, ?2)")?
+                .execute(params![f.digest.as_slice(), id])?;
+        }
+        if id != 0 {
+            w.add_region(dim, f.pos, id)?;
+        }
+    }
+    Ok(())
+}
+
+fn ingest_day(w: &mut Writer, snap: &Snapshot) -> Result<()> {
+    for (dim, files) in region_files(snap) {
+        let mut changed = Vec::new();
+        for f in &files {
+            match w.memo("SELECT region FROM file_memo WHERE digest = ?1", &f.digest)? {
+                Some(region) => {
+                    w.report.unchanged_regions += 1;
+                    if region != 0 {
+                        w.add_region(&dim, f.pos, region)?;
+                    }
+                }
+                None => changed.push(f),
+            }
+        }
+        for batch in changed.chunks(BATCH) {
+            region_batch(w, snap, &dim, batch)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ingest the selected snapshots that are not in the store yet, oldest day first. Each day is
+/// one transaction, so an interrupted run continues where it stopped.
+pub fn ingest(o: &IngestOptions, done: impl FnMut(&DayReport)) -> Result<()> {
+    ingest_with_cancel(o, None, done)?;
+    Ok(())
+}
+
+/// Like [`ingest`], but checks `cancel` before each day transaction and returns `true` if
+/// cancelled before all snapshots finished.
+pub fn ingest_with_cancel(
+    o: &IngestOptions,
+    cancel: Option<&AtomicBool>,
+    mut done: impl FnMut(&DayReport),
+) -> Result<bool> {
+    let db = open_db(&o.store, true)?;
+    let repo = Repo::open(&o.soho)?;
+
+    let mut existing_snapshots: HashSet<String> = HashSet::new();
+    let mut used_days: HashSet<u32> = HashSet::new();
+    {
+        let mut q = db.prepare("SELECT day, snapshot FROM days")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (d, snap_name) = row?;
+            used_days.insert(d);
+            existing_snapshots.insert(snap_name);
+        }
+    }
+
+    let mut candidates: Vec<&str> = repo
+        .ids()
+        .filter(|id| !existing_snapshots.contains(*id))
+        .collect();
+    candidates.sort_by(|a, b| {
+        let da = day_of(a);
+        let db_num = day_of(b);
+        da.is_none()
+            .cmp(&db_num.is_none())
+            .then_with(|| da.unwrap_or(u32::MAX).cmp(&db_num.unwrap_or(u32::MAX)))
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut days: BTreeMap<u32, &str> = BTreeMap::new();
+    let mut unassigned: Vec<&str> = Vec::new();
+    for id in candidates {
+        if let Some(d) = day_of(id) {
+            if !used_days.contains(&d) {
+                used_days.insert(d);
+                if o.days.as_ref().is_none_or(|filter| filter.contains(&d)) {
+                    days.insert(d, id);
+                }
+                continue;
+            }
+        }
+        unassigned.push(id);
+    }
+
+    let mut next_day = used_days
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    for id in unassigned {
+        while used_days.contains(&next_day) {
+            next_day = next_day.saturating_add(1);
+        }
+        let d = next_day;
+        used_days.insert(d);
+        next_day = next_day.saturating_add(1);
+        if o.days.as_ref().is_none_or(|filter| filter.contains(&d)) {
+            days.insert(d, id);
+        }
+    }
+
+    let mut states = Dictionary::load(
+        &db,
+        "SELECT id, key FROM states",
+        "INSERT INTO states(key) VALUES(?1)",
+    )?;
+    let mut biomes = Dictionary::load(
+        &db,
+        "SELECT id, name FROM biomes",
+        "INSERT INTO biomes(name) VALUES(?1)",
+    )?;
+    for (day, id) in days {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(true);
+        }
+        let present: Option<u32> = db
+            .query_row("SELECT day FROM days WHERE day = ?1", [day], |r| r.get(0))
+            .optional()?;
+        if present.is_some() {
+            continue;
+        }
+        let start = Instant::now();
+        let snap = repo
+            .snapshot(id)
+            .with_context(|| format!("snapshot {id}"))?;
+        let tx = db.unchecked_transaction()?;
+        let mut w = Writer {
+            db: &tx,
+            states: &mut states,
+            biomes: &mut biomes,
+            report: DayReport {
+                day,
+                snapshot: id.to_string(),
+                ..DayReport::default()
+            },
+        };
+        ingest_day(&mut w, &snap).with_context(|| format!("day {day}"))?;
+        let mut report = w.report;
+        tx.execute(
+            "INSERT INTO days(day, snapshot, errors) VALUES(?1, ?2, ?3)",
+            params![day, id, report.errors],
+        )?;
+        tx.commit()?;
+        report.seconds = start.elapsed().as_secs_f64();
+        done(&report);
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_numbers() {
+        assert_eq!(day_of("Day_700"), Some(700));
+        assert_eq!(day_of("DAy_537"), Some(537));
+        assert_eq!(day_of("07"), Some(7));
+        assert_eq!(day_of("none"), None);
+    }
+
+    #[test]
+    fn dimensions_from_paths() {
+        let dim = |p| classify(p).map(|x| x.0);
+        assert_eq!(dim("world/region/r.0.-1.mca").as_deref(), Some(OVERWORLD));
+        assert_eq!(
+            dim("world_nether/DIM-1/region/r.0.0.mca").as_deref(),
+            Some(NETHER)
+        );
+        assert_eq!(
+            dim("w/dimensions/minecraft/the_end/region/r.1.1.mca").as_deref(),
+            Some(END)
+        );
+        assert_eq!(dim("world/entities/r.0.0.mca"), None);
+        assert_eq!(dim("world/poi/r.0.0.mca"), None);
+    }
+
+    fn minimal_nbt_chunk(block_name: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u16).to_be_bytes());
+            buf.extend(s.as_bytes());
+        };
+        let push_named_int = |buf: &mut Vec<u8>, k: &str, v: i32| {
+            buf.push(3);
+            push_str(buf, k);
+            buf.extend(v.to_be_bytes());
+        };
+        let push_named_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            buf.push(8);
+            push_str(buf, k);
+            push_str(buf, v);
+        };
+        // Root compound
+        b.push(10);
+        push_str(&mut b, "");
+        push_named_int(&mut b, "DataVersion", 3465);
+        push_named_str(&mut b, "Status", "minecraft:full");
+        push_named_int(&mut b, "xPos", 0);
+        push_named_int(&mut b, "zPos", 0);
+        push_named_int(&mut b, "yPos", -4);
+        // sections: list of 1 compound
+        b.push(9);
+        push_str(&mut b, "sections");
+        b.push(10);
+        b.extend(1i32.to_be_bytes());
+        // section compound
+        b.push(1);
+        push_str(&mut b, "Y");
+        b.push(0); // section_y = 0
+                   // block_states compound
+        b.push(10);
+        push_str(&mut b, "block_states");
+        b.push(9);
+        push_str(&mut b, "palette");
+        b.push(10);
+        b.extend(1i32.to_be_bytes());
+        push_named_str(&mut b, "Name", block_name);
+        b.push(0); // palette[0] end
+        b.push(0); // block_states end
+                   // biomes compound
+        b.push(10);
+        push_str(&mut b, "biomes");
+        b.push(9);
+        push_str(&mut b, "palette");
+        b.push(8);
+        b.extend(1i32.to_be_bytes());
+        push_str(&mut b, "minecraft:plains");
+        b.push(0); // biomes end
+        b.push(0); // section end
+        b.push(0); // root end
+        b
+    }
+
+    fn minimal_region_bytes(block_name: &str) -> Vec<u8> {
+        let nbt = minimal_nbt_chunk(block_name);
+        let payload_len = 1usize + nbt.len();
+        let total_rec = 4usize + payload_len;
+        let sectors = total_rec.div_ceil(4096);
+        let mut mca = vec![0u8; (2 + sectors) * 4096];
+        mca[2] = 2;
+        mca[3] = sectors as u8;
+        mca[8192..8196].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        mca[8196] = 3; // uncompressed
+        mca[8197..8197 + nbt.len()].copy_from_slice(&nbt);
+        mca
+    }
+
+    #[test]
+    fn non_numeric_and_colliding_snapshot_ids_and_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "claudius-store-ids-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = dir.join("soho");
+        let store = dir.join("store");
+        let world = dir.join("world");
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::write(world.join("level.dat"), b"test").unwrap();
+        std::fs::write(
+            world.join("region/r.0.0.mca"),
+            minimal_region_bytes("minecraft:stone"),
+        )
+        .unwrap();
+        soho::init(&repo).unwrap();
+        for id in ["Day_01", "pre_raid", "2026-11-05", "2026-12-05"] {
+            soho::backup_snapshot(
+                &repo,
+                &world,
+                id.to_string(),
+                soho::BackupMode::Zstd,
+                None,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        }
+
+        let opts = IngestOptions {
+            soho: repo.clone(),
+            store: store.clone(),
+            days: None,
+        };
+
+        let cancelled = AtomicBool::new(true);
+        let mut count = 0usize;
+        assert!(ingest_with_cancel(&opts, Some(&cancelled), |_| count += 1).unwrap());
+        assert_eq!(count, 0);
+
+        assert!(!ingest_with_cancel(&opts, None, |_| count += 1).unwrap());
+        assert_eq!(count, 4);
+
+        let days = crate::StoreSource::snapshot_days(&store).unwrap();
+        assert_eq!(days.len(), 4);
+        let by_name: HashMap<String, u32> = days.into_iter().map(|d| (d.snapshot, d.day)).collect();
+        assert_eq!(by_name.get("Day_01"), Some(&1));
+        assert_eq!(by_name.get("2026-11-05"), Some(&5));
+        assert!(by_name.contains_key("pre_raid"));
+        assert!(by_name.contains_key("2026-12-05"));
+
+        // Second run skips all already-ingested snapshots.
+        let mut count2 = 0usize;
+        assert!(!ingest_with_cancel(&opts, None, |_| count2 += 1).unwrap());
+        assert_eq!(count2, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

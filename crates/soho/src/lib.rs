@@ -1,3 +1,4 @@
+mod api;
 mod backup;
 mod index;
 mod mapped;
@@ -6,6 +7,7 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
+pub use api::{ChunkRef, FileInfo, Hash, Repo, Snapshot};
 pub(crate) use backup::backup_with_hooks;
 pub(crate) use index::{build_index, open_restore};
 pub(crate) use mapped::{MAP_NAME, MappedIndex, generations};

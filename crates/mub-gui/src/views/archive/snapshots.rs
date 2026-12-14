@@ -2,12 +2,15 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, RichText};
 use mub_core::{
-    ArchiveSnapshot, RebuildRequest, RebuildScope, RebuildTarget, RepoSource, open_in_file_manager,
-    rebuild_snapshots,
+    ArchiveEngine, ArchiveSnapshot, RebuildRequest, RebuildScope, RebuildTarget, RepoSource,
+    open_in_file_manager, rebuild_snapshots,
 };
 use tokio::sync::mpsc;
 
-use super::{ArchiveAction, ArchiveBgEvent, ArchiveViewState, FolderPickTarget, RebuildModeChoice};
+use super::{
+    ArchiveAction, ArchiveBgEvent, ArchiveSubTab, ArchiveViewState, FolderPickTarget,
+    RebuildModeChoice,
+};
 use crate::app::{AppCtx, ToastTone};
 use crate::widgets::theme::{self, ButtonTone};
 
@@ -391,6 +394,7 @@ impl ArchiveViewState {
                                 let tx = self.tx.clone();
                                 let ctx_c = ctx.clone();
                                 let r_clone = repo.clone();
+                                let snaps_for_rebuild = sel_snaps.clone();
                                 rt.spawn(async move {
                                     let (ptx, mut prx) = mpsc::unbounded_channel();
                                     let fwd_tx = tx.clone();
@@ -406,7 +410,7 @@ impl ArchiveViewState {
                                             tools_dir,
                                             cfg: r_clone,
                                             source: src,
-                                            snapshots: sel_snaps,
+                                            snapshots: snaps_for_rebuild,
                                             scope,
                                             target,
                                             default_staging: staging,
@@ -419,6 +423,35 @@ impl ArchiveViewState {
                                 });
                             }
                         }
+                    }
+
+                    if repo.engine == ArchiveEngine::Soho
+                        && theme::term_button(
+                            ui,
+                            palette,
+                            if sel_snaps.len() >= 2 {
+                                "COMPARE IN MAP"
+                            } else {
+                                "VIEW IN MAP"
+                            },
+                            ButtonTone::Focus,
+                        )
+                        .on_hover_text(
+                            "Open 03 MAP VIEW (select 1 snapshot to inspect, or 2+ to compare oldest vs newest)",
+                        )
+                        .clicked()
+                    {
+                        if sel_snaps.len() >= 2 {
+                            let base_id = sel_snaps.first().map(|s| s.id.clone());
+                            let cur_id = sel_snaps.last().map(|s| s.id.clone());
+                            if let Some(cur) = cur_id {
+                                self.map_view.jump_to_compare(&cur, base_id.as_deref());
+                            }
+                        } else if let Some(one) = sel_snaps.first().or_else(|| self.snapshots.last())
+                        {
+                            self.map_view.jump_to_compare(&one.id, None);
+                        }
+                        self.sub_tab = ArchiveSubTab::MapView;
                     }
 
                     if let Some(first_out) = self.last_rebuild_outputs.first().cloned()

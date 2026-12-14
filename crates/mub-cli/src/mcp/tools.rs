@@ -630,5 +630,29 @@ fn archive_tools() -> Vec<Value> {
                 "required": ["repo"]
             }
         }),
+        json!({
+            "name": "soho_map_ingest",
+            "description": "Incrementally ingest snapshots from a Soho repository into a Claudius block store for map viewing and day-to-day comparisons.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Path to the Soho repository (or configured archive repo ID/name)" },
+                    "store": { "type": "string", "description": "Optional Claudius block store directory path (defaults to configured store or <repo>.claudius)" },
+                    "days": { "type": "string", "description": "Optional day filter such as '1,50,100-105'" }
+                },
+                "required": ["repo"]
+            }
+        }),
+        json!({
+            "name": "soho_map_status",
+            "description": "Inspect a Claudius block store for a Soho archive (indexed days, snapshot names, database and cache sizes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string", "description": "Path to the Claudius block store directory" },
+                    "repo": { "type": "string", "description": "Optional Soho repository path or configured archive repo ID/name (used if store is omitted)" }
+                }
+            }
+        }),
     ]
 }

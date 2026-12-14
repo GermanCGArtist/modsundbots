@@ -1,0 +1,13 @@
+[package]
+name = "claudius-extract"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+claudius-core = { path = "../claudius-core" }
+claudius-world = { path = "../claudius-world" }
+flate2.workspace = true
+lz4_flex.workspace = true
+rayon.workspace = true

@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use mub_core::{
-    SohoBackupMode, backup_soho_snapshot, index_soho_repo_path, init_local_soho_repo,
-    list_soho_stats, repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,
+    SohoBackupMode, backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map,
+    init_local_soho_repo, inspect_map_store, list_soho_stats, parse_day_spec,
+    repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,
 };
 use serde_json::{Value, json};
 
@@ -101,4 +102,75 @@ pub async fn soho_index_repo(args: Value) -> Result<Value> {
     let repo = PathBuf::from(req_str(&args, "repo")?);
     let report = tokio::task::spawn_blocking(move || index_soho_repo_path(&repo)).await??;
     Ok(serde_json::to_value(report)?)
+}
+
+fn resolve_repo_and_store(
+    state: &McpState,
+    repo_arg: Option<&str>,
+    store_arg: Option<&str>,
+) -> Result<(Option<PathBuf>, PathBuf)> {
+    let archives = state.load_archives()?;
+    let configured = repo_arg.and_then(|key| {
+        archives
+            .repos
+            .iter()
+            .find(|r| r.id == key || r.name.eq_ignore_ascii_case(key))
+    });
+    let repo_path = configured
+        .and_then(|r| r.local_repo_path.clone())
+        .or_else(|| repo_arg.map(PathBuf::from));
+    let store_path = if let Some(s) = store_arg.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(s.trim())
+    } else if let Some(cfg) = configured {
+        cfg.effective_map_store_dir(&state.paths)
+    } else if let Some(ref rp) = repo_path {
+        let mut os = rp.as_os_str().to_os_string();
+        os.push(".claudius");
+        PathBuf::from(os)
+    } else {
+        anyhow::bail!("Provide either 'store' or 'repo'");
+    };
+    Ok((repo_path, store_path))
+}
+
+pub async fn soho_map_ingest(state: &McpState, args: Value) -> Result<Value> {
+    let repo_arg = req_str(&args, "repo")?;
+    let store_arg = args.get("store").and_then(|v| v.as_str());
+    let (repo_opt, store_dir) = resolve_repo_and_store(state, Some(&repo_arg), store_arg)?;
+    let repo =
+        repo_opt.ok_or_else(|| anyhow::anyhow!("Repository '{repo_arg}' has no local path"))?;
+    let days = args
+        .get("days")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(parse_day_spec)
+        .transpose()?;
+    let store_ret = store_dir.clone();
+    let (summary, reports) = tokio::task::spawn_blocking(move || {
+        let mut reports = Vec::new();
+        let summary = ingest_soho_to_map(&repo, &store_dir, days, None, |r| {
+            reports.push(json!({
+                "day": r.day,
+                "snapshot": r.snapshot,
+                "new_sections": r.new_sections,
+                "errors": r.errors,
+                "seconds": r.seconds,
+            }));
+        })?;
+        Ok::<_, anyhow::Error>((summary, reports))
+    })
+    .await??;
+    Ok(json!({
+        "store": store_ret,
+        "summary": summary,
+        "days": reports,
+    }))
+}
+
+pub async fn soho_map_status(state: &McpState, args: Value) -> Result<Value> {
+    let repo_arg = args.get("repo").and_then(|v| v.as_str());
+    let store_arg = args.get("store").and_then(|v| v.as_str());
+    let (_, store_dir) = resolve_repo_and_store(state, repo_arg, store_arg)?;
+    let status = tokio::task::spawn_blocking(move || inspect_map_store(&store_dir)).await?;
+    Ok(serde_json::to_value(status)?)
 }

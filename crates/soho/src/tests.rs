@@ -248,3 +248,60 @@ fn public_index_verify_repair_and_stray_dirs() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn read_only_repo_api_reads_files_and_chunks() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-api-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let repo_dir = root.join("repo");
+    let src = root.join("world");
+    fs::create_dir_all(src.join("region"))?;
+    fs::write(src.join("level.dat"), b"level-nbt")?;
+
+    // Build a valid 1-chunk region with uncompressed NBT payload (codec 3).
+    let payload = b"fake-nbt-payload";
+    let mut mca = vec![0u8; 16384];
+    // Slot 0 at sector offset 2 (byte 8192), 1 sector.
+    mca[2] = 2;
+    mca[3] = 1;
+    let rec_len = (1 + payload.len()) as u32;
+    mca[8192..8196].copy_from_slice(&rec_len.to_be_bytes());
+    mca[8196] = 3; // raw uncompressed
+    mca[8197..8197 + payload.len()].copy_from_slice(payload);
+    fs::write(src.join("region/r.0.0.mca"), &mca)?;
+
+    init(&repo_dir)?;
+    backup_snapshot(
+        &repo_dir,
+        &src,
+        "Day_01".into(),
+        BackupMode::Zstd,
+        None,
+        &mut |_, _| {},
+    )?;
+
+    let repo = Repo::open(&repo_dir)?;
+    let ids: Vec<&str> = repo.ids().collect();
+    assert_eq!(ids, vec!["Day_01"]);
+
+    let snap = repo.snapshot("Day_01")?;
+    let names: Vec<&str> = snap.files().map(|f| f.name).collect();
+    assert!(names.contains(&"level.dat"));
+    assert!(names.contains(&"region/r.0.0.mca"));
+    assert_eq!(snap.read_file("level.dat")?, b"level-nbt");
+
+    let chunks = snap.region_chunks("region/r.0.0.mca")?;
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].slot, 0);
+    assert_eq!(snap.chunk_nbt("region/r.0.0.mca", &chunks[0])?, payload);
+
+    drop(snap);
+    drop(repo);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

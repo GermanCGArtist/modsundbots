@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 soho = { path = "../soho" }
+claudius-assets = { path = "../claudius-assets" }
+claudius-store = { path = "../claudius-store" }
+claudius-view = { path = "../claudius-view" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

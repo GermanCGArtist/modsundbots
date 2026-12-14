@@ -462,7 +462,10 @@ pub async fn run_archive_queue(
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
     if cfg.engine == ArchiveEngine::Soho {
-        run_soho_archive_queue(cfg, items, pause, cancel, progress_tx).await;
+        let default_maps_dir = default_staging
+            .parent()
+            .map(|root| crate::paths::AppPaths::from_root(root).archive_map_store_dir(&cfg.id));
+        run_soho_archive_queue(cfg, default_maps_dir, items, pause, cancel, progress_tx).await;
         return;
     }
 

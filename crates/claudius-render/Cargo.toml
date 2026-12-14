@@ -1,0 +1,12 @@
+[package]
+name = "claudius-render"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+claudius-core = { path = "../claudius-core" }
+claudius-assets = { path = "../claudius-assets" }
+claudius-extract = { path = "../claudius-extract" }
+png.workspace = true

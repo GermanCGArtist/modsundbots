@@ -158,6 +158,10 @@ impl ArchiveViewState {
                         &mut self.form_soho_auto_index,
                         "Auto-build restore index after backups (faster restores)",
                     );
+                    ui.checkbox(
+                        &mut self.form_map_auto_ingest,
+                        "Auto-update Claudius map store after backups",
+                    );
                     true
                 };
 
@@ -299,6 +303,7 @@ impl ArchiveViewState {
                                 c.rclone_remote = remote_opt;
                                 c.soho_mode = self.form_soho_mode;
                                 c.soho_auto_index = self.form_soho_auto_index;
+                                c.map_auto_ingest = self.form_map_auto_ingest;
                                 c
                             } else if is_soho {
                                 let mut c = ArchiveRepoConfig::new_soho(
@@ -309,6 +314,7 @@ impl ArchiveViewState {
                                     remote_opt,
                                 );
                                 c.soho_auto_index = self.form_soho_auto_index;
+                                c.map_auto_ingest = self.form_map_auto_ingest;
                                 c
                             } else {
                                 ArchiveRepoConfig::new(

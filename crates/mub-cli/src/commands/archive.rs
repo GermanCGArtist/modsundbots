@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Subcommand;
 use mub_core::{
-    backup_soho_snapshot, index_soho_repo_path, init_local_soho_repo, list_soho_stats,
-    repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,
+    backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map, init_local_soho_repo,
+    list_soho_stats, open_url_in_browser, parse_day_spec, repair_soho_repo_path,
+    restore_soho_snapshot, serve_map_web_blocking, sweep_map_thumbs, verify_soho_repo,
 };
 
 use crate::CliSohoMode;
@@ -37,6 +38,48 @@ pub enum ArchiveAction {
     Verify { repo: PathBuf },
     /// Verify and repair single-pack or single-manifest corruption
     Repair { repo: PathBuf },
+    /// Incrementally ingest Soho snapshots into a Claudius block store for map viewing
+    MapIngest {
+        repo: PathBuf,
+        /// Destination Claudius block store directory (defaults to <repo>.claudius)
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Day numbers or ranges to ingest, e.g. 1,50,100-105
+        #[arg(long)]
+        days: Option<String>,
+    },
+    /// Pre-render single-layer overview thumbnails for a Claudius block store
+    MapSweep {
+        store: PathBuf,
+        /// Path to a vanilla Minecraft client .jar for block colors
+        #[arg(long)]
+        jar: PathBuf,
+        /// Optional resource pack .zip or folder overlays (repeatable)
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+        /// Day numbers or ranges to sweep, e.g. 1,50,100-105
+        #[arg(long)]
+        days: Option<String>,
+    },
+    /// Start the interactive Claudius web map viewer for a block store
+    MapView {
+        store: PathBuf,
+        /// Path to a vanilla Minecraft client .jar for block colors
+        #[arg(long)]
+        jar: PathBuf,
+        /// Optional resource pack .zip or folder overlays (repeatable)
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+        /// Port to bind on 127.0.0.1 (falls back to any free port if busy)
+        #[arg(long, default_value_t = 8123)]
+        port: u16,
+        /// Maximum cached tile size on disk in GiB
+        #[arg(long, default_value_t = 10)]
+        cache_gb: u64,
+        /// Open the web view URL in your default browser once ready
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 pub fn handle_archive(action: ArchiveAction) -> Result<()> {
@@ -109,6 +152,54 @@ pub fn handle_archive(action: ArchiveAction) -> Result<()> {
                 "Checked {} generation(s), repaired {} generation(s)",
                 report.generations_checked, report.repaired_generations
             );
+        }
+        ArchiveAction::MapIngest { repo, store, days } => {
+            let store_dir = store.unwrap_or_else(|| {
+                let mut os = repo.as_os_str().to_os_string();
+                os.push(".claudius");
+                PathBuf::from(os)
+            });
+            let day_set = days.as_deref().map(parse_day_spec).transpose()?;
+            let summary = ingest_soho_to_map(&repo, &store_dir, day_set, None, |r| {
+                println!(
+                    "day={} snapshot={} new_sections={} errors={} {:.2}s",
+                    r.day, r.snapshot, r.new_sections, r.errors, r.seconds
+                );
+            })?;
+            println!(
+                "Ingested +{} day(s) into {} ({} total days, {} new sections)",
+                summary.days_added,
+                store_dir.display(),
+                summary.total_days,
+                summary.new_sections
+            );
+        }
+        ArchiveAction::MapSweep {
+            store,
+            jar,
+            packs,
+            days,
+        } => {
+            let day_set = days.as_deref().map(parse_day_spec).transpose()?;
+            let drawn =
+                sweep_map_thumbs(&store, &jar, &packs, day_set, None, |done, total, msg| {
+                    println!("[{done}/{total}] {msg}");
+                })?;
+            println!("Pre-rendered {drawn} layer thumbnail slab(s)");
+        }
+        ArchiveAction::MapView {
+            store,
+            jar,
+            packs,
+            port,
+            cache_gb,
+            open,
+        } => {
+            serve_map_web_blocking(store, &jar, &packs, port, cache_gb, |url| {
+                if open {
+                    let _ = open_url_in_browser(url);
+                }
+            })?;
         }
     }
     Ok(())
