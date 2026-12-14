@@ -17,7 +17,7 @@ pub use gdrive::{
     connect_google_drive, normalize_rclone_repo_target, strip_rclone_prefix, sync_repo_to_gdrive,
 };
 pub use map::{
-    DayReport, DimBounds, MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer,
+    QuickMap, add_quick_map, list_quick_maps, remove_quick_map, DayReport, DimBounds, MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer,
     ProbeHit, StoreDay, clear_map_tile_cache, ingest_soho_to_map, inspect_map_store,
     open_map_renderer, parse_day_spec, resolve_client_jar, serve_map_web_blocking,
     start_map_web_server, sweep_map_thumbs,
@@ -145,6 +145,11 @@ pub enum RebuildTarget {
 
 #[derive(Debug, Clone)]
 pub enum ArchiveProgressEvent {
+    /// A world of the running queue was added to the repository's map.
+    MapDayAdded {
+        day: u32,
+        snapshot: String,
+    },
     Stage {
         index: usize,
         total: usize,
@@ -223,6 +228,7 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::AppPaths;
     use std::collections::HashSet;
     use std::fs::{self, File};
     use std::io::Write;
@@ -634,6 +640,125 @@ mod tests {
         mca[8196] = 2;
         mca[8197..8197 + compressed.len()].copy_from_slice(&compressed);
         mca
+    }
+
+    fn write_world(dir: &Path, block: &str) {
+        fs::create_dir_all(dir.join("region")).unwrap();
+        fs::write(dir.join("level.dat"), b"level").unwrap();
+        fs::write(
+            dir.join("region").join("r.0.0.mca"),
+            build_test_anvil_mca(block),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn quick_maps_from_folder_and_zip_can_be_removed() {
+        let dir = std::env::temp_dir().join(format!("mub_quick_{}", Uuid::new_v4()));
+        let paths = AppPaths::from_root(dir.join("data"));
+        let world = dir.join("Day_07");
+        write_world(&world, "minecraft:stone");
+
+        let zip = dir.join("Base.zip");
+        let region = build_test_anvil_mca("minecraft:dirt");
+        create_test_zip(&zip, &[("Base/region/r.0.0.mca", &region)]);
+
+        let folder_map = add_quick_map(&paths, &world, None, None).unwrap();
+        let zip_map = add_quick_map(&paths, &zip, None, None).unwrap();
+        let again = add_quick_map(&paths, &world, None, None).unwrap();
+        assert_eq!(folder_map.name, "Day_07");
+        assert_eq!(again.name, "Day_07-2");
+        assert_eq!(inspect_map_store(&folder_map.store_dir).days[0].day, 7);
+        assert_eq!(inspect_map_store(&zip_map.store_dir).days.len(), 1);
+
+        // Nothing is left behind by a source without region files.
+        let empty = dir.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(add_quick_map(&paths, &empty, None, None).is_err());
+        let names: Vec<_> = list_quick_maps(&paths).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["Base", "Day_07", "Day_07-2"]);
+        assert_eq!(fs::read_dir(paths.quick_maps_dir()).unwrap().count(), 3);
+
+        assert!(remove_quick_map(&paths, "../data").is_err());
+        remove_quick_map(&paths, "Base").unwrap();
+        assert_eq!(list_quick_maps(&paths).len(), 2);
+        assert!(world.join("region").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn soho_queue_maps_each_world_as_it_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!("mub_live_{}", Uuid::new_v4()));
+        let mut items = Vec::new();
+        for (label, block) in [("Day_01", "minecraft:stone"), ("Day_02", "minecraft:dirt")] {
+            let world = dir.join(label);
+            write_world(&world, block);
+            items.push(ArchiveQueueItem {
+                id: label.into(),
+                label: label.into(),
+                source_dir: world.clone(),
+                mode: ArchiveItemMode::Standard,
+                primary_zip: None,
+                secondary_world_zips: Vec::new(),
+                non_world_zips: Vec::new(),
+                fallback_world_dir: Some(world),
+                renders: Vec::new(),
+                other_files: Vec::new(),
+                total_source_bytes: 0,
+                already_in_repo: false,
+                selected: true,
+                notes: Vec::new(),
+            });
+        }
+        let cfg = ArchiveRepoConfig::new_soho(
+            "live",
+            "live",
+            Some(dir.join("repo")),
+            SohoBackupMode::Zstd,
+            None,
+        );
+        assert!(cfg.map_auto_ingest);
+        let store = dir.join("data").join("archive_maps").join(&cfg.id);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_archive_queue(
+            cfg,
+            dir.join("tools"),
+            dir.join("data").join("archive_stage"),
+            items,
+            Default::default(),
+            Default::default(),
+            tx,
+        )
+        .await;
+
+        let mut order = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ArchiveProgressEvent::ItemFinished { label, .. } => order.push(label),
+                ArchiveProgressEvent::MapDayAdded { snapshot, .. } => {
+                    order.push(format!("map {snapshot}"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["Day_01", "map Day_01", "Day_02", "map Day_02"]);
+        assert_eq!(inspect_map_store(&store).days.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_mapping_is_on_for_configs_saved_before_it_existed() {
+        let cfg = ArchiveRepoConfig::new_soho(
+            "a",
+            "a",
+            Some(PathBuf::from("repo")),
+            SohoBackupMode::Zstd,
+            None,
+        );
+        let mut json = serde_json::to_value(cfg).unwrap();
+        json.as_object_mut().unwrap().remove("map_auto_ingest");
+        let old: ArchiveRepoConfig = serde_json::from_value(json).unwrap();
+        assert!(old.map_auto_ingest);
     }
 
     #[tokio::test]

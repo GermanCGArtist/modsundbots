@@ -139,7 +139,7 @@ pub(crate) fn remove_staging_slot(slot_dir: &Path) -> Result<()> {
     })
 }
 
-fn safe_extract_zip_with_progress(
+pub(crate) fn safe_extract_zip_with_progress(
     zip_path: &Path,
     dest_dir: &Path,
     label: &str,

@@ -183,7 +183,7 @@ pub async fn repair_soho_repo(cfg: &ArchiveRepoConfig) -> Result<SohoVerifyRepor
 
 pub(crate) async fn run_soho_archive_queue(
     cfg: ArchiveRepoConfig,
-    default_maps_dir: Option<PathBuf>,
+    map_store: Option<PathBuf>,
     items: Vec<ArchiveQueueItem>,
     pause: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -298,6 +298,7 @@ pub(crate) async fn run_soho_archive_queue(
         let mut item_secs = 0.0f64;
         let mut last_snap_id = String::new();
         let mut item_failed = false;
+        let mut primary_snapshot = None;
 
         let sub_total = inputs.len().max(1);
         for (sub_idx, (snap_id, src_path)) in inputs.into_iter().enumerate() {
@@ -344,6 +345,9 @@ pub(crate) async fn run_soho_archive_queue(
                         item_packed.saturating_add(report.new_bytes + report.parity_bytes);
                     item_secs += report.seconds;
                     last_snap_id = report.id.clone();
+                    if sub_idx == 0 {
+                        primary_snapshot = Some(report.id.clone());
+                    }
                     let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
                         "[soho] {} -> {} new={}, parity={}, objects={}, reused={}, chunks={}, {:.2}s",
                         report.id,
@@ -408,6 +412,23 @@ pub(crate) async fn run_soho_archive_queue(
             packed_added: item_packed,
             elapsed_secs: item_secs,
         });
+
+        // Right after the backup, so a long queue can be watched on the map. The repository
+        // lock is free here.
+        if let Some(store_dir) = &map_store
+            && let Some(id) = primary_snapshot
+        {
+            super::map::map_after_backup(
+                store_dir.clone(),
+                super::map::LiveMapSource::SohoSnapshot {
+                    repo: local_repo.clone(),
+                    id,
+                },
+                Arc::clone(&cancel),
+                &progress_tx,
+            )
+            .await;
+        }
     }
 
     if processed > 0 && cfg.soho_auto_index && !was_cancelled {
@@ -430,58 +451,6 @@ pub(crate) async fn run_soho_archive_queue(
             Err(e) => {
                 let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
                     "Warning: Soho index task panicked: {e}"
-                )));
-            }
-        }
-    }
-
-    if processed > 0
-        && cfg.map_auto_ingest
-        && !was_cancelled
-        && let Some(store_dir) = cfg
-            .map_store_path
-            .as_ref()
-            .filter(|p| !p.as_os_str().is_empty())
-            .cloned()
-            .or(default_maps_dir)
-    {
-        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-            "Updating Claudius map store at {}...",
-            store_dir.display()
-        )));
-        let repo_clone = local_repo.clone();
-        let cancel_clone = Arc::clone(&cancel);
-        let ptx = progress_tx.clone();
-        match tokio::task::spawn_blocking(move || {
-            super::map::ingest_soho_to_map(
-                &repo_clone,
-                &store_dir,
-                None,
-                Some(&cancel_clone),
-                |r| {
-                    let _ = ptx.send(ArchiveProgressEvent::Log(format!(
-                        "[claudius] day={} ({}) +{} sections, {:.2}s",
-                        r.day, r.snapshot, r.new_sections, r.seconds
-                    )));
-                },
-            )
-        })
-        .await
-        {
-            Ok(Ok(summary)) => {
-                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                    "Claudius map updated: +{} day(s) ({} total in store).",
-                    summary.days_added, summary.total_days
-                )));
-            }
-            Ok(Err(e)) => {
-                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                    "Warning: Claudius map update failed: {e}"
-                )));
-            }
-            Err(e) => {
-                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                    "Warning: Claudius map update panicked: {e}"
                 )));
             }
         }

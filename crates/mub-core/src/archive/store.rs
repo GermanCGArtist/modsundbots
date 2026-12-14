@@ -29,6 +29,10 @@ impl ArchiveEngine {
 }
 
 /// Configuration for a single named world-archive repository (Soho or Restic).
+fn map_auto_ingest_default() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveRepoConfig {
     pub id: String,
@@ -67,8 +71,8 @@ pub struct ArchiveRepoConfig {
     /// Optional resource pack `.zip` or folder overlays for Claudius map rendering.
     #[serde(default)]
     pub map_resource_packs: Vec<PathBuf>,
-    /// Automatically ingest new Soho snapshots into the Claudius map store after backups complete.
-    #[serde(default)]
+    /// Add each world to the Claudius map store right after it is backed up.
+    #[serde(default = "map_auto_ingest_default")]
     pub map_auto_ingest: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -110,7 +114,7 @@ impl ArchiveRepoConfig {
             map_store_path: None,
             map_jar_path: None,
             map_resource_packs: Vec::new(),
-            map_auto_ingest: false,
+            map_auto_ingest: true,
             created_at: Utc::now(),
         }
     }
@@ -143,7 +147,7 @@ impl ArchiveRepoConfig {
             map_store_path: None,
             map_jar_path: None,
             map_resource_packs: Vec::new(),
-            map_auto_ingest: false,
+            map_auto_ingest: true,
             created_at: Utc::now(),
         }
     }

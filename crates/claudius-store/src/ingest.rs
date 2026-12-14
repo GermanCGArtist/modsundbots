@@ -1,6 +1,7 @@
-//! Soho snapshots -> block store.
+//! Soho snapshots and world folders -> block store.
 
 use crate::codec::{self, RawSection};
+use crate::day_source::{DaySource, WorldDir};
 use crate::{open_db, END, NETHER, OVERWORLD};
 use anyhow::{Context, Result};
 use claudius_core::RegionPos;
@@ -8,9 +9,9 @@ use claudius_world::chunk::parse_chunk;
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use soho::{ChunkRef, Repo, Snapshot};
+use soho::Repo;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -19,6 +20,8 @@ pub struct IngestOptions {
     pub store: PathBuf,
     /// Day numbers to ingest; `None` = every snapshot.
     pub days: Option<HashSet<u32>>,
+    /// Snapshot ids to ingest; `None` = every snapshot.
+    pub snapshots: Option<HashSet<String>>,
 }
 
 /// What one day added.
@@ -35,6 +38,13 @@ pub struct DayReport {
     pub errors: u32,
     pub first_error: Option<String>,
     pub seconds: f64,
+}
+
+impl IngestOptions {
+    fn selected(&self, day: u32, id: &str) -> bool {
+        self.days.as_ref().is_none_or(|f| f.contains(&day))
+            && self.snapshots.as_ref().is_none_or(|f| f.contains(id))
+    }
 }
 
 /// Day number of a snapshot id: its last run of digits (`Day_700`, `DAy_537`, `07`).
@@ -76,7 +86,7 @@ struct RegionFile {
 
 /// The region files of a snapshot, per dimension. If an archive holds several worlds, the one
 /// with the most data wins for each dimension.
-fn region_files(snap: &Snapshot) -> BTreeMap<String, Vec<RegionFile>> {
+fn region_files<S: DaySource>(snap: &S) -> BTreeMap<String, Vec<RegionFile>> {
     let mut by_dir: BTreeMap<(String, String), (u64, Vec<RegionFile>)> = BTreeMap::new();
     for f in snap.files() {
         if f.size == 0 {
@@ -206,7 +216,12 @@ impl Writer<'_> {
 /// Regions read together: enough to keep all cores busy, few enough to bound memory.
 const BATCH: usize = 32;
 
-fn region_batch(w: &mut Writer, snap: &Snapshot, dim: &str, files: &[&RegionFile]) -> Result<()> {
+fn region_batch<S: DaySource>(
+    w: &mut Writer,
+    snap: &S,
+    dim: &str,
+    files: &[&RegionFile],
+) -> Result<()> {
     let refs: Vec<_> = files
         .par_iter()
         .map(|f| snap.region_chunks(&f.path))
@@ -214,14 +229,14 @@ fn region_batch(w: &mut Writer, snap: &Snapshot, dim: &str, files: &[&RegionFile
 
     // Split into chunks that are known, and chunks to decode.
     let mut columns: Vec<[u32; 1024]> = vec![[0; 1024]; files.len()];
-    let mut todo: Vec<(usize, ChunkRef)> = Vec::new();
+    let mut todo: Vec<(usize, S::Chunk)> = Vec::new();
     let mut broken = vec![false; files.len()];
     for (i, r) in refs.into_iter().enumerate() {
         match r {
             Ok(chunks) => {
                 for c in chunks {
-                    match w.memo("SELECT col FROM chunk_memo WHERE key = ?1", &c.key)? {
-                        Some(col) => columns[i][usize::from(c.slot)] = col,
+                    match w.memo("SELECT col FROM chunk_memo WHERE key = ?1", S::key(&c))? {
+                        Some(col) => columns[i][usize::from(S::slot(&c))] = col,
                         None => todo.push((i, c)),
                     }
                 }
@@ -248,14 +263,14 @@ fn region_batch(w: &mut Writer, snap: &Snapshot, dim: &str, files: &[&RegionFile
                 Ok(None) => 0,
                 Err(e) => {
                     broken[*i] = true;
-                    w.error(format!("{} slot {}: {e:#}", files[*i].path, c.slot));
+                    w.error(format!("{} slot {}: {e:#}", files[*i].path, S::slot(c)));
                     continue;
                 }
             };
             w.report.decoded_chunks += 1;
-            columns[*i][usize::from(c.slot)] = col;
+            columns[*i][usize::from(S::slot(c))] = col;
             w.db.prepare_cached("INSERT OR IGNORE INTO chunk_memo(key, col) VALUES(?1, ?2)")?
-                .execute(params![c.key.as_slice(), col])?;
+                .execute(params![S::key(c).as_slice(), col])?;
         }
     }
 
@@ -277,7 +292,7 @@ fn region_batch(w: &mut Writer, snap: &Snapshot, dim: &str, files: &[&RegionFile
     Ok(())
 }
 
-fn ingest_day(w: &mut Writer, snap: &Snapshot) -> Result<()> {
+fn ingest_day<S: DaySource>(w: &mut Writer, snap: &S) -> Result<()> {
     for (dim, files) in region_files(snap) {
         let mut changed = Vec::new();
         for f in &files {
@@ -346,7 +361,7 @@ pub fn ingest_with_cancel(
         if let Some(d) = day_of(id) {
             if !used_days.contains(&d) {
                 used_days.insert(d);
-                if o.days.as_ref().is_none_or(|filter| filter.contains(&d)) {
+                if o.selected(d, id) {
                     days.insert(d, id);
                 }
                 continue;
@@ -368,21 +383,13 @@ pub fn ingest_with_cancel(
         let d = next_day;
         used_days.insert(d);
         next_day = next_day.saturating_add(1);
-        if o.days.as_ref().is_none_or(|filter| filter.contains(&d)) {
+        if o.selected(d, id) {
             days.insert(d, id);
         }
     }
 
-    let mut states = Dictionary::load(
-        &db,
-        "SELECT id, key FROM states",
-        "INSERT INTO states(key) VALUES(?1)",
-    )?;
-    let mut biomes = Dictionary::load(
-        &db,
-        "SELECT id, name FROM biomes",
-        "INSERT INTO biomes(name) VALUES(?1)",
-    )?;
+    let mut states = Dictionary::load(&db, STATES.0, STATES.1)?;
+    let mut biomes = Dictionary::load(&db, BIOMES.0, BIOMES.1)?;
     for (day, id) in days {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(true);
@@ -393,32 +400,99 @@ pub fn ingest_with_cancel(
         if present.is_some() {
             continue;
         }
-        let start = Instant::now();
         let snap = repo
             .snapshot(id)
             .with_context(|| format!("snapshot {id}"))?;
-        let tx = db.unchecked_transaction()?;
-        let mut w = Writer {
-            db: &tx,
-            states: &mut states,
-            biomes: &mut biomes,
-            report: DayReport {
-                day,
-                snapshot: id.to_string(),
-                ..DayReport::default()
-            },
-        };
-        ingest_day(&mut w, &snap).with_context(|| format!("day {day}"))?;
-        let mut report = w.report;
-        tx.execute(
-            "INSERT INTO days(day, snapshot, errors) VALUES(?1, ?2, ?3)",
-            params![day, id, report.errors],
-        )?;
-        tx.commit()?;
-        report.seconds = start.elapsed().as_secs_f64();
-        done(&report);
+        done(&write_day(
+            &db,
+            &mut states,
+            &mut biomes,
+            &snap,
+            day,
+            id,
+        )?);
     }
     Ok(false)
+}
+
+/// Add one day to the store, in one transaction.
+fn write_day<S: DaySource>(
+    db: &Connection,
+    states: &mut Dictionary,
+    biomes: &mut Dictionary,
+    source: &S,
+    day: u32,
+    name: &str,
+) -> Result<DayReport> {
+    let start = Instant::now();
+    let tx = db.unchecked_transaction()?;
+    let mut w = Writer {
+        db: &tx,
+        states,
+        biomes,
+        report: DayReport {
+            day,
+            snapshot: name.to_string(),
+            ..DayReport::default()
+        },
+    };
+    ingest_day(&mut w, source).with_context(|| format!("day {day}"))?;
+    let mut report = w.report;
+    tx.execute(
+        "INSERT INTO days(day, snapshot, errors) VALUES(?1, ?2, ?3)",
+        params![day, name, report.errors],
+    )?;
+    tx.commit()?;
+    report.seconds = start.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+const STATES: (&str, &str) = (
+    "SELECT id, key FROM states",
+    "INSERT INTO states(key) VALUES(?1)",
+);
+const BIOMES: (&str, &str) = (
+    "SELECT id, name FROM biomes",
+    "INSERT INTO biomes(name) VALUES(?1)",
+);
+
+/// Add an unpacked world as the day `name`, numbered like a snapshot of that name. Returns
+/// `None` if the store already holds `name`.
+pub fn ingest_world_dir(store: &Path, world: &Path, name: &str) -> Result<Option<DayReport>> {
+    let db = open_db(store, true)?;
+    let present: Option<u32> = db
+        .query_row("SELECT day FROM days WHERE snapshot = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if present.is_some() {
+        return Ok(None);
+    }
+    let source = WorldDir::scan(world)?;
+    anyhow::ensure!(
+        !region_files(&source).is_empty(),
+        "no Minecraft region files found in {}",
+        world.display()
+    );
+
+    let taken = |d: u32| -> Result<bool> {
+        Ok(db
+            .query_row("SELECT day FROM days WHERE day = ?1", [d], |_| Ok(()))
+            .optional()?
+            .is_some())
+    };
+    let day = match day_of(name) {
+        Some(d) if !taken(d)? => d,
+        _ => db
+            .query_row("SELECT COALESCE(MAX(day), 0) FROM days", [], |r| {
+                r.get::<_, u32>(0)
+            })?
+            .saturating_add(1),
+    };
+
+    let mut states = Dictionary::load(&db, STATES.0, STATES.1)?;
+    let mut biomes = Dictionary::load(&db, BIOMES.0, BIOMES.1)?;
+    write_day(&db, &mut states, &mut biomes, &source, day, name).map(Some)
 }
 
 #[cfg(test)]
@@ -557,6 +631,7 @@ mod tests {
             soho: repo.clone(),
             store: store.clone(),
             days: None,
+            snapshots: None,
         };
 
         let cancelled = AtomicBool::new(true);
@@ -580,6 +655,56 @@ mod tests {
         assert!(!ingest_with_cancel(&opts, None, |_| count2 += 1).unwrap());
         assert_eq!(count2, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_folder_matches_soho_and_name_filter() {
+        let dir = std::env::temp_dir().join(format!("claudius-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("soho");
+        let store = dir.join("store");
+        let world = dir.join("world");
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::write(world.join("level.dat"), b"test").unwrap();
+        std::fs::write(
+            world.join("region/r.0.0.mca"),
+            minimal_region_bytes("minecraft:stone"),
+        )
+        .unwrap();
+
+        let first = ingest_world_dir(&store, &world, "Day_07").unwrap().unwrap();
+        assert_eq!((first.day, first.decoded_chunks, first.errors), (7, 1, 0));
+        assert!(ingest_world_dir(&store, &world, "Day_07").unwrap().is_none());
+
+        soho::init(&repo).unwrap();
+        for id in ["Day_08", "Day_09"] {
+            soho::backup_snapshot(
+                &repo,
+                &world,
+                id.to_string(),
+                soho::BackupMode::Zstd,
+                None,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        }
+        let opts = IngestOptions {
+            soho: repo,
+            store: store.clone(),
+            days: None,
+            snapshots: Some(HashSet::from(["Day_09".to_string()])),
+        };
+        let mut reports = Vec::new();
+        ingest(&opts, |r| reports.push((r.day, r.unchanged_regions, r.new_sections))).unwrap();
+        // Same region file as the folder, so nothing is decoded again.
+        assert_eq!(reports, [(9, 1, 0)]);
+
+        // A colliding number moves to the next free one.
+        let again = ingest_world_dir(&store, &world, "copy_7").unwrap().unwrap();
+        assert_eq!(again.day, 10);
+
+        assert!(ingest_world_dir(&store, &dir.join("nothing"), "x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

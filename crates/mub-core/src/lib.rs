@@ -23,6 +23,7 @@ pub mod window;
 
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
 pub use archive::{
+    QuickMap, add_quick_map, list_quick_maps, remove_quick_map,
     ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
     ArchiveRepoStore, ArchiveSnapshot, DayReport, DimBounds, ImportedRepoInfo, ImportedResticInfo,
     MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer, ProbeHit, RebuildRequest,

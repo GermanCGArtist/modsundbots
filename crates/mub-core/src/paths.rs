@@ -66,6 +66,11 @@ impl AppPaths {
         self.root.join("archive_maps")
     }
 
+    /// Maps of single worlds that are only being looked at, one block store each.
+    pub fn quick_maps_dir(&self) -> PathBuf {
+        self.root.join("quick_maps")
+    }
+
     pub fn archive_map_store_dir(&self, repo_id: &str) -> PathBuf {
         self.archive_maps_dir().join(repo_id)
     }

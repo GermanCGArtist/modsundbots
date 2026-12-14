@@ -5,14 +5,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use claudius_assets::BlockPalette;
-use claudius_store::{IngestOptions, StoreSource, ingest_with_cancel};
+use claudius_store::{IngestOptions, StoreSource, ingest_with_cancel, ingest_world_dir};
 use serde::Serialize;
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
 pub use claudius_store::{DayReport, StoreDay};
 pub use claudius_view::{
     DimBounds, ProbeHit, Renderer as MapRenderer, View as MapView, WebViewServer as MapWebServer,
 };
 
+use super::scanner::sanitize_filename;
+use super::staging::safe_extract_zip_with_progress;
+use super::{ArchiveProgressEvent, ArchiveRepoConfig};
 use crate::error::{MubError, Result};
 use crate::fs_util::dir_size_bytes;
 use crate::mojang::list_installed_client_jars;
@@ -127,6 +132,7 @@ pub fn ingest_soho_to_map(
         soho: soho_repo.to_path_buf(),
         store: store_dir.to_path_buf(),
         days,
+        snapshots: None,
     };
     let mut summary = MapIngestSummary::default();
     let cancelled = ingest_with_cancel(&opts, cancel, |report| {
@@ -145,6 +151,187 @@ pub fn ingest_soho_to_map(
     summary.cancelled = cancelled;
     summary.total_days = StoreSource::days(store_dir).map(|d| d.len()).unwrap_or(0);
     Ok(summary)
+}
+
+/// What a queue just backed up, to be added to the repository's map.
+pub(crate) enum LiveMapSource {
+    SohoSnapshot { repo: PathBuf, id: String },
+    WorldDir { dir: PathBuf, name: String },
+}
+
+/// The block store a queue should fill while it runs; `None` if auto-mapping is off.
+/// `default_staging` is `<data>/archive_stage`, which locates the data folder.
+pub(crate) fn live_map_store_dir(
+    cfg: &ArchiveRepoConfig,
+    default_staging: &Path,
+) -> Option<PathBuf> {
+    if !cfg.map_auto_ingest {
+        return None;
+    }
+    let paths = AppPaths::from_root(default_staging.parent()?);
+    Some(cfg.effective_map_store_dir(&paths))
+}
+
+/// Add one backed-up world to the map. A failure is only logged: the backup itself succeeded.
+pub(crate) async fn map_after_backup(
+    store_dir: PathBuf,
+    source: LiveMapSource,
+    cancel: Arc<AtomicBool>,
+    progress_tx: &mpsc::UnboundedSender<ArchiveProgressEvent>,
+) {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(u32, String)>> {
+        match source {
+            LiveMapSource::SohoSnapshot { repo, id } => {
+                let opts = IngestOptions {
+                    soho: repo,
+                    store: store_dir,
+                    days: None,
+                    snapshots: Some(HashSet::from([id])),
+                };
+                let mut added = None;
+                ingest_with_cancel(&opts, Some(&cancel), |r| {
+                    added = Some((r.day, r.snapshot.clone()));
+                })?;
+                Ok(added)
+            }
+            LiveMapSource::WorldDir { dir, name } => {
+                Ok(ingest_world_dir(&store_dir, &dir, &name)?.map(|r| (r.day, r.snapshot)))
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("task failed: {e}")));
+
+    match result {
+        Ok(Some((day, snapshot))) => {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "[claudius] {snapshot} added to the map as day {day}"
+            )));
+            let _ = progress_tx.send(ArchiveProgressEvent::MapDayAdded { day, snapshot });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "Warning: Claudius map update failed: {e:#}"
+            )));
+        }
+    }
+}
+
+/// A map in the Quick maps library: one world, in its own block store.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickMap {
+    pub name: String,
+    pub store_dir: PathBuf,
+}
+
+/// Quick maps on disk, sorted by name.
+pub fn list_quick_maps(paths: &AppPaths) -> Vec<QuickMap> {
+    let Ok(entries) = fs::read_dir(paths.quick_maps_dir()) else {
+        return Vec::new();
+    };
+    let mut maps: Vec<QuickMap> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let store_dir = e.path();
+            (!name.starts_with('.') && store_dir.join("claudius.db").is_file())
+                .then_some(QuickMap { name, store_dir })
+        })
+        .collect();
+    maps.sort_by_key(|m| m.name.to_lowercase());
+    maps
+}
+
+/// Build a map of a world folder or world `.zip` in the Quick maps library. The source is
+/// only read. A second map of the same name gets a numbered suffix.
+pub fn add_quick_map(
+    paths: &AppPaths,
+    source: &Path,
+    name: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<QuickMap> {
+    let is_zip = source.is_file()
+        && source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip && !source.is_dir() {
+        return Err(MubError::Archive(format!(
+            "Not a world folder or .zip: {}",
+            source.display()
+        )));
+    }
+
+    let fallback = if is_zip {
+        source.file_stem()
+    } else {
+        source.file_name()
+    };
+    let wanted = name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback.map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let base = sanitize_filename(&wanted)
+        .trim_start_matches('.')
+        .to_string();
+    let base = if base.is_empty() {
+        "world".to_string()
+    } else {
+        base
+    };
+
+    let library = paths.quick_maps_dir();
+    fs::create_dir_all(&library)?;
+    let mut name = base.clone();
+    let mut n = 1;
+    while library.join(&name).exists() {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    let store_dir = library.join(&name);
+
+    let extracted = is_zip.then(|| library.join(format!(".extract-{}", Uuid::new_v4())));
+    let result = (|| {
+        let world = match &extracted {
+            Some(tmp) => {
+                let never = AtomicBool::new(false);
+                safe_extract_zip_with_progress(
+                    source,
+                    tmp,
+                    &name,
+                    &never,
+                    cancel.unwrap_or(&never),
+                    None,
+                )?;
+                tmp.as_path()
+            }
+            None => source,
+        };
+        ingest_world_dir(&store_dir, world, &base)
+            .map_err(|e| MubError::Archive(format!("Claudius map creation failed: {e:#}")))
+    })();
+
+    if let Some(tmp) = &extracted {
+        let _ = fs::remove_dir_all(tmp);
+    }
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(&store_dir);
+        return Err(e);
+    }
+    Ok(QuickMap { name, store_dir })
+}
+
+/// Delete one quick map. `name` must be an entry of the library, never a path.
+pub fn remove_quick_map(paths: &AppPaths, name: &str) -> Result<()> {
+    let map = list_quick_maps(paths)
+        .into_iter()
+        .find(|m| m.name == name)
+        .ok_or_else(|| MubError::Archive(format!("No quick map named '{name}'")))?;
+    fs::remove_dir_all(&map.store_dir)?;
+    Ok(())
 }
 
 /// Pre-render single-layer thumbnail slabs for a Claudius block store.

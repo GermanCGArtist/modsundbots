@@ -107,6 +107,14 @@ impl RegionFile {
         )))
     }
 
+    /// Compression and still compressed payload of chunk `idx`, reading the external `.mcc`
+    /// file if there is one.
+    pub fn compressed_chunk(&self, idx: usize) -> Result<Option<(Compression, Vec<u8>)>> {
+        Ok(self
+            .raw(idx)?
+            .map(|(kind, data)| (kind, data.into_owned())))
+    }
+
     /// Fully decompressed chunk NBT, or `None` if the chunk is absent.
     pub fn read_chunk(&self, idx: usize) -> Result<Option<Vec<u8>>> {
         match self.raw(idx)? {

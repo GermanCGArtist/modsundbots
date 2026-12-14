@@ -7,12 +7,13 @@
 
 mod cache;
 mod codec;
+mod day_source;
 mod ingest;
 mod source;
 mod window;
 
 pub use cache::Cache;
-pub use ingest::{ingest, ingest_with_cancel, DayReport, IngestOptions};
+pub use ingest::{ingest, ingest_with_cancel, ingest_world_dir, DayReport, IngestOptions};
 pub use source::{compare_region, StoreDay, StoreSource};
 pub use window::Window;
 

@@ -461,11 +461,9 @@ pub async fn run_archive_queue(
     cancel: Arc<AtomicBool>,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
+    let map_store = super::map::live_map_store_dir(&cfg, &default_staging);
     if cfg.engine == ArchiveEngine::Soho {
-        let default_maps_dir = default_staging
-            .parent()
-            .map(|root| crate::paths::AppPaths::from_root(root).archive_map_store_dir(&cfg.id));
-        run_soho_archive_queue(cfg, default_maps_dir, items, pause, cancel, progress_tx).await;
+        run_soho_archive_queue(cfg, map_store, items, pause, cancel, progress_tx).await;
         return;
     }
 
@@ -713,8 +711,6 @@ pub async fn run_archive_queue(
         })
         .await;
 
-        let _ = remove_staging_slot(&prepared.slot_dir);
-
         let (snap_id, raw_bytes, packed_added) = match res {
             Ok(vals) => vals,
             Err(e) => {
@@ -736,13 +732,33 @@ pub async fn run_archive_queue(
         let _ = progress_tx.send(ArchiveProgressEvent::ItemFinished {
             index: prepared.index,
             total,
-            label: prepared.item.label,
+            label: prepared.item.label.clone(),
             mode: prepared.item.mode,
             snapshot_id: snap_id,
             raw_bytes: raw_final,
             packed_added,
             elapsed_secs: prepared.elapsed_extract + restic_start.elapsed().as_secs_f64(),
         });
+
+        // The unpacked world is still in staging: add it to the map before it is removed.
+        let world = prepared.slot_dir.join("world");
+        if let Some(store_dir) = &map_store
+            && prepared.item.mode != ArchiveItemMode::RendersOrExtrasOnly
+            && world.is_dir()
+        {
+            super::map::map_after_backup(
+                store_dir.clone(),
+                super::map::LiveMapSource::WorldDir {
+                    dir: world,
+                    name: sanitize_filename(&prepared.item.label),
+                },
+                Arc::clone(&cancel),
+                &progress_tx,
+            )
+            .await;
+        }
+
+        let _ = remove_staging_slot(&prepared.slot_dir);
     }
 
     let _ = producer.await;

@@ -2451,6 +2451,7 @@ dependencies = [
 name = "mub-core"
 version = "0.8.1"
 dependencies = [
+ "anyhow",
  "chrono",
  "claudius-assets",
  "claudius-store",
