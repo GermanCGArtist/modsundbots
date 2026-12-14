@@ -1,5 +1,7 @@
 pub mod import_dedup;
+pub mod map_view;
 pub mod modals;
+pub mod sftp;
 pub mod snapshots;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -8,12 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, Margin, RichText};
+use map_view::MapViewState;
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
-    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, RebuildScope, RepoSource, SohoBackupMode,
-    SohoIndexReport, SohoVerifyReport, ToolHealth, check_repo, check_tool_health, index_soho_repo,
-    install_rclone_tool, install_restic_tool, list_snapshots, measure_local_repo_bytes,
-    repair_soho_repo, scan_dropped_paths, sync_repo_to_gdrive,
+    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, MapIngestSummary, RebuildScope,
+    RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport, ToolHealth, check_repo,
+    check_tool_health, index_soho_repo, install_rclone_tool, install_restic_tool, list_snapshots,
+    measure_local_repo_bytes, repair_soho_repo, scan_dropped_paths, sync_repo_to_gdrive,
 };
 use tokio::sync::mpsc;
 
@@ -25,6 +28,8 @@ use crate::widgets::theme::{self, ButtonTone, Palette};
 pub enum ArchiveSubTab {
     ImportDedup,
     SnapshotsRebuild,
+    MapView,
+    Sftp,
     Console,
 }
 
@@ -55,6 +60,8 @@ enum FolderPickTarget {
     ImportWorldRepoPath,
     RebuildDestFolder,
     RebuildZipFolder,
+    MapStoreDir,
+    SftpDownloadDest,
 }
 
 pub enum ArchiveAction {
@@ -102,6 +109,43 @@ enum ArchiveBgEvent {
         target: FolderPickTarget,
         path: PathBuf,
     },
+    MapJarPicked(PathBuf),
+    MapPackPicked(PathBuf),
+    MapIngestDay {
+        day: u32,
+        snapshot: String,
+        new_sections: u32,
+        seconds: f64,
+    },
+    MapIngestFinished {
+        repo_id: String,
+        result: Result<MapIngestSummary, String>,
+    },
+    MapSweepProgress {
+        done: usize,
+        total: usize,
+        msg: String,
+    },
+    MapSweepFinished(Result<u32, String>),
+    MapCacheCleared(Result<u64, String>),
+    SftpConnected {
+        server_id: String,
+        client: Arc<mub_core::SftpClient>,
+        path: String,
+        entries: Result<Vec<mub_core::SftpEntry>, String>,
+    },
+    SftpHostKeyPrompt(sftp::HostKeyPromptState),
+    SftpDirLoaded {
+        path: String,
+        result: Result<Vec<mub_core::SftpEntry>, String>,
+    },
+    SftpKeyFilePicked(PathBuf),
+    SftpDownloadProgress(mub_core::SftpProgressEvent),
+    SftpDownloadFinished {
+        dest_dir: PathBuf,
+        result: Result<usize, String>,
+    },
+    SftpError(String),
     Progress(ArchiveProgressEvent),
     OpError(String),
 }
@@ -162,6 +206,7 @@ pub struct ArchiveViewState {
     form_engine: ArchiveEngine,
     form_soho_mode: SohoBackupMode,
     form_soho_auto_index: bool,
+    form_map_auto_ingest: bool,
     form_name: String,
     form_project_tag: String,
     form_local_path: String,
@@ -198,6 +243,9 @@ pub struct ArchiveViewState {
     gdrive_client_secret: String,
     gdrive_show_advanced: bool,
     gdrive_busy: bool,
+
+    pub map_view: MapViewState,
+    pub sftp: sftp::SftpViewState,
 
     tx: mpsc::UnboundedSender<ArchiveBgEvent>,
     rx: mpsc::UnboundedReceiver<ArchiveBgEvent>,
@@ -254,6 +302,7 @@ impl ArchiveViewState {
             form_engine: ArchiveEngine::Soho,
             form_soho_mode: SohoBackupMode::Zstd,
             form_soho_auto_index: true,
+            form_map_auto_ingest: false,
             form_name: String::new(),
             form_project_tag: String::new(),
             form_local_path: String::new(),
@@ -288,6 +337,8 @@ impl ArchiveViewState {
             gdrive_client_secret: String::new(),
             gdrive_show_advanced: false,
             gdrive_busy: false,
+            map_view: MapViewState::new(),
+            sftp: sftp::SftpViewState::new(paths),
             tx,
             rx,
         }
@@ -775,7 +826,228 @@ impl ArchiveViewState {
                         FolderPickTarget::ImportWorldRepoPath => self.imp_world_repo_path = s,
                         FolderPickTarget::RebuildDestFolder => self.rebuild_dest_folder = s,
                         FolderPickTarget::RebuildZipFolder => self.rebuild_zip_folder = s,
+                        FolderPickTarget::MapStoreDir => {
+                            if let Some(mut repo) = self.active_repo().cloned() {
+                                repo.map_store_path = Some(path);
+                                self.save_repo_map_config(&repo, paths);
+                                self.map_view.stop_web_server();
+                                self.map_view.on_cache_cleared();
+                                self.map_view.clear_renderer_error();
+                                self.map_view.refresh_status(rt, ctx, paths, &repo);
+                            }
+                        }
+                        FolderPickTarget::SftpDownloadDest => {
+                            self.spawn_sftp_download_to_folder(rt, ctx, path);
+                        }
                     }
+                }
+                ArchiveBgEvent::MapJarPicked(path) => {
+                    if let Some(mut repo) = self.active_repo().cloned() {
+                        repo.map_jar_path = Some(path);
+                        self.save_repo_map_config(&repo, paths);
+                        self.map_view.clear_renderer_error();
+                    }
+                }
+                ArchiveBgEvent::MapPackPicked(path) => {
+                    if let Some(mut repo) = self.active_repo().cloned()
+                        && !repo.map_resource_packs.contains(&path)
+                    {
+                        repo.map_resource_packs.push(path);
+                        self.save_repo_map_config(&repo, paths);
+                        self.map_view.clear_renderer_error();
+                    }
+                }
+                ArchiveBgEvent::MapIngestDay {
+                    day,
+                    snapshot,
+                    new_sections,
+                    seconds,
+                } => {
+                    self.job_done_items = self.job_done_items.saturating_add(1);
+                    let total = self.job_total_items.max(self.job_done_items).max(1);
+                    self.job_progress =
+                        (self.job_done_items as f32 / total as f32).clamp(0.05, 0.99);
+                    self.restic_active = Some((
+                        format!("CLAUDIUS {snapshot}"),
+                        self.job_progress,
+                        format!("day={day}, +{new_sections} sections ({seconds:.2}s)"),
+                    ));
+                    self.push_log(format!(
+                        "[claudius] day={day} ({snapshot}) +{new_sections} sections in {seconds:.2}s"
+                    ));
+                    actions.push(ArchiveAction::TaskProgress(Some((
+                        self.job_progress,
+                        format!("Map ingest: {snapshot}"),
+                    ))));
+                }
+                ArchiveBgEvent::MapIngestFinished { repo_id, result } => {
+                    self.job_running = false;
+                    self.job_paused = false;
+                    self.restic_active = None;
+                    self.unzip_active.clear();
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match result {
+                        Ok(summary) => {
+                            self.job_progress = 1.0;
+                            let msg = if summary.cancelled {
+                                format!(
+                                    "Claudius map ingest paused after +{} day(s) ({} total in store).",
+                                    summary.days_added, summary.total_days
+                                )
+                            } else {
+                                format!(
+                                    "Claudius map ready: +{} day(s), {} total day(s), +{} sections ({}).",
+                                    summary.days_added,
+                                    summary.total_days,
+                                    summary.new_sections,
+                                    fmt_bytes(summary.new_section_bytes)
+                                )
+                            };
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                            if let Some(repo) = self.store.get(&repo_id).cloned()
+                                && self.selected_repo_id.as_deref() == Some(&repo_id)
+                            {
+                                self.map_view.on_store_updated(rt, ctx, paths, &repo);
+                            }
+                        }
+                        Err(err) => {
+                            self.push_log(format!("Claudius map ingest FAILED: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::MapSweepProgress { done, total, msg } => {
+                    self.job_done_items = done;
+                    self.job_total_items = total;
+                    let pct = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f32 / total as f32).clamp(0.0, 0.99)
+                    };
+                    self.job_progress = pct;
+                    self.restic_active = Some(("CLAUDIUS SWEEP".into(), pct, msg.clone()));
+                    self.push_log(format!("[claudius sweep {done}/{total}] {msg}"));
+                    actions.push(ArchiveAction::TaskProgress(Some((pct, msg))));
+                }
+                ArchiveBgEvent::MapSweepFinished(res) => {
+                    self.job_running = false;
+                    self.job_paused = false;
+                    self.restic_active = None;
+                    self.unzip_active.clear();
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match res {
+                        Ok(drawn) => {
+                            self.job_progress = 1.0;
+                            let msg = format!("Pre-rendered {drawn} layer thumbnail slab(s).");
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                            if let Some(repo) = self.active_repo().cloned() {
+                                self.map_view.on_store_updated(rt, ctx, paths, &repo);
+                            }
+                        }
+                        Err(err) => {
+                            self.push_log(format!("Claudius sweep FAILED: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::MapCacheCleared(res) => match res {
+                    Ok(freed) => {
+                        self.map_view.on_cache_cleared();
+                        if let Some(repo) = self.active_repo().cloned() {
+                            self.map_view.refresh_status(rt, ctx, paths, &repo);
+                        }
+                        let msg =
+                            format!("Cleared Claudius tile cache ({} freed).", fmt_bytes(freed));
+                        self.push_log(&msg);
+                        actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                    }
+                    Err(err) => {
+                        self.push_log(format!("Clear map cache FAILED: {err}"));
+                        actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                    }
+                },
+                ArchiveBgEvent::SftpConnected {
+                    server_id,
+                    client,
+                    path,
+                    entries,
+                } => {
+                    self.sftp.connecting = false;
+                    let host_desc = format!("{}@{}:{}", client.username(), client.host(), client.port());
+                    self.sftp.connected_server_id = Some(server_id);
+                    self.sftp.client = Some(client);
+                    self.sftp.current_path = path.clone();
+                    self.sftp.path_input = path.clone();
+                    match entries {
+                        Ok(list) => {
+                            self.sftp.entries = list;
+                            self.push_log(format!("SFTP connected to {host_desc} at {path}"));
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Mr,
+                                format!("Connected to {host_desc}"),
+                            ));
+                        }
+                        Err(err) => {
+                            self.sftp.entries.clear();
+                            self.push_log(format!("SFTP connected, list error: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SftpHostKeyPrompt(prompt) => {
+                    self.sftp.connecting = false;
+                    self.sftp.host_key_prompt = Some(prompt);
+                }
+                ArchiveBgEvent::SftpDirLoaded { path, result } => {
+                    self.sftp.loading_dir = false;
+                    match result {
+                        Ok(list) => {
+                            self.sftp.current_path = path.clone();
+                            self.sftp.path_input = path;
+                            self.sftp.entries = list;
+                            self.sftp.selected_paths.clear();
+                        }
+                        Err(err) => {
+                            self.push_log(format!("SFTP list failed: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SftpKeyFilePicked(path) => {
+                    self.sftp.form_key_path = path.display().to_string();
+                }
+                ArchiveBgEvent::SftpDownloadProgress(sev) => {
+                    self.handle_sftp_progress(sev, actions);
+                }
+                ArchiveBgEvent::SftpDownloadFinished { dest_dir, result } => {
+                    self.job_running = false;
+                    self.job_paused = false;
+                    self.restic_active = None;
+                    self.unzip_active.clear();
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match result {
+                        Ok(count) => {
+                            self.job_progress = 1.0;
+                            let msg = format!(
+                                "SFTP downloaded {count} item(s) to {}",
+                                dest_dir.display()
+                            );
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                        }
+                        Err(err) => {
+                            self.push_log(format!("SFTP download ended: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SftpError(err) => {
+                    self.sftp.connecting = false;
+                    self.sftp.loading_dir = false;
+                    self.push_log(format!("SFTP ERROR: {err}"));
+                    actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
                 }
                 ArchiveBgEvent::OpError(err) => {
                     self.installing_tool = None;
@@ -950,6 +1222,13 @@ impl ArchiveViewState {
                                 repo.clone(),
                                 self.snapshot_source,
                             );
+                            if repo.engine == ArchiveEngine::Soho {
+                                if repo.map_auto_ingest {
+                                    self.map_view.on_store_updated(rt, ctx, paths, &repo);
+                                } else {
+                                    self.map_view.refresh_status(rt, ctx, paths, &repo);
+                                }
+                            }
                             if !cancelled && self.upload_pending_after_job && repo.has_remote() {
                                 self.upload_pending_after_job = false;
                                 self.spawn_sync_gdrive(rt, ctx, paths, repo);
@@ -1084,7 +1363,29 @@ impl ArchiveViewState {
                 if theme::term_tab(
                     ui,
                     palette,
-                    &format!("03 CONSOLE ({})", self.job_logs.len()),
+                    "03 MAP VIEW",
+                    self.sub_tab == ArchiveSubTab::MapView,
+                )
+                .clicked()
+                {
+                    self.sub_tab = ArchiveSubTab::MapView;
+                }
+                ui.add_space(12.0);
+                if theme::term_tab(
+                    ui,
+                    palette,
+                    "04 SFTP SERVER",
+                    self.sub_tab == ArchiveSubTab::Sftp,
+                )
+                .clicked()
+                {
+                    self.sub_tab = ArchiveSubTab::Sftp;
+                }
+                ui.add_space(12.0);
+                if theme::term_tab(
+                    ui,
+                    palette,
+                    &format!("05 CONSOLE ({})", self.job_logs.len()),
                     self.sub_tab == ArchiveSubTab::Console,
                 )
                 .clicked()
@@ -1108,6 +1409,12 @@ impl ArchiveViewState {
                 ArchiveSubTab::SnapshotsRebuild => {
                     self.ui_snapshots_rebuild_tab(ui, app, &mut actions);
                 }
+                ArchiveSubTab::MapView => {
+                    self.ui_map_view_tab(ui, app, &mut actions);
+                }
+                ArchiveSubTab::Sftp => {
+                    self.ui_sftp_tab(ui, ctx, palette, rt, paths, &mut actions);
+                }
                 ArchiveSubTab::Console => {
                     self.ui_full_console_tab(ui, ctx, palette, &mut actions);
                 }
@@ -1123,6 +1430,7 @@ impl ArchiveViewState {
         if self.show_gdrive_modal {
             self.ui_connect_gdrive_modal(ctx, palette, rt, paths, &mut actions);
         }
+        self.ui_sftp_modals(ctx, palette, rt, paths, &mut actions);
 
         actions
     }
@@ -1274,6 +1582,7 @@ impl ArchiveViewState {
                                     self.snapshots.clear();
                                     self.selected_snapshot_ids.clear();
                                     self.local_repo_stats = None;
+                                    self.map_view.invalidate_for_repo(Some(&repo.id));
                                 }
                             }
                         });
@@ -1359,6 +1668,12 @@ impl ArchiveViewState {
                             });
                         }
                         if repo.engine == ArchiveEngine::Soho {
+                            if theme::term_button(ui, palette, "MAP", ButtonTone::Focus)
+                                .on_hover_text("Open Claudius map & backup comparison view")
+                                .clicked()
+                            {
+                                self.sub_tab = ArchiveSubTab::MapView;
+                            }
                             if theme::term_button(ui, palette, "INDEX", ButtonTone::Secondary)
                                 .on_hover_text("Build memory-mapped restore index for faster restores")
                                 .clicked()
@@ -1443,6 +1758,8 @@ impl ArchiveViewState {
                             self.store.remove(&repo.id);
                             let _ = self.store.save(&paths.archives_file());
                             self.selected_repo_id = self.store.repos.first().map(|r| r.id.clone());
+                            self.map_view
+                                .invalidate_for_repo(self.selected_repo_id.as_deref());
                             self.loaded_repo_key = None;
                             self.snapshots.clear();
                             actions.push(ArchiveAction::Toast(
@@ -1817,6 +2134,7 @@ impl ArchiveViewState {
         self.form_engine = ArchiveEngine::Soho;
         self.form_soho_mode = SohoBackupMode::Zstd;
         self.form_soho_auto_index = true;
+        self.form_map_auto_ingest = false;
         self.form_name.clear();
         self.form_project_tag.clear();
         self.form_local_path = paths
@@ -1841,6 +2159,7 @@ impl ArchiveViewState {
         self.form_engine = repo.engine;
         self.form_soho_mode = repo.soho_mode;
         self.form_soho_auto_index = repo.soho_auto_index;
+        self.form_map_auto_ingest = repo.map_auto_ingest;
         self.form_name = repo.name.clone();
         self.form_project_tag = repo.project_tag.clone();
         self.form_local_path = repo

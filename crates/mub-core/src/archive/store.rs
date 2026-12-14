@@ -58,6 +58,24 @@ pub struct ArchiveRepoConfig {
     /// Unzip concurrency: `0` = Auto (2 if staging has >50 GB free, else 1), or `1..=4` manual.
     #[serde(default)]
     pub unzip_workers: u8,
+    /// Optional custom Claudius map block-store directory (defaults to `<MUB_HOME>/archive_maps/<repo_id>`).
+    #[serde(default)]
+    pub map_store_path: Option<PathBuf>,
+    /// Optional Minecraft client `.jar` path used by Claudius to color blocks for this archive's map.
+    #[serde(default)]
+    pub map_jar_path: Option<PathBuf>,
+    /// Optional resource pack `.zip` or folder overlays for Claudius map rendering.
+    #[serde(default)]
+    pub map_resource_packs: Vec<PathBuf>,
+    /// Automatically ingest new Soho snapshots into the Claudius map store after backups complete.
+    #[serde(default)]
+    pub map_auto_ingest: bool,
+    /// Optional linked SFTP server profile id for downloading world backups from a remote server.
+    #[serde(default)]
+    pub default_sftp_server_id: Option<String>,
+    /// Optional default remote path on the linked SFTP server for this archive.
+    #[serde(default)]
+    pub default_sftp_remote_path: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -95,6 +113,12 @@ impl ArchiveRepoConfig {
             min_free_gb: 50.0,
             source_world_folder: None,
             unzip_workers: 0,
+            map_store_path: None,
+            map_jar_path: None,
+            map_resource_packs: Vec::new(),
+            map_auto_ingest: false,
+            default_sftp_server_id: None,
+            default_sftp_remote_path: None,
             created_at: Utc::now(),
         }
     }
@@ -124,6 +148,12 @@ impl ArchiveRepoConfig {
             min_free_gb: 2.0,
             source_world_folder: None,
             unzip_workers: 0,
+            map_store_path: None,
+            map_jar_path: None,
+            map_resource_packs: Vec::new(),
+            map_auto_ingest: false,
+            default_sftp_server_id: None,
+            default_sftp_remote_path: None,
             created_at: Utc::now(),
         }
     }
@@ -134,6 +164,14 @@ impl ArchiveRepoConfig {
             .filter(|p| !p.as_os_str().is_empty())
             .cloned()
             .unwrap_or_else(|| default_staging.to_path_buf())
+    }
+
+    pub fn effective_map_store_dir(&self, paths: &crate::paths::AppPaths) -> PathBuf {
+        self.map_store_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .unwrap_or_else(|| paths.archive_map_store_dir(&self.id))
     }
 
     pub fn target_for(&self, source: RepoSource) -> Result<String> {

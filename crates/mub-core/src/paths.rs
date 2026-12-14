@@ -58,8 +58,24 @@ impl AppPaths {
         self.root.join("archives.json")
     }
 
+    pub fn sftp_servers_file(&self) -> PathBuf {
+        self.root.join("sftp_servers.json")
+    }
+
+    pub fn sftp_known_hosts_file(&self) -> PathBuf {
+        self.root.join("sftp_known_hosts.json")
+    }
+
     pub fn archive_staging_dir(&self) -> PathBuf {
         self.root.join("archive_stage")
+    }
+
+    pub fn archive_maps_dir(&self) -> PathBuf {
+        self.root.join("archive_maps")
+    }
+
+    pub fn archive_map_store_dir(&self, repo_id: &str) -> PathBuf {
+        self.archive_maps_dir().join(repo_id)
     }
 
     pub fn shared_dir(&self) -> PathBuf {
@@ -198,6 +214,37 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
+    }
+
+    Ok(())
+}
+
+/// Open an HTTP/HTTPS URL in the user's default web browser.
+pub fn open_url_in_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(MubError::Launch(format!(
+            "Refusing to open non-HTTP URL: {trimmed}"
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        crate::fs_util::configure_background_std_command(&mut cmd);
+        cmd.args(["/C", "start", "", trimmed]).spawn()?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(trimmed).spawn()?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()?;
     }
 
     Ok(())

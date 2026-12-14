@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>claudius view — ModsUndBots</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14161a; color: #e8e8e8;
+    font: 13px system-ui, sans-serif; }
+  canvas { display: block; cursor: grab; touch-action: none; }
+  canvas.drag { cursor: grabbing; }
+  #panel { position: fixed; top: 8px; left: 8px; width: 320px; background: #20242cee;
+    border: 1px solid #3a404c; border-radius: 6px; padding: 10px; }
+  .row { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
+  .row > label { width: 64px; color: #aab; flex-shrink: 0; }
+  .row input[type=range] { flex: 1; min-width: 0; }
+  .row output { min-width: 56px; max-width: 110px; text-align: right; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  select, button { background: #2c313b; color: inherit; border: 1px solid #454c5a;
+    border-radius: 4px; padding: 2px 6px; max-width: 100%; }
+  select { flex: 1; min-width: 0; }
+  button[aria-pressed=true] { background: #3d6fd1; }
+  #info { position: fixed; left: 8px; bottom: 8px; background: #20242cee; padding: 5px 9px;
+    border-radius: 6px; border: 1px solid #3a404c; white-space: pre; }
+</style>
+</head>
+<body>
+<canvas id="map"></canvas>
+<div id="panel">
+  <div class="row"><label for="day">Backup</label><input type="range" id="day"><output id="dayOut"></output></div>
+  <div class="row"><label for="dim">World</label><select id="dim"></select></div>
+  <div class="row"><label for="mode">View</label><select id="mode">
+    <option value="range">Range of layers</option><option value="layer">Single layer</option></select></div>
+  <div class="row" id="loRow"><label for="lo">From y</label><input type="range" id="lo"><output id="loOut"></output></div>
+  <div class="row"><label for="hi" id="hiLabel">To y</label><input type="range" id="hi"><output id="hiOut"></output></div>
+  <div class="row" id="ghostRow"><label></label><input type="checkbox" id="ghost" checked>
+    <span>dimmed blocks below</span></div>
+  <div class="row"><label for="base">Compare</label><select id="base"></select></div>
+  <div class="row" id="cmpModeRow" hidden><label for="cmpMode">Diff</label><select id="cmpMode">
+    <option value="overlay">Diff highlight</option><option value="split">Split wipe</option></select></div>
+  <div class="row" id="splitRow" hidden><label for="split">Wipe</label><input type="range" id="split" min="5" max="95" value="50"><output id="splitOut">50%</output></div>
+  <div class="row"><label>Play</label><button id="playY" aria-pressed="false">Layers</button>
+    <button id="playDay" aria-pressed="false">Days</button>
+    <button id="fitBtn">Fit</button></div>
+</div>
+<div id="info">loading…</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("map"), ctx = canvas.getContext("2d");
+let snapshots = [], days = [], dims = {}, cx = 0, cz = 0, scale = 0.5, playing = null, pending = 0;
+const cache = new Map();           // url -> {img, state}
+const initQs = new URLSearchParams(location.search);
+
+const heights = dim => dim === "minecraft:overworld" ? [-64, 319] : [0, 255];
+const snap = () => snapshots[+$("day").value];
+const day = () => days[+$("day").value];
+const snapLabel = d => {
+  const s = snapshots.find(x => x.day === d);
+  return s ? `${s.snapshot}` : `day ${d}`;
+};
+
+function params() {
+  const layer = $("mode").value === "layer";
+  const hi = +$("hi").value, lo = layer ? hi : Math.min(+$("lo").value, hi);
+  return { d: day(), dim: $("dim").value, lo, hi, g: layer && $("ghost").checked ? 1 : 0 };
+}
+const query = p => Object.entries(p).map(([k, v]) => k + "=" + v).join("&");
+
+function level(max) {
+  const z = Math.log2(scale);
+  if (z >= 1.5 && max >= 2) return Math.min(4, Math.round(z));
+  return Math.max(-7, Math.min(0, Math.ceil(z - 0.25)));
+}
+
+// Fetch one tile. An empty answer (204) is remembered as blank.
+function tile(url) {
+  let e = cache.get(url);
+  if (e) { cache.delete(url); cache.set(url, e); return e; }
+  if (pending >= 6) return null;
+  e = { img: null, state: "loading" };
+  cache.set(url, e);
+  pending++;
+  fetch(url).then(async r => {
+    if (r.status === 200) e.img = await createImageBitmap(await r.blob());
+    e.state = r.ok ? "done" : "failed";
+  }).catch(() => { e.state = "failed"; }).finally(() => { pending--; draw(); });
+  while (cache.size > 800) {
+    const [k, old] = cache.entries().next().value;
+    cache.delete(k);
+    if (old.img) old.img.close();
+  }
+  return e;
+}
+
+// Draw all visible tiles of a view; returns how many are still missing.
+function layerOf(p, lv) {
+  const blocks = 512 * 2 ** -lv;   // blocks across one tile
+  const size = blocks * scale;
+  const left = cx - canvas.width / 2 / scale, top = cz - canvas.height / 2 / scale;
+  const list = [];
+  for (let y = Math.floor(top / blocks); y * blocks < top + canvas.height / scale; y++)
+    for (let x = Math.floor(left / blocks); x * blocks < left + canvas.width / scale; x++)
+      list.push([x, y, Math.hypot((x + .5) * blocks - cx, (y + .5) * blocks - cz)]);
+  list.sort((a, b) => a[2] - b[2]);  // middle of the screen first
+  let missing = 0;
+  for (const [x, y] of list) {
+    const e = tile("/tile?" + query(p) + `&z=${lv}&x=${x}&y=${y}`);
+    if (!e || e.state === "loading") { missing++; continue; }
+    if (e.img) ctx.drawImage(e.img, Math.floor((x * blocks - left) * scale),
+      Math.floor((y * blocks - top) * scale), Math.ceil(size), Math.ceil(size));
+  }
+  return missing;
+}
+
+let scheduled = false, lastMissing = 1, shown = null;
+function draw() {
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(() => {
+    scheduled = false;
+    if (!days.length || !$("dim").value) return;
+    const p = params(), lv = level(4);
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const base = $("base").value;
+    const comparing = base && +base !== p.d;
+    const cmpMode = $("cmpMode").value;
+    let missing = 0;
+
+    if (comparing && cmpMode === "split") {
+      const splitX = Math.round(canvas.width * (+$("split").value / 100));
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, canvas.height);
+      ctx.clip();
+      missing += layerOf({ ...p, d: +base }, lv);
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(splitX, 0, canvas.width - splitX, canvas.height);
+      ctx.clip();
+      missing += layerOf(p, lv);
+      ctx.restore();
+
+      ctx.fillStyle = "#4fa3ff";
+      ctx.fillRect(splitX - 1, 0, 2, canvas.height);
+    } else {
+      // Keep the last complete picture underneath while the new one arrives.
+      if (shown) layerOf(shown.p, shown.lv);
+      missing = layerOf(p, lv);
+      if (comparing) {
+        ctx.fillStyle = "#0008";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        missing += layerOf({ ...p, base }, level(0));
+      }
+    }
+
+    lastMissing = missing;
+    if (!missing && !comparing) shown = { p, lv };
+    canvas.dataset.missing = missing;
+  });
+}
+
+function labels() {
+  const layer = $("mode").value === "layer";
+  const hasBase = Boolean($("base").value) && +$("base").value !== day();
+  $("loRow").hidden = layer;
+  $("ghostRow").hidden = !layer;
+  $("cmpModeRow").hidden = !hasBase;
+  $("splitRow").hidden = !(hasBase && $("cmpMode").value === "split");
+  $("hiLabel").textContent = layer ? "Layer y" : "To y";
+  const s = snap();
+  $("dayOut").textContent = s ? s.snapshot : day();
+  $("dayOut").title = s ? `${s.snapshot} (day ${s.day})` : "";
+  $("loOut").textContent = $("lo").value;
+  $("hiOut").textContent = $("hi").value;
+  $("splitOut").textContent = $("split").value + "%";
+}
+function changed() { labels(); draw(); }
+
+function setHeights() {
+  const [a, b] = heights($("dim").value);
+  for (const id of ["lo", "hi"]) { $(id).min = a; $(id).max = b; }
+  $("lo").value = a;
+  $("hi").value = $("dim").value === "minecraft:the_nether" ? 120 : b;
+}
+
+async function loadDims(fit) {
+  dims = await (await fetch("/dims?d=" + day())).json();
+  const old = $("dim").value;
+  $("dim").replaceChildren(...Object.keys(dims).sort().map(k => new Option(k.replace("minecraft:", ""), k)));
+  if (dims[old]) $("dim").value = old;
+  else { if (dims["minecraft:overworld"]) $("dim").value = "minecraft:overworld"; fit = true; }
+  if (fit) { setHeights(); fitMap(); }
+}
+function fitMap() {
+  const bounds = dims[$("dim").value];
+  if (!bounds) return;
+  const [x0, z0, x1, z1] = bounds;
+  cx = (x0 + x1 + 1) * 256;
+  cz = (z0 + z1 + 1) * 256;
+  scale = Math.min(canvas.width / ((x1 - x0 + 1) * 512), canvas.height / ((z1 - z0 + 1) * 512));
+  scale = Math.max(1 / 128, Math.min(16, scale));
+}
+
+function resize() { canvas.width = innerWidth; canvas.height = innerHeight; draw(); }
+addEventListener("resize", resize);
+
+let drag = null, probeTimer = 0;
+canvas.addEventListener("pointerdown", e => {
+  drag = { x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId);
+  canvas.className = "drag";
+});
+canvas.addEventListener("pointerup", () => { drag = null; canvas.className = ""; });
+canvas.addEventListener("pointermove", e => {
+  if (drag) {
+    cx -= (e.clientX - drag.x) / scale;
+    cz -= (e.clientY - drag.y) / scale;
+    drag = { x: e.clientX, y: e.clientY };
+    draw();
+  }
+  const x = Math.floor(cx + (e.clientX - canvas.width / 2) / scale);
+  const z = Math.floor(cz + (e.clientY - canvas.height / 2) / scale);
+  $("info").textContent = `x ${x}  z ${z}`;
+  clearTimeout(probeTimer);
+  probeTimer = setTimeout(async () => {
+    const p = params();
+    const r = await fetch("/probe?" + query(p) + `&x=${x}&z=${z}`);
+    if (!r.ok) return;
+    const b = await r.json();
+    let txt = `x ${x}  z ${z}` + (b ? `  y ${b.y}\n${b.block}${b.state ? " [" + b.state + "]" : ""}` : "\nair");
+    const base = $("base").value;
+    if (base && +base !== p.d) {
+      const rb = await fetch("/probe?" + query({ ...p, d: +base }) + `&x=${x}&z=${z}`);
+      if (rb.ok) {
+        const bb = await rb.json();
+        const prev = bb ? `${bb.block} (y ${bb.y})` : "air";
+        txt += `\nbase (${snapLabel(+base)}): ${prev}`;
+      }
+    }
+    $("info").textContent = txt;
+  }, 120);
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const x = e.clientX - canvas.width / 2, y = e.clientY - canvas.height / 2;
+  const next = Math.max(1 / 128, Math.min(32, scale * Math.exp(-e.deltaY * 0.002)));
+  cx += x / scale - x / next;
+  cz += y / scale - y / next;
+  scale = next;
+  draw();
+}, { passive: false });
+
+// Playing steps only once the picture is complete.
+function play(kind) {
+  const same = playing && playing.kind === kind;
+  if (playing) clearInterval(playing.timer);
+  playing = same ? null : { kind, timer: setInterval(() => {
+    if (lastMissing) return;
+    if (kind === "Y") {
+      const s = $("hi");
+      s.value = +s.value >= +s.max ? s.min : +s.value + 1;
+    } else {
+      const s = $("day");
+      s.value = +s.value >= +s.max ? 0 : +s.value + 1;
+    }
+    lastMissing = 1;
+    changed();
+  }, 250) };
+  $("playY").ariaPressed = String(playing?.kind === "Y");
+  $("playDay").ariaPressed = String(playing?.kind === "Day");
+}
+$("playY").onclick = () => play("Y");
+$("playDay").onclick = () => play("Day");
+$("fitBtn").onclick = () => { fitMap(); draw(); };
+
+for (const id of ["lo", "hi", "ghost", "mode", "base", "cmpMode", "split"]) {
+  $(id).addEventListener("input", changed);
+}
+$("day").addEventListener("input", async () => { labels(); await loadDims(false); draw(); });
+$("dim").addEventListener("input", () => { shown = null; setHeights(); fitMap(); changed(); });
+$("mode").addEventListener("input", () => {
+  if ($("mode").value === "layer") $("hi").value = 63;
+  else setHeights();
+  changed();
+});
+
+(async () => {
+  resize();
+  try {
+    const r = await fetch("/snapshots");
+    if (r.ok) snapshots = await r.json();
+  } catch (_) {}
+  if (!snapshots.length) {
+    const rawDays = await (await fetch("/days")).json();
+    snapshots = rawDays.map(d => ({ day: d, snapshot: "day " + d, errors: 0 }));
+  }
+  days = snapshots.map(s => s.day);
+  $("day").min = 0;
+  $("day").max = Math.max(0, days.length - 1);
+  let startIdx = days.length - 1;
+  if (initQs.has("d")) {
+    const idx = days.indexOf(+initQs.get("d"));
+    if (idx >= 0) startIdx = idx;
+  }
+  $("day").value = startIdx;
+  $("base").replaceChildren(
+    new Option("nothing", ""),
+    ...snapshots.map(s => new Option("compare with " + s.snapshot, s.day))
+  );
+  if (initQs.has("base") && days.includes(+initQs.get("base"))) {
+    $("base").value = initQs.get("base");
+  }
+  if (initQs.get("cmp") === "split") $("cmpMode").value = "split";
+  await loadDims(true);
+  if (initQs.has("dim") && dims[initQs.get("dim")]) {
+    $("dim").value = initQs.get("dim");
+    setHeights();
+    fitMap();
+  }
+  if (initQs.get("mode") === "layer") $("mode").value = "layer";
+  if (initQs.has("lo")) $("lo").value = initQs.get("lo");
+  if (initQs.has("hi")) $("hi").value = initQs.get("hi");
+  if (initQs.has("g")) $("ghost").checked = initQs.get("g") !== "0";
+  if (initQs.has("cx") && !Number.isNaN(+initQs.get("cx"))) cx = +initQs.get("cx");
+  if (initQs.has("cz") && !Number.isNaN(+initQs.get("cz"))) cz = +initQs.get("cz");
+  if (initQs.has("scale") && !Number.isNaN(+initQs.get("scale"))) {
+    scale = Math.max(1 / 128, Math.min(32, +initQs.get("scale")));
+  }
+  $("info").textContent = "drag to move, wheel to zoom";
+  changed();
+})();
+</script>
+</body>
+</html>

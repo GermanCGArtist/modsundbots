@@ -2,6 +2,13 @@
 resolver = "2"
 members = [
     "crates/soho",
+    "crates/claudius-core",
+    "crates/claudius-world",
+    "crates/claudius-assets",
+    "crates/claudius-extract",
+    "crates/claudius-render",
+    "crates/claudius-store",
+    "crates/claudius-view",
     "crates/mub-core",
     "crates/mub-cli",
     "crates/mub-gui",
@@ -16,7 +23,7 @@ license = "MIT"
 anyhow = "1.0"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 tokio = { version = "1.44", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tracing = "0.1"
@@ -28,9 +35,19 @@ sha1 = "0.10"
 hex = "0.4"
 futures-util = "0.3"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
-flate2 = "1.0"
+flate2 = { version = "1.0", features = ["zlib-rs"] }
 fs2 = "0.4"
 tar = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 eframe = "0.31"
 egui = "0.31"
+blake3 = "1"
+lz4_flex = "0.11"
+memmap2 = "0.9"
+png = "0.17"
+rayon = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tiny_http = "0.12"
+zstd = "0.13"
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "4.0"

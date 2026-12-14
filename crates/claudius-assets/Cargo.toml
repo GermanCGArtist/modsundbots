@@ -1,0 +1,11 @@
+[package]
+name = "claudius-assets"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+zip.workspace = true
+png.workspace = true

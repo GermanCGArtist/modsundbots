@@ -2,6 +2,8 @@ mod api;
 mod download;
 mod loaders;
 
+pub use loaders::list_installed_client_jars;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};

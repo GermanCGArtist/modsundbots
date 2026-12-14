@@ -24,15 +24,22 @@ pub mod window;
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
 pub use archive::{
     ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
-    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, ImportedResticInfo, RebuildRequest,
-    RebuildScope, RebuildTarget, RepoSource, SohoBackupMode, SohoBackupReport, SohoIndexReport,
-    SohoRepoStats, SohoVerifyReport, ToolHealth, available_disk_bytes, backup_soho_snapshot,
-    check_repo, check_tool_health, compare_day_labels, connect_google_drive,
-    import_existing_restic_repo, import_existing_soho_repo, index_soho_repo, index_soho_repo_path,
-    init_local_repo, init_local_soho_repo, install_rclone_tool, install_restic_tool,
-    list_snapshots, list_soho_stats, measure_local_repo_bytes, rebuild_snapshots, repair_soho_repo,
-    repair_soho_repo_path, resolve_tool_binary, restore_soho_snapshot, run_archive_queue,
-    scan_dropped_paths, sync_repo_to_gdrive, verify_soho_repo,
+    ArchiveRepoStore, ArchiveSnapshot, DayReport, DimBounds, HostKeyPolicy, ImportedRepoInfo,
+    ImportedResticInfo, KnownHostEntry, MapIngestSummary, MapRenderer, MapStoreStatus, MapView,
+    MapWebServer, ProbeHit, RebuildRequest, RebuildScope, RebuildTarget, RepoSource,
+    SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials, SftpEntry, SftpKnownHostsStore,
+    SftpProgressEvent, SftpServerConfig, SftpServerStore, SohoBackupMode, SohoBackupReport,
+    SohoIndexReport, SohoRepoStats, SohoVerifyReport, StoreDay, ToolHealth, available_disk_bytes,
+    backup_soho_snapshot, check_repo, check_tool_health, clear_map_tile_cache, compare_day_labels,
+    connect_google_drive, detect_archive_mode, download_and_archive_from_sftp,
+    download_remote_entries, import_existing_restic_repo, import_existing_soho_repo,
+    index_soho_repo, index_soho_repo_path, ingest_soho_to_map, init_local_repo,
+    init_local_soho_repo, inspect_map_store, install_rclone_tool, install_restic_tool,
+    join_remote_path, list_snapshots, list_soho_stats, measure_local_repo_bytes, open_map_renderer,
+    parent_remote_path, parse_day_spec, rebuild_snapshots, repair_soho_repo, repair_soho_repo_path,
+    resolve_client_jar, resolve_tool_binary, restore_soho_snapshot, run_archive_queue,
+    scan_dropped_paths, serve_map_web_blocking, start_map_web_server, suggest_next_snapshot_label,
+    sweep_map_thumbs, sync_repo_to_gdrive, verify_soho_repo,
 };
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
@@ -73,8 +80,8 @@ pub use modrinth::{
     ModrinthLicense, ModrinthProject, ModrinthSearchResponse, ModrinthSort, ModrinthVersion,
     list_installed_mods, remove_installed_mod,
 };
-pub use mojang::{LoaderVersionInfo, PreparedVersion, VersionManager};
-pub use paths::{AppPaths, open_in_file_manager};
+pub use mojang::{LoaderVersionInfo, PreparedVersion, VersionManager, list_installed_client_jars};
+pub use paths::{AppPaths, open_in_file_manager, open_url_in_browser};
 pub use profile::{
     ExternalReplayTarget, LauncherSettings, ModLoader, Profile, ProfileKind, ProfileStore,
     SUPPORTED_THEME_PALETTES,

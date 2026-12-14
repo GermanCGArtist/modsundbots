@@ -1,11 +1,19 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use anyhow::Result;
-use clap::Subcommand;
+use anyhow::{Result, bail};
+use clap::{Args, Subcommand};
 use mub_core::{
-    backup_soho_snapshot, index_soho_repo_path, init_local_soho_repo, list_soho_stats,
-    repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,
+    AppPaths, ArchiveProgressEvent, ArchiveRepoConfig, HostKeyPolicy, SftpArchiveMode,
+    SftpAuthKind, SftpClient, SftpCredentials, SftpKnownHostsStore, SftpProgressEvent,
+    SftpServerStore, backup_soho_snapshot, download_and_archive_from_sftp, download_remote_entries,
+    index_soho_repo_path, ingest_soho_to_map, init_local_soho_repo, list_soho_stats,
+    open_url_in_browser, parse_day_spec, repair_soho_repo_path, restore_soho_snapshot,
+    serve_map_web_blocking, suggest_next_snapshot_label, sweep_map_thumbs, verify_soho_repo,
 };
+use tokio::sync::mpsc;
 
 use crate::CliSohoMode;
 
@@ -37,9 +45,130 @@ pub enum ArchiveAction {
     Verify { repo: PathBuf },
     /// Verify and repair single-pack or single-manifest corruption
     Repair { repo: PathBuf },
+    /// Incrementally ingest Soho snapshots into a Claudius block store for map viewing
+    MapIngest {
+        repo: PathBuf,
+        /// Destination Claudius block store directory (defaults to <repo>.claudius)
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Day numbers or ranges to ingest, e.g. 1,50,100-105
+        #[arg(long)]
+        days: Option<String>,
+    },
+    /// Pre-render single-layer overview thumbnails for a Claudius block store
+    MapSweep {
+        store: PathBuf,
+        /// Path to a vanilla Minecraft client .jar for block colors
+        #[arg(long)]
+        jar: PathBuf,
+        /// Optional resource pack .zip or folder overlays (repeatable)
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+        /// Day numbers or ranges to sweep, e.g. 1,50,100-105
+        #[arg(long)]
+        days: Option<String>,
+    },
+    /// Start the interactive Claudius web map viewer for a block store
+    MapView {
+        store: PathBuf,
+        /// Path to a vanilla Minecraft client .jar for block colors
+        #[arg(long)]
+        jar: PathBuf,
+        /// Optional resource pack .zip or folder overlays (repeatable)
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+        /// Port to bind on 127.0.0.1 (falls back to any free port if busy)
+        #[arg(long, default_value_t = 8123)]
+        port: u16,
+        /// Maximum cached tile size on disk in GiB
+        #[arg(long, default_value_t = 10)]
+        cache_gb: u64,
+        /// Open the web view URL in your default browser once ready
+        #[arg(long)]
+        open: bool,
+    },
+    /// Browse, download, and archive worlds directly from an SFTP server
+    Sftp {
+        #[command(subcommand)]
+        action: SftpAction,
+    },
 }
 
-pub fn handle_archive(action: ArchiveAction) -> Result<()> {
+#[derive(Args)]
+pub struct SftpConnArgs {
+    /// Saved SFTP server name or ID (from sftp_servers.json)
+    #[arg(long)]
+    pub server: Option<String>,
+    /// SFTP server hostname or IP (overrides --server)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// SFTP port (defaults to saved server port or 22)
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// SSH username (overrides --server)
+    #[arg(long)]
+    pub user: Option<String>,
+    /// SSH password (overrides saved password)
+    #[arg(long)]
+    pub password: Option<String>,
+    /// Path to SSH private key file
+    #[arg(long)]
+    pub key: Option<PathBuf>,
+    /// Optional passphrase for encrypted SSH private key
+    #[arg(long)]
+    pub passphrase: Option<String>,
+    /// Accept any SSH host key without checking sftp_known_hosts.json
+    #[arg(long)]
+    pub trust_host_key: bool,
+}
+
+#[derive(Subcommand)]
+pub enum SftpAction {
+    /// List files and directories on a remote SFTP server
+    Ls {
+        #[command(flatten)]
+        conn: SftpConnArgs,
+        /// Remote directory path
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    /// Download files or folders from an SFTP server into a local directory
+    Download {
+        #[command(flatten)]
+        conn: SftpConnArgs,
+        /// Destination local directory
+        #[arg(long)]
+        out: PathBuf,
+        /// Concurrent SFTP file downloads (1..=8)
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// Remote files or directories to download
+        #[arg(required = true)]
+        remote_paths: Vec<String>,
+    },
+    /// Download remote files/worlds into staging and back them up into a Soho repository
+    Backup {
+        #[command(flatten)]
+        conn: SftpConnArgs,
+        /// Local Soho repository directory
+        #[arg(long)]
+        repo: PathBuf,
+        /// Snapshot ID (defaults to next Day_N or timestamp; omit for multi-zip auto-scan)
+        #[arg(long)]
+        id: Option<String>,
+        /// Soho compression/chunk mode
+        #[arg(long, value_enum, default_value_t = CliSohoMode::Zstd)]
+        mode: CliSohoMode,
+        /// Concurrent SFTP file downloads (1..=8)
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// Remote files or directories to download and archive
+        #[arg(required = true)]
+        remote_paths: Vec<String>,
+    },
+}
+
+pub async fn handle_archive(action: ArchiveAction, paths: &AppPaths) -> Result<()> {
     match action {
         ArchiveAction::Init { repo } => {
             init_local_soho_repo(&repo)?;
@@ -109,6 +238,273 @@ pub fn handle_archive(action: ArchiveAction) -> Result<()> {
                 "Checked {} generation(s), repaired {} generation(s)",
                 report.generations_checked, report.repaired_generations
             );
+        }
+        ArchiveAction::MapIngest { repo, store, days } => {
+            let store_dir = store.unwrap_or_else(|| {
+                let mut os = repo.as_os_str().to_os_string();
+                os.push(".claudius");
+                PathBuf::from(os)
+            });
+            let day_set = days.as_deref().map(parse_day_spec).transpose()?;
+            let summary = ingest_soho_to_map(&repo, &store_dir, day_set, None, |r| {
+                println!(
+                    "day={} snapshot={} new_sections={} errors={} {:.2}s",
+                    r.day, r.snapshot, r.new_sections, r.errors, r.seconds
+                );
+            })?;
+            println!(
+                "Ingested +{} day(s) into {} ({} total days, {} new sections)",
+                summary.days_added,
+                store_dir.display(),
+                summary.total_days,
+                summary.new_sections
+            );
+        }
+        ArchiveAction::MapSweep {
+            store,
+            jar,
+            packs,
+            days,
+        } => {
+            let day_set = days.as_deref().map(parse_day_spec).transpose()?;
+            let drawn =
+                sweep_map_thumbs(&store, &jar, &packs, day_set, None, |done, total, msg| {
+                    println!("[{done}/{total}] {msg}");
+                })?;
+            println!("Pre-rendered {drawn} layer thumbnail slab(s)");
+        }
+        ArchiveAction::MapView {
+            store,
+            jar,
+            packs,
+            port,
+            cache_gb,
+            open,
+        } => {
+            serve_map_web_blocking(store, &jar, &packs, port, cache_gb, |url| {
+                if open {
+                    let _ = open_url_in_browser(url);
+                }
+            })?;
+        }
+        ArchiveAction::Sftp { action } => handle_sftp(action, paths).await?,
+    }
+    Ok(())
+}
+
+async fn connect_sftp_from_args(conn: &SftpConnArgs, paths: &AppPaths) -> Result<Arc<SftpClient>> {
+    let servers = SftpServerStore::load(&paths.sftp_servers_file())?;
+    let saved = match conn.server.as_deref() {
+        Some(q) => Some(
+            servers
+                .find_by_name_or_id(q)
+                .ok_or_else(|| anyhow::anyhow!("Saved SFTP server '{q}' not found"))?
+                .clone(),
+        ),
+        None => None,
+    };
+
+    let host = conn
+        .host
+        .clone()
+        .or_else(|| saved.as_ref().map(|s| s.host.clone()))
+        .ok_or_else(|| anyhow::anyhow!("Provide --server or --host"))?;
+    let port = conn
+        .port
+        .or_else(|| saved.as_ref().map(|s| s.port))
+        .unwrap_or(22);
+    let user = conn
+        .user
+        .clone()
+        .or_else(|| saved.as_ref().map(|s| s.username.clone()))
+        .ok_or_else(|| anyhow::anyhow!("Provide --server or --user"))?;
+
+    let creds = if let Some(ref key_path) = conn.key {
+        SftpCredentials::KeyFile {
+            path: key_path.clone(),
+            passphrase: conn.passphrase.clone(),
+        }
+    } else if let Some(ref pw) = conn.password {
+        SftpCredentials::Password(pw.clone())
+    } else if let Some(ref srv) = saved {
+        match srv.auth_kind {
+            SftpAuthKind::Password => {
+                let pw = srv.saved_password.clone().ok_or_else(|| {
+                    anyhow::anyhow!("Server '{}' has no saved password; pass --password", srv.name)
+                })?;
+                SftpCredentials::Password(pw)
+            }
+            SftpAuthKind::KeyFile => {
+                let key_path = srv.key_path.clone().ok_or_else(|| {
+                    anyhow::anyhow!("Server '{}' has no key_path; pass --key", srv.name)
+                })?;
+                SftpCredentials::KeyFile {
+                    path: key_path,
+                    passphrase: conn.passphrase.clone(),
+                }
+            }
+        }
+    } else {
+        bail!("Provide --password or --key (or a saved --server)");
+    };
+
+    let policy = if conn.trust_host_key {
+        HostKeyPolicy::AcceptAny
+    } else {
+        let known = SftpKnownHostsStore::load(&paths.sftp_known_hosts_file())?;
+        HostKeyPolicy::CheckKnownHosts(known)
+    };
+
+    let client = SftpClient::connect(host, port, user, creds, policy).await?;
+    Ok(Arc::new(client))
+}
+
+async fn handle_sftp(action: SftpAction, paths: &AppPaths) -> Result<()> {
+    match action {
+        SftpAction::Ls { conn, path } => {
+            let client = connect_sftp_from_args(&conn, paths).await?;
+            let resolved = client.canonicalize(&path).await.unwrap_or(path);
+            let entries = client.list_dir(&resolved).await?;
+            println!("Listing {resolved} ({} entries):", entries.len());
+            for e in entries {
+                let kind = if e.is_dir {
+                    "DIR "
+                } else if e.is_symlink {
+                    "LNK "
+                } else {
+                    "FILE"
+                };
+                println!("  [{kind}] {:>12}  {}", e.size, e.name);
+            }
+            let _ = client.disconnect().await;
+        }
+        SftpAction::Download {
+            conn,
+            out,
+            concurrency,
+            remote_paths,
+        } => {
+            let client = connect_sftp_from_args(&conn, paths).await?;
+            let pause = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        SftpProgressEvent::Log(m) => println!("{m}"),
+                        SftpProgressEvent::Completed {
+                            files_done,
+                            bytes_done,
+                            cancelled,
+                            ..
+                        } => {
+                            println!(
+                                "SFTP download finished: {files_done} file(s), {bytes_done} bytes (cancelled={cancelled})"
+                            );
+                        }
+                        SftpProgressEvent::Error(e) => eprintln!("ERROR: {e}"),
+                        _ => {}
+                    }
+                }
+            });
+            let res =
+                download_remote_entries(client.clone(), remote_paths, out, concurrency, pause, cancel, tx)
+                    .await;
+            let _ = printer.await;
+            let _ = client.disconnect().await;
+            res?;
+        }
+        SftpAction::Backup {
+            conn,
+            repo,
+            id,
+            mode,
+            concurrency,
+            remote_paths,
+        } => {
+            let client = connect_sftp_from_args(&conn, paths).await?;
+            init_local_soho_repo(&repo)?;
+            let existing_tags: HashSet<String> = list_soho_stats(&repo)
+                .map(|st| st.snapshots.into_iter().map(|s| s.id).collect())
+                .unwrap_or_default();
+
+            let archive_mode = match id {
+                Some(label) => SftpArchiveMode::SingleSnapshot { label },
+                None => {
+                    let all_zips = remote_paths.len() > 1
+                        && remote_paths
+                            .iter()
+                            .all(|p| p.to_ascii_lowercase().ends_with(".zip"));
+                    if all_zips {
+                        SftpArchiveMode::PerItemScan
+                    } else {
+                        SftpArchiveMode::SingleSnapshot {
+                            label: suggest_next_snapshot_label(&existing_tags),
+                        }
+                    }
+                }
+            };
+
+            let repo_name = repo
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sftp_archive")
+                .to_string();
+            let cfg = ArchiveRepoConfig::new_soho(
+                repo_name,
+                "sftp_archive",
+                Some(repo),
+                mode.into(),
+                None,
+            );
+            let pause = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        ArchiveProgressEvent::Log(m) => println!("{m}"),
+                        ArchiveProgressEvent::ItemFinished {
+                            label,
+                            snapshot_id,
+                            raw_bytes,
+                            packed_added,
+                            elapsed_secs,
+                            ..
+                        } => {
+                            println!(
+                                "Archived '{label}' -> snap={snapshot_id} ({raw_bytes} B -> {packed_added} B in {elapsed_secs:.2}s)"
+                            );
+                        }
+                        ArchiveProgressEvent::Completed {
+                            processed,
+                            cancelled,
+                            ..
+                        } => {
+                            println!("Completed: {processed} snapshot(s), cancelled={cancelled}");
+                        }
+                        ArchiveProgressEvent::Error(e) => eprintln!("ERROR: {e}"),
+                        _ => {}
+                    }
+                }
+            });
+
+            download_and_archive_from_sftp(
+                client.clone(),
+                remote_paths,
+                archive_mode,
+                existing_tags,
+                cfg,
+                paths.tools_dir(),
+                paths.archive_staging_dir(),
+                concurrency,
+                pause,
+                cancel,
+                tx,
+            )
+            .await;
+            let _ = printer.await;
+            let _ = client.disconnect().await;
         }
     }
     Ok(())

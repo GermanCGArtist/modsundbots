@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 soho = { path = "../soho" }
+claudius-assets = { path = "../claudius-assets" }
+claudius-store = { path = "../claudius-store" }
+claudius-view = { path = "../claudius-view" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +25,8 @@ zip.workspace = true
 flate2.workspace = true
 fs2.workspace = true
 tar.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -1,0 +1,17 @@
+[package]
+name = "claudius-store"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+claudius-core = { path = "../claudius-core" }
+claudius-world = { path = "../claudius-world" }
+soho = { path = "../soho" }
+anyhow.workspace = true
+blake3.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+zstd.workspace = true
