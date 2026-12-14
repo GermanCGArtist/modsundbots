@@ -232,7 +232,7 @@ async fn main() -> Result<()> {
         Commands::Collection { action } => handle_collection(action, &paths, &settings).await?,
         Commands::Windows { action } => handle_windows(action, &paths)?,
         Commands::Replay { action } => handle_replay(action, &paths, &settings)?,
-        Commands::Archive { action } => handle_archive(action)?,
+        Commands::Archive { action } => handle_archive(action, &paths).await?,
         Commands::Mcp => unreachable!(),
         Commands::Update { check, token } => handle_update(check, token, &settings).await?,
     }
@@ -285,5 +285,46 @@ mod tests {
         assert!(Cli::try_parse_from(["mub", "stop", "Miner-1", "Miner-2"]).is_ok());
         assert!(Cli::try_parse_from(["mub", "stop", "--all"]).is_ok());
         assert!(Cli::try_parse_from(["mub", "logs", "Miner-1", "--tail", "150"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "mub",
+                "archive",
+                "sftp",
+                "ls",
+                "--host",
+                "sftp.example.com",
+                "--port",
+                "2022",
+                "--user",
+                "admin",
+                "--password",
+                "secret",
+                "/world"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "mub", "archive", "sftp", "download", "--server", "SMP", "--out", "./out", "/world"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "mub",
+                "archive",
+                "sftp",
+                "backup",
+                "--server",
+                "SMP",
+                "--repo",
+                "./repo",
+                "--id",
+                "Day_01",
+                "/world",
+                "/world_nether"
+            ])
+            .is_ok()
+        );
     }
 }

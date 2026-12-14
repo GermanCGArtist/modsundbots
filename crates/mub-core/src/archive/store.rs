@@ -74,6 +74,12 @@ pub struct ArchiveRepoConfig {
     /// Add each world to the Claudius map store right after it is backed up.
     #[serde(default = "map_auto_ingest_default")]
     pub map_auto_ingest: bool,
+    /// Optional linked SFTP server profile id for downloading world backups from a remote server.
+    #[serde(default)]
+    pub default_sftp_server_id: Option<String>,
+    /// Optional default remote path on the linked SFTP server for this archive.
+    #[serde(default)]
+    pub default_sftp_remote_path: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -115,6 +121,8 @@ impl ArchiveRepoConfig {
             map_jar_path: None,
             map_resource_packs: Vec::new(),
             map_auto_ingest: true,
+            default_sftp_server_id: None,
+            default_sftp_remote_path: None,
             created_at: Utc::now(),
         }
     }
@@ -148,6 +156,8 @@ impl ArchiveRepoConfig {
             map_jar_path: None,
             map_resource_packs: Vec::new(),
             map_auto_ingest: true,
+            default_sftp_server_id: None,
+            default_sftp_remote_path: None,
             created_at: Utc::now(),
         }
     }

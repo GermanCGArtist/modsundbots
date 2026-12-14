@@ -58,6 +58,14 @@ impl AppPaths {
         self.root.join("archives.json")
     }
 
+    pub fn sftp_servers_file(&self) -> PathBuf {
+        self.root.join("sftp_servers.json")
+    }
+
+    pub fn sftp_known_hosts_file(&self) -> PathBuf {
+        self.root.join("sftp_known_hosts.json")
+    }
+
     pub fn archive_staging_dir(&self) -> PathBuf {
         self.root.join("archive_stage")
     }

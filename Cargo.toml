@@ -49,3 +49,5 @@ rayon = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tiny_http = "0.12"
 zstd = "0.13"
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "4.0"

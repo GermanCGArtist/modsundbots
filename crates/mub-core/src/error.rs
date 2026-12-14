@@ -47,6 +47,28 @@ pub enum MubError {
     #[error("Soho error: {0}")]
     Soho(String),
 
+    #[error("SFTP error: {0}")]
+    Sftp(String),
+
+    #[error("Unknown SSH host key for {host}:{port} ({algorithm} {fingerprint})")]
+    SftpHostKeyUnknown {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+    },
+
+    #[error(
+        "SSH host key mismatch for {host}:{port} ({algorithm}): expected {expected_fingerprint}, got {actual_fingerprint}"
+    )]
+    SftpHostKeyMismatch {
+        host: String,
+        port: u16,
+        algorithm: String,
+        expected_fingerprint: String,
+        actual_fingerprint: String,
+    },
+
     #[error("Update error: {0}")]
     Update(String),
 

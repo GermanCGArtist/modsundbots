@@ -2,6 +2,7 @@ mod gdrive;
 mod map;
 mod restic;
 mod scanner;
+pub mod sftp;
 mod soho;
 mod staging;
 mod store;
@@ -27,6 +28,12 @@ pub use restic::{
     list_snapshots_target, rebuild_snapshots, run_archive_queue,
 };
 pub use scanner::{compare_day_labels, inspect_zip_is_world, scan_dropped_paths};
+pub use sftp::{
+    HostKeyPolicy, KnownHostEntry, SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials,
+    SftpEntry, SftpKnownHostsStore, SftpProgressEvent, SftpServerConfig, SftpServerStore,
+    detect_archive_mode, download_and_archive_from_sftp, download_remote_entries, join_remote_path,
+    parent_remote_path, suggest_next_snapshot_label,
+};
 pub use soho::{
     backup_soho_snapshot, import_existing_soho_repo, index_soho_repo, index_soho_repo_path,
     init_local_soho_repo, list_soho_stats, repair_soho_repo, repair_soho_repo_path,

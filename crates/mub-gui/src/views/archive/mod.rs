@@ -1,6 +1,7 @@
 pub mod import_dedup;
 pub mod map_view;
 pub mod modals;
+pub mod sftp;
 pub mod snapshots;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -29,6 +30,7 @@ pub enum ArchiveSubTab {
     ImportDedup,
     SnapshotsRebuild,
     MapView,
+    Sftp,
     Console,
 }
 
@@ -60,6 +62,7 @@ enum FolderPickTarget {
     RebuildDestFolder,
     RebuildZipFolder,
     MapStoreDir,
+    SftpDownloadDest,
 }
 
 pub enum ArchiveAction {
@@ -128,6 +131,24 @@ enum ArchiveBgEvent {
     },
     MapSweepFinished(Result<u32, String>),
     MapCacheCleared(Result<u64, String>),
+    SftpConnected {
+        server_id: String,
+        client: Arc<mub_core::SftpClient>,
+        path: String,
+        entries: Result<Vec<mub_core::SftpEntry>, String>,
+    },
+    SftpHostKeyPrompt(sftp::HostKeyPromptState),
+    SftpDirLoaded {
+        path: String,
+        result: Result<Vec<mub_core::SftpEntry>, String>,
+    },
+    SftpKeyFilePicked(PathBuf),
+    SftpDownloadProgress(mub_core::SftpProgressEvent),
+    SftpDownloadFinished {
+        dest_dir: PathBuf,
+        result: Result<usize, String>,
+    },
+    SftpError(String),
     Progress(ArchiveProgressEvent),
     OpError(String),
 }
@@ -227,6 +248,7 @@ pub struct ArchiveViewState {
     gdrive_busy: bool,
 
     pub map_view: MapViewState,
+    pub sftp: sftp::SftpViewState,
 
     tx: mpsc::UnboundedSender<ArchiveBgEvent>,
     rx: mpsc::UnboundedReceiver<ArchiveBgEvent>,
@@ -319,6 +341,7 @@ impl ArchiveViewState {
             gdrive_show_advanced: false,
             gdrive_busy: false,
             map_view: MapViewState::new(),
+            sftp: sftp::SftpViewState::new(paths),
             tx,
             rx,
         }
@@ -883,6 +906,9 @@ impl ArchiveViewState {
                                 self.map_view.refresh_status(rt, ctx, paths, &repo);
                             }
                         }
+                        FolderPickTarget::SftpDownloadDest => {
+                            self.spawn_sftp_download_to_folder(rt, ctx, path);
+                        }
                     }
                 }
                 ArchiveBgEvent::MapJarPicked(path) => {
@@ -1036,6 +1062,88 @@ impl ArchiveViewState {
                         actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
                     }
                 },
+                ArchiveBgEvent::SftpConnected {
+                    server_id,
+                    client,
+                    path,
+                    entries,
+                } => {
+                    self.sftp.connecting = false;
+                    let host_desc =
+                        format!("{}@{}:{}", client.username(), client.host(), client.port());
+                    self.sftp.connected_server_id = Some(server_id);
+                    self.sftp.client = Some(client);
+                    self.sftp.current_path = path.clone();
+                    self.sftp.path_input = path.clone();
+                    match entries {
+                        Ok(list) => {
+                            self.sftp.entries = list;
+                            self.push_log(format!("SFTP connected to {host_desc} at {path}"));
+                            actions.push(ArchiveAction::Toast(
+                                ToastTone::Mr,
+                                format!("Connected to {host_desc}"),
+                            ));
+                        }
+                        Err(err) => {
+                            self.sftp.entries.clear();
+                            self.push_log(format!("SFTP connected, list error: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SftpHostKeyPrompt(prompt) => {
+                    self.sftp.connecting = false;
+                    self.sftp.host_key_prompt = Some(prompt);
+                }
+                ArchiveBgEvent::SftpDirLoaded { path, result } => {
+                    self.sftp.loading_dir = false;
+                    match result {
+                        Ok(list) => {
+                            self.sftp.current_path = path.clone();
+                            self.sftp.path_input = path;
+                            self.sftp.entries = list;
+                            self.sftp.selected_paths.clear();
+                        }
+                        Err(err) => {
+                            self.push_log(format!("SFTP list failed: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SftpKeyFilePicked(path) => {
+                    self.sftp.form_key_path = path.display().to_string();
+                }
+                ArchiveBgEvent::SftpDownloadProgress(sev) => {
+                    self.handle_sftp_progress(sev, actions);
+                }
+                ArchiveBgEvent::SftpDownloadFinished { dest_dir, result } => {
+                    self.job_running = false;
+                    self.job_paused = false;
+                    self.restic_active = None;
+                    self.unzip_active.clear();
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match result {
+                        Ok(count) => {
+                            self.job_progress = 1.0;
+                            let msg = format!(
+                                "SFTP downloaded {count} item(s) to {}",
+                                dest_dir.display()
+                            );
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                        }
+                        Err(err) => {
+                            self.push_log(format!("SFTP download ended: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
+                        }
+                    }
+                }
+                ArchiveBgEvent::SftpError(err) => {
+                    self.sftp.connecting = false;
+                    self.sftp.loading_dir = false;
+                    self.push_log(format!("SFTP ERROR: {err}"));
+                    actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                }
                 ArchiveBgEvent::OpError(err) => {
                     self.installing_tool = None;
                     self.gdrive_busy = false;
@@ -1371,7 +1479,18 @@ impl ArchiveViewState {
                 if theme::term_tab(
                     ui,
                     palette,
-                    &format!("04 CONSOLE ({})", self.job_logs.len()),
+                    "04 SFTP SERVER",
+                    self.sub_tab == ArchiveSubTab::Sftp,
+                )
+                .clicked()
+                {
+                    self.sub_tab = ArchiveSubTab::Sftp;
+                }
+                ui.add_space(12.0);
+                if theme::term_tab(
+                    ui,
+                    palette,
+                    &format!("05 CONSOLE ({})", self.job_logs.len()),
                     self.sub_tab == ArchiveSubTab::Console,
                 )
                 .clicked()
@@ -1398,6 +1517,9 @@ impl ArchiveViewState {
                 ArchiveSubTab::MapView => {
                     self.ui_map_view_tab(ui, app, &mut actions);
                 }
+                ArchiveSubTab::Sftp => {
+                    self.ui_sftp_tab(ui, ctx, palette, rt, paths, &mut actions);
+                }
                 ArchiveSubTab::Console => {
                     self.ui_full_console_tab(ui, ctx, palette, &mut actions);
                 }
@@ -1413,6 +1535,7 @@ impl ArchiveViewState {
         if self.show_gdrive_modal {
             self.ui_connect_gdrive_modal(ctx, palette, rt, paths, &mut actions);
         }
+        self.ui_sftp_modals(ctx, palette, rt, paths, &mut actions);
 
         actions
     }
