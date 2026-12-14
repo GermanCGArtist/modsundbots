@@ -654,5 +654,22 @@ fn archive_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "map_add_world",
+            "description": "Make a Claudius web map of one world folder or world .zip in the Quick maps library. The source is only read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Path to the world folder or .zip" },
+                    "name": { "type": "string", "description": "Optional map name (defaults to the folder or file name)" }
+                },
+                "required": ["source"]
+            }
+        }),
+        json!({
+            "name": "map_list_quick",
+            "description": "List the maps in the Claudius Quick maps library.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
     ]
 }

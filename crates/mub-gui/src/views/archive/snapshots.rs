@@ -451,6 +451,7 @@ impl ArchiveViewState {
                         {
                             self.map_view.jump_to_compare(&one.id, None);
                         }
+                        self.map_view.quick_mode = false;
                         self.sub_tab = ArchiveSubTab::MapView;
                     }
 

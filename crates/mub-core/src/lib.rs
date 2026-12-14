@@ -23,20 +23,21 @@ pub mod window;
 
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
 pub use archive::{
-    QuickMap, add_quick_map, list_quick_maps, remove_quick_map,
     ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
     ArchiveRepoStore, ArchiveSnapshot, DayReport, DimBounds, ImportedRepoInfo, ImportedResticInfo,
-    MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer, ProbeHit, RebuildRequest,
-    RebuildScope, RebuildTarget, RepoSource, SohoBackupMode, SohoBackupReport, SohoIndexReport,
-    SohoRepoStats, SohoVerifyReport, StoreDay, ToolHealth, available_disk_bytes,
-    backup_soho_snapshot, check_repo, check_tool_health, clear_map_tile_cache, compare_day_labels,
-    connect_google_drive, import_existing_restic_repo, import_existing_soho_repo, index_soho_repo,
-    index_soho_repo_path, ingest_soho_to_map, init_local_repo, init_local_soho_repo,
-    inspect_map_store, install_rclone_tool, install_restic_tool, list_snapshots, list_soho_stats,
+    MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer, ProbeHit, QuickMap,
+    RebuildRequest, RebuildScope, RebuildTarget, RepoSource, SohoBackupMode, SohoBackupReport,
+    SohoIndexReport, SohoRepoStats, SohoVerifyReport, StoreDay, ToolHealth, add_quick_map,
+    available_disk_bytes, backup_soho_snapshot, check_repo, check_tool_health,
+    clear_map_tile_cache, compare_day_labels, connect_google_drive, import_existing_restic_repo,
+    import_existing_soho_repo, index_soho_repo, index_soho_repo_path, ingest_soho_to_map,
+    init_local_repo, init_local_soho_repo, inspect_map_store, install_rclone_tool,
+    install_restic_tool, list_quick_maps, list_snapshots, list_soho_stats,
     measure_local_repo_bytes, open_map_renderer, parse_day_spec, rebuild_snapshots,
-    repair_soho_repo, repair_soho_repo_path, resolve_client_jar, resolve_tool_binary,
-    restore_soho_snapshot, run_archive_queue, scan_dropped_paths, serve_map_web_blocking,
-    start_map_web_server, sweep_map_thumbs, sync_repo_to_gdrive, verify_soho_repo,
+    remove_quick_map, repair_soho_repo, repair_soho_repo_path, resolve_client_jar,
+    resolve_tool_binary, restore_soho_snapshot, run_archive_queue, scan_dropped_paths,
+    serve_map_web_blocking, start_map_web_server, sweep_map_thumbs, sync_repo_to_gdrive,
+    verify_soho_repo,
 };
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,

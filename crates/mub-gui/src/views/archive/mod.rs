@@ -12,10 +12,11 @@ use eframe::egui::{self, Color32, Margin, RichText};
 use map_view::MapViewState;
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
-    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, MapIngestSummary, RebuildScope,
-    RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport, ToolHealth, check_repo,
-    check_tool_health, index_soho_repo, install_rclone_tool, install_restic_tool, list_snapshots,
-    measure_local_repo_bytes, repair_soho_repo, scan_dropped_paths, sync_repo_to_gdrive,
+    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, MapIngestSummary, QuickMap, RebuildScope,
+    RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport, ToolHealth, add_quick_map,
+    check_repo, check_tool_health, index_soho_repo, install_rclone_tool, install_restic_tool,
+    list_snapshots, measure_local_repo_bytes, repair_soho_repo, scan_dropped_paths,
+    sync_repo_to_gdrive,
 };
 use tokio::sync::mpsc;
 
@@ -108,6 +109,8 @@ enum ArchiveBgEvent {
     },
     MapJarPicked(PathBuf),
     MapPackPicked(PathBuf),
+    QuickSourcePicked(PathBuf),
+    QuickMapAdded(Result<QuickMap, String>),
     MapIngestDay {
         day: u32,
         snapshot: String,
@@ -280,7 +283,7 @@ impl ArchiveViewState {
             form_engine: ArchiveEngine::Soho,
             form_soho_mode: SohoBackupMode::Zstd,
             form_soho_auto_index: true,
-            form_map_auto_ingest: false,
+            form_map_auto_ingest: true,
             form_name: String::new(),
             form_project_tag: String::new(),
             form_local_path: String::new(),
@@ -340,6 +343,73 @@ impl ArchiveViewState {
         self.selected_repo_id
             .as_deref()
             .and_then(|id| self.store.get(id))
+    }
+
+    /// What the Map tab shows: the selected archive repository, or the selected quick map
+    /// dressed up as one (never saved to `archives.json`).
+    fn map_target(&self, paths: &AppPaths) -> Option<ArchiveRepoConfig> {
+        if !self.map_view.quick_mode {
+            return self.active_repo().cloned();
+        }
+        let name = self.map_view.quick_selected.clone()?;
+        let mut target = ArchiveRepoConfig::new_soho(
+            name.as_str(),
+            name.as_str(),
+            None,
+            SohoBackupMode::Zstd,
+            None,
+        );
+        target.id = format!("quick:{name}");
+        target.map_store_path = Some(paths.quick_maps_dir().join(&name));
+        target.map_jar_path = self.map_view.quick_jar.clone();
+        target.map_resource_packs = self.map_view.quick_packs.clone();
+        Some(target)
+    }
+
+    fn spawn_add_quick_map(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+        source: PathBuf,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        if self.job_running {
+            actions.push(ArchiveAction::Toast(
+                ToastTone::Warn,
+                "Wait for the running job to finish first.".into(),
+            ));
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.pause_flag = None;
+        self.job_paused = false;
+        self.job_running = true;
+        self.job_done_items = 0;
+        self.job_total_items = 1;
+        self.job_progress = 0.05;
+        self.job_label = "Creating quick map...".into();
+        self.unzip_active.clear();
+        self.restic_active = Some((
+            "CLAUDIUS QUICK MAP".into(),
+            0.05,
+            source.display().to_string(),
+        ));
+        self.push_log(format!("Creating quick map from {}", source.display()));
+
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        let paths = paths.clone();
+        rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                add_quick_map(&paths, &source, None, Some(&cancel)).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Quick map task panicked: {e}")));
+            let _ = tx.send(ArchiveBgEvent::QuickMapAdded(result));
+            ctx_c.request_repaint();
+        });
     }
 
     fn active_repo_mut(&mut self) -> Option<&mut ArchiveRepoConfig> {
@@ -804,7 +874,7 @@ impl ArchiveViewState {
                         FolderPickTarget::RebuildDestFolder => self.rebuild_dest_folder = s,
                         FolderPickTarget::RebuildZipFolder => self.rebuild_zip_folder = s,
                         FolderPickTarget::MapStoreDir => {
-                            if let Some(mut repo) = self.active_repo().cloned() {
+                            if let Some(mut repo) = self.map_target(paths) {
                                 repo.map_store_path = Some(path);
                                 self.save_repo_map_config(&repo, paths);
                                 self.map_view.stop_web_server();
@@ -816,19 +886,42 @@ impl ArchiveViewState {
                     }
                 }
                 ArchiveBgEvent::MapJarPicked(path) => {
-                    if let Some(mut repo) = self.active_repo().cloned() {
+                    if let Some(mut repo) = self.map_target(paths) {
                         repo.map_jar_path = Some(path);
                         self.save_repo_map_config(&repo, paths);
                         self.map_view.clear_renderer_error();
                     }
                 }
                 ArchiveBgEvent::MapPackPicked(path) => {
-                    if let Some(mut repo) = self.active_repo().cloned()
+                    if let Some(mut repo) = self.map_target(paths)
                         && !repo.map_resource_packs.contains(&path)
                     {
                         repo.map_resource_packs.push(path);
                         self.save_repo_map_config(&repo, paths);
                         self.map_view.clear_renderer_error();
+                    }
+                }
+                ArchiveBgEvent::QuickSourcePicked(source) => {
+                    self.spawn_add_quick_map(rt, ctx, paths, source, actions);
+                }
+                ArchiveBgEvent::QuickMapAdded(result) => {
+                    self.job_running = false;
+                    self.job_paused = false;
+                    self.restic_active = None;
+                    actions.push(ArchiveAction::TaskProgress(None));
+                    match result {
+                        Ok(map) => {
+                            self.job_progress = 1.0;
+                            let msg = format!("Quick map '{}' created.", map.name);
+                            self.push_log(&msg);
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                            self.map_view.show_quick_map(paths, map.name);
+                            self.sub_tab = ArchiveSubTab::MapView;
+                        }
+                        Err(err) => {
+                            self.push_log(format!("Quick map FAILED: {err}"));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                        }
                     }
                 }
                 ArchiveBgEvent::MapIngestDay {
@@ -881,6 +974,7 @@ impl ArchiveViewState {
                             actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
                             if let Some(repo) = self.store.get(&repo_id).cloned()
                                 && self.selected_repo_id.as_deref() == Some(&repo_id)
+                                && !self.map_view.quick_mode
                             {
                                 self.map_view.on_store_updated(rt, ctx, paths, &repo);
                             }
@@ -916,7 +1010,7 @@ impl ArchiveViewState {
                             let msg = format!("Pre-rendered {drawn} layer thumbnail slab(s).");
                             self.push_log(&msg);
                             actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
-                            if let Some(repo) = self.active_repo().cloned() {
+                            if let Some(repo) = self.map_target(paths) {
                                 self.map_view.on_store_updated(rt, ctx, paths, &repo);
                             }
                         }
@@ -929,7 +1023,7 @@ impl ArchiveViewState {
                 ArchiveBgEvent::MapCacheCleared(res) => match res {
                     Ok(freed) => {
                         self.map_view.on_cache_cleared();
-                        if let Some(repo) = self.active_repo().cloned() {
+                        if let Some(repo) = self.map_target(paths) {
                             self.map_view.refresh_status(rt, ctx, paths, &repo);
                         }
                         let msg =
@@ -1080,6 +1174,11 @@ impl ArchiveViewState {
                     ArchiveProgressEvent::Log(msg) => {
                         self.push_log(msg);
                     }
+                    ArchiveProgressEvent::MapDayAdded { .. } => {
+                        if let Some(target) = self.map_target(paths) {
+                            self.map_view.on_days_added(rt, ctx, paths, &target);
+                        }
+                    }
                     ArchiveProgressEvent::Completed {
                         processed,
                         total_raw,
@@ -1115,12 +1214,8 @@ impl ArchiveViewState {
                                 repo.clone(),
                                 self.snapshot_source,
                             );
-                            if repo.engine == ArchiveEngine::Soho {
-                                if repo.map_auto_ingest {
-                                    self.map_view.on_store_updated(rt, ctx, paths, &repo);
-                                } else {
-                                    self.map_view.refresh_status(rt, ctx, paths, &repo);
-                                }
+                            if let Some(target) = self.map_target(paths) {
+                                self.map_view.on_days_added(rt, ctx, paths, &target);
                             }
                             if !cancelled && self.upload_pending_after_job && repo.has_remote() {
                                 self.upload_pending_after_job = false;
@@ -1226,8 +1321,17 @@ impl ArchiveViewState {
         self.ui_repo_header(ui, ctx, palette, rt, paths, &mut actions);
         ui.add_space(6.0);
 
-        if self.active_repo().is_none() {
+        let quick_only = self.sub_tab == ArchiveSubTab::MapView && self.map_view.quick_mode;
+        if self.active_repo().is_none() && !quick_only {
             self.ui_empty_state(ui, palette);
+            ui.add_space(6.0);
+            if theme::term_button(ui, palette, "QUICK MAPS", ButtonTone::Focus)
+                .on_hover_text("Map a world folder or .zip without an archive repository")
+                .clicked()
+            {
+                self.map_view.quick_mode = true;
+                self.sub_tab = ArchiveSubTab::MapView;
+            }
         } else {
             // Sub-tabs
             ui.horizontal(|ui| {
@@ -1461,6 +1565,7 @@ impl ArchiveViewState {
                                     self.selected_snapshot_ids.clear();
                                     self.local_repo_stats = None;
                                     self.map_view.invalidate_for_repo(Some(&repo.id));
+                                    self.map_view.quick_mode = false;
                                 }
                             }
                         });
@@ -1550,6 +1655,7 @@ impl ArchiveViewState {
                                 .on_hover_text("Open Claudius map & backup comparison view")
                                 .clicked()
                             {
+                                self.map_view.quick_mode = false;
                                 self.sub_tab = ArchiveSubTab::MapView;
                             }
                             if theme::term_button(ui, palette, "INDEX", ButtonTone::Secondary)
@@ -2012,7 +2118,7 @@ impl ArchiveViewState {
         self.form_engine = ArchiveEngine::Soho;
         self.form_soho_mode = SohoBackupMode::Zstd;
         self.form_soho_auto_index = true;
-        self.form_map_auto_ingest = false;
+        self.form_map_auto_ingest = true;
         self.form_name.clear();
         self.form_project_tag.clear();
         self.form_local_path = paths

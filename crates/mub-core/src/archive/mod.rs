@@ -17,10 +17,10 @@ pub use gdrive::{
     connect_google_drive, normalize_rclone_repo_target, strip_rclone_prefix, sync_repo_to_gdrive,
 };
 pub use map::{
-    QuickMap, add_quick_map, list_quick_maps, remove_quick_map, DayReport, DimBounds, MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer,
-    ProbeHit, StoreDay, clear_map_tile_cache, ingest_soho_to_map, inspect_map_store,
-    open_map_renderer, parse_day_spec, resolve_client_jar, serve_map_web_blocking,
-    start_map_web_server, sweep_map_thumbs,
+    DayReport, DimBounds, MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer,
+    ProbeHit, QuickMap, StoreDay, add_quick_map, clear_map_tile_cache, ingest_soho_to_map,
+    inspect_map_store, list_quick_maps, open_map_renderer, parse_day_spec, remove_quick_map,
+    resolve_client_jar, serve_map_web_blocking, start_map_web_server, sweep_map_thumbs,
 };
 pub use restic::{
     check_repo, import_existing_restic_repo, init_local_repo, list_snapshots,
@@ -675,7 +675,10 @@ mod tests {
         let empty = dir.join("empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(add_quick_map(&paths, &empty, None, None).is_err());
-        let names: Vec<_> = list_quick_maps(&paths).into_iter().map(|m| m.name).collect();
+        let names: Vec<_> = list_quick_maps(&paths)
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
         assert_eq!(names, ["Base", "Day_07", "Day_07-2"]);
         assert_eq!(fs::read_dir(paths.quick_maps_dir()).unwrap().count(), 3);
 

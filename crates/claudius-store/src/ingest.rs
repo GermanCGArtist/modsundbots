@@ -403,14 +403,7 @@ pub fn ingest_with_cancel(
         let snap = repo
             .snapshot(id)
             .with_context(|| format!("snapshot {id}"))?;
-        done(&write_day(
-            &db,
-            &mut states,
-            &mut biomes,
-            &snap,
-            day,
-            id,
-        )?);
+        done(&write_day(&db, &mut states, &mut biomes, &snap, day, id)?);
     }
     Ok(false)
 }
@@ -675,7 +668,9 @@ mod tests {
 
         let first = ingest_world_dir(&store, &world, "Day_07").unwrap().unwrap();
         assert_eq!((first.day, first.decoded_chunks, first.errors), (7, 1, 0));
-        assert!(ingest_world_dir(&store, &world, "Day_07").unwrap().is_none());
+        assert!(ingest_world_dir(&store, &world, "Day_07")
+            .unwrap()
+            .is_none());
 
         soho::init(&repo).unwrap();
         for id in ["Day_08", "Day_09"] {
@@ -696,7 +691,10 @@ mod tests {
             snapshots: Some(HashSet::from(["Day_09".to_string()])),
         };
         let mut reports = Vec::new();
-        ingest(&opts, |r| reports.push((r.day, r.unchanged_regions, r.new_sections))).unwrap();
+        ingest(&opts, |r| {
+            reports.push((r.day, r.unchanged_regions, r.new_sections))
+        })
+        .unwrap();
         // Same region file as the folder, so nothing is decoded again.
         assert_eq!(reports, [(9, 1, 0)]);
 

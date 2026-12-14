@@ -10,9 +10,10 @@ use eframe::egui::{
 };
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveRepoConfig, DimBounds, MapRenderer, MapStoreStatus, MapView,
-    MapWebServer, ProbeHit, StoreDay, VersionManager, clear_map_tile_cache, ingest_soho_to_map,
-    inspect_map_store, list_installed_client_jars, open_in_file_manager, open_map_renderer,
-    open_url_in_browser, resolve_client_jar, start_map_web_server, sweep_map_thumbs,
+    MapWebServer, ProbeHit, QuickMap, StoreDay, VersionManager, clear_map_tile_cache,
+    ingest_soho_to_map, inspect_map_store, list_installed_client_jars, list_quick_maps,
+    open_in_file_manager, open_map_renderer, open_url_in_browser, remove_quick_map,
+    resolve_client_jar, start_map_web_server, sweep_map_thumbs,
 };
 use tokio::sync::mpsc;
 
@@ -99,6 +100,7 @@ enum MapBgEvent {
         dims: Vec<DimBounds>,
     },
     TileReady {
+        epoch: u64,
         key: TileKey,
         rgba: Option<Vec<u8>>,
     },
@@ -135,6 +137,18 @@ struct LastProbe {
 }
 
 pub struct MapViewState {
+    /// Showing the Quick maps library instead of the selected repository.
+    pub(super) quick_mode: bool,
+    pub(super) quick_selected: Option<String>,
+    pub(super) quick_jar: Option<PathBuf>,
+    pub(super) quick_packs: Vec<PathBuf>,
+    quick_maps: Vec<QuickMap>,
+    quick_listed: bool,
+    quick_confirm_delete: bool,
+    open_web_when_ready: bool,
+    /// Bumped whenever the shown store changes, so late tiles of the old one are dropped.
+    epoch: u64,
+
     active_repo_id: Option<String>,
     status: Option<MapStoreStatus>,
     status_loading: bool,
@@ -210,6 +224,15 @@ impl MapViewState {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
+            quick_mode: false,
+            quick_selected: None,
+            quick_jar: None,
+            quick_packs: Vec::new(),
+            quick_maps: Vec::new(),
+            quick_listed: false,
+            quick_confirm_delete: false,
+            open_web_when_ready: false,
+            epoch: 0,
             active_repo_id: None,
             status: None,
             status_loading: false,
@@ -275,6 +298,8 @@ impl MapViewState {
             return;
         }
         self.stop_web_server();
+        self.epoch += 1;
+        self.probe_seq += 1;
         self.active_repo_id = repo_id.map(str::to_string);
         self.status = None;
         self.status_loading = false;
@@ -353,6 +378,41 @@ impl MapViewState {
             }
         }
         self.status_loading = false;
+        self.refresh_status(rt, ctx, paths, repo);
+    }
+
+    /// Select a freshly made quick map and open its web view.
+    pub(super) fn show_quick_map(&mut self, paths: &AppPaths, name: String) {
+        self.quick_mode = true;
+        self.quick_maps = list_quick_maps(paths);
+        self.quick_listed = true;
+        self.quick_selected = Some(name);
+        self.open_web_when_ready = true;
+    }
+
+    /// Days were appended to the store. Loaded tiles stay valid.
+    pub(super) fn on_days_added(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+        repo: &ArchiveRepoConfig,
+    ) {
+        if let Some(renderer) = self.renderer.clone()
+            && let Ok(days) = renderer.days()
+        {
+            let follow = self.selected_day_idx + 1 >= self.days.len();
+            let previous = self.current_day_num();
+            self.days = days;
+            let kept = previous.and_then(|p| self.days.iter().position(|d| d.day == p));
+            self.selected_day_idx = match kept {
+                Some(idx) if !follow => idx,
+                _ => self.days.len().saturating_sub(1),
+            };
+            if let Some(day) = self.current_day_num() {
+                self.spawn_load_dims(rt, ctx, &repo.id, renderer, day);
+            }
+        }
         self.refresh_status(rt, ctx, paths, repo);
     }
 
@@ -681,7 +741,10 @@ impl MapViewState {
                         }
                     }
                 }
-                MapBgEvent::TileReady { key, rgba } => {
+                MapBgEvent::TileReady { epoch, key, rgba } => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
                     self.in_flight.remove(&key);
                     let tex = rgba.and_then(|bytes| {
                         if bytes.len() != TILE_PX * TILE_PX * 4 {
@@ -831,6 +894,7 @@ impl MapViewState {
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         let level = key.level;
+        let epoch = self.epoch;
         let x = key.x;
         let y = key.y;
         rt.spawn(async move {
@@ -839,7 +903,7 @@ impl MapViewState {
                 .ok()
                 .and_then(|res| res.ok())
                 .flatten();
-            let _ = tx.send(MapBgEvent::TileReady { key, rgba });
+            let _ = tx.send(MapBgEvent::TileReady { epoch, key, rgba });
             ctx_c.request_repaint();
         });
         None
@@ -947,36 +1011,25 @@ impl ArchiveViewState {
         let rt = app.rt;
         let paths = app.paths;
 
-        let Some(mut repo) = self.active_repo().cloned() else {
-            return;
-        };
+        self.ui_map_source_row(ui, ctx, palette, rt, paths, actions);
 
-        if repo.engine != ArchiveEngine::Soho {
+        let Some(mut repo) = self.map_target(paths) else {
+            self.map_view.invalidate_for_repo(None);
             theme::term_surface(ui, palette, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("CLAUDIUS MAP VIEW REQUIRES A SOHO ARCHIVE REPOSITORY")
-                            .monospace()
-                            .size(13.0)
-                            .strong()
-                            .color(palette.warn),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Claudius reads deduplicated Minecraft chunks straight from Soho repositories without unpacking.\nCreate or import a Soho repository to generate interactive maps and day-to-day comparisons.",
-                        )
-                        .monospace()
-                        .size(11.5)
-                        .color(palette.ink_dim),
-                    );
-                });
-                ui.add_space(16.0);
+                ui.label(
+                    RichText::new(
+                        "No quick map selected. Add a world folder or .zip to make a web map of it.",
+                    )
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.ink_dim),
+                );
             });
             return;
-        }
+        };
+        // Only a Soho repository can be backfilled from its backups.
+        let can_build = !self.map_view.quick_mode && repo.engine == ArchiveEngine::Soho;
 
         self.map_view.invalidate_for_repo(Some(&repo.id));
         if let Some(jar_path) = self.map_view.drain_events(ctx, &repo.id, actions) {
@@ -1006,11 +1059,14 @@ impl ArchiveViewState {
             .as_ref()
             .map(|s| s.days.iter().map(|d| d.snapshot.clone()).collect())
             .unwrap_or_default();
-        let pending_new_count = self
-            .snapshots
-            .iter()
-            .filter(|s| !stored_snaps.contains(&s.id))
-            .count();
+        let pending_new_count = if can_build {
+            self.snapshots
+                .iter()
+                .filter(|s| !stored_snaps.contains(&s.id))
+                .count()
+        } else {
+            0
+        };
 
         let resolved_jar = resolve_client_jar(paths, repo.map_jar_path.as_deref());
 
@@ -1041,6 +1097,21 @@ impl ArchiveViewState {
                 self.map_view
                     .spawn_load_renderer(rt, ctx, &repo.id, desired_key);
             }
+        }
+
+        if self.map_view.open_web_when_ready
+            && self.map_view.web_server.is_none()
+            && let Some(renderer) = self.map_view.renderer.clone()
+        {
+            self.map_view.open_web_when_ready = false;
+            self.map_view.spawn_start_web_server(
+                rt,
+                ctx,
+                &repo.id,
+                renderer,
+                store_dir.clone(),
+                true,
+            );
         }
 
         // 1. Top Control Strip: Store Status + Build/Update + JAR + Web View
@@ -1145,19 +1216,13 @@ impl ArchiveViewState {
                         }
                     }
 
-                    // Build / Update Map Store
-                    let build_lbl = if stored_days_count == 0 {
-                        "BUILD MAP"
-                    } else if pending_new_count > 0 {
-                        "UPDATE MAP"
-                    } else {
-                        "SYNC MAP"
-                    };
-                    if theme::term_button(ui, palette, build_lbl, ButtonTone::Focus)
-                        .on_hover_text(
-                            "Incrementally ingest Soho snapshots into the Claudius block store",
-                        )
-                        .clicked()
+                    // Backfill every Soho backup into the map
+                    if can_build
+                        && theme::term_button(ui, palette, "BUILD FULL MAP", ButtonTone::Focus)
+                            .on_hover_text(
+                                "Add every Soho backup that is not on the map yet (can take long)",
+                            )
+                            .clicked()
                         && !self.job_running
                     {
                         self.spawn_map_ingest(rt, ctx, &repo, store_dir.clone(), actions);
@@ -1317,7 +1382,8 @@ impl ArchiveViewState {
                     {
                         let _ = open_in_file_manager(&store_dir);
                     }
-                    if theme::term_button(ui, palette, "STORE DIR", ButtonTone::Subtle).clicked() {
+                    if !self.map_view.quick_mode
+                        && theme::term_button(ui, palette, "STORE DIR", ButtonTone::Subtle).clicked() {
                         self.spawn_pick_folder(
                             rt,
                             ctx,
@@ -1333,12 +1399,19 @@ impl ArchiveViewState {
 
         // Empty / setup / loading / error states before showing the interactive canvas
         if stored_days_count == 0 {
+            let how = if self.map_view.quick_mode {
+                "This quick map is empty. Delete it and add the world again."
+            } else if can_build {
+                "Archive a world to start the map, or build it from the existing backups."
+            } else {
+                "Archive a world to start the map."
+            };
             theme::term_surface(ui, palette, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("NO CLAUDIUS MAP BUILT FOR THIS ARCHIVE YET")
+                        RichText::new("NO CLAUDIUS MAP HERE YET")
                             .monospace()
                             .size(13.5)
                             .strong()
@@ -1346,24 +1419,16 @@ impl ArchiveViewState {
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
-                            "Soho snapshots available: {}  |  Block store path: {}",
-                            self.snapshots.len(),
-                            store_dir.display()
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(palette.ink_dim),
+                        RichText::new(how)
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.ink_dim),
                     );
                     ui.add_space(12.0);
-                    if !self.snapshots.is_empty()
-                        && theme::term_button(
-                            ui,
-                            palette,
-                            "BUILD MAP FROM SOHO BACKUPS",
-                            ButtonTone::Cta,
-                        )
-                        .clicked()
+                    if can_build
+                        && !self.snapshots.is_empty()
+                        && theme::term_button(ui, palette, "BUILD FULL MAP", ButtonTone::Cta)
+                            .clicked()
                         && !self.job_running
                     {
                         self.spawn_map_ingest(rt, ctx, &repo, store_dir.clone(), actions);
@@ -2061,7 +2126,145 @@ impl ArchiveViewState {
         }
     }
 
+    fn ui_map_source_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        rt: &Arc<tokio::runtime::Runtime>,
+        paths: &AppPaths,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        if self.map_view.quick_mode && !self.map_view.quick_listed {
+            self.map_view.quick_maps = list_quick_maps(paths);
+            self.map_view.quick_listed = true;
+            if self.map_view.quick_selected.is_none() {
+                self.map_view.quick_selected =
+                    self.map_view.quick_maps.first().map(|m| m.name.clone());
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let quick = self.map_view.quick_mode;
+            let tone = |on: bool| {
+                if on {
+                    ButtonTone::Focus
+                } else {
+                    ButtonTone::Subtle
+                }
+            };
+            if theme::term_button(ui, palette, "ARCHIVE REPO", tone(!quick)).clicked() {
+                self.map_view.quick_mode = false;
+            }
+            if theme::term_button(ui, palette, "QUICK MAPS", tone(quick)).clicked() {
+                self.map_view.quick_mode = true;
+                self.map_view.quick_listed = false;
+            }
+            if !quick {
+                return;
+            }
+            ui.add_space(8.0);
+
+            let selected = self.map_view.quick_selected.clone();
+            egui::ComboBox::from_id_salt("claudius_quick_map")
+                .selected_text(
+                    RichText::new(selected.as_deref().unwrap_or("<none>"))
+                        .monospace()
+                        .size(11.0),
+                )
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for map in &self.map_view.quick_maps {
+                        let on = selected.as_deref() == Some(map.name.as_str());
+                        if ui.selectable_label(on, &map.name).clicked() {
+                            self.map_view.quick_selected = Some(map.name.clone());
+                            self.map_view.quick_confirm_delete = false;
+                        }
+                    }
+                });
+
+            if theme::term_button(ui, palette, "ADD WORLD FOLDER", ButtonTone::Cta).clicked() {
+                self.spawn_pick_quick_source(rt, ctx, false);
+            }
+            if theme::term_button(ui, palette, "ADD WORLD ZIP", ButtonTone::Cta).clicked() {
+                self.spawn_pick_quick_source(rt, ctx, true);
+            }
+
+            let Some(name) = self.map_view.quick_selected.clone() else {
+                return;
+            };
+            let confirm = self.map_view.quick_confirm_delete;
+            let label = if confirm {
+                "CONFIRM DELETE MAP"
+            } else {
+                "DELETE MAP"
+            };
+            if theme::term_button(ui, palette, label, ButtonTone::Danger)
+                .on_hover_text("Deletes only the map. The world it was made from is not touched.")
+                .clicked()
+                && !self.job_running
+            {
+                if !confirm {
+                    self.map_view.quick_confirm_delete = true;
+                    return;
+                }
+                self.map_view.quick_confirm_delete = false;
+                // Close the store's files before deleting them.
+                self.map_view.invalidate_for_repo(None);
+                match remove_quick_map(paths, &name) {
+                    Ok(()) => {
+                        self.map_view.quick_selected = None;
+                        actions.push(ArchiveAction::Toast(
+                            ToastTone::Warn,
+                            format!("Deleted quick map '{name}'"),
+                        ));
+                    }
+                    Err(e) => {
+                        actions.push(ArchiveAction::Toast(ToastTone::Danger, e.to_string()));
+                    }
+                }
+                self.map_view.quick_listed = false;
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    fn spawn_pick_quick_source(
+        &self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        zip: bool,
+    ) {
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let picked = tokio::task::spawn_blocking(move || {
+                let dialog = rfd::FileDialog::new();
+                if zip {
+                    dialog
+                        .set_title("Select a world .zip")
+                        .add_filter("World zip", &["zip"])
+                        .pick_file()
+                } else {
+                    dialog.set_title("Select a world folder").pick_folder()
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(path) = picked {
+                let _ = tx.send(ArchiveBgEvent::QuickSourcePicked(path));
+                ctx_c.request_repaint();
+            }
+        });
+    }
+
     pub(super) fn save_repo_map_config(&mut self, updated: &ArchiveRepoConfig, paths: &AppPaths) {
+        if updated.id.starts_with("quick:") {
+            self.map_view.quick_jar = updated.map_jar_path.clone();
+            self.map_view.quick_packs = updated.map_resource_packs.clone();
+            return;
+        }
         self.store.upsert(updated.clone());
         let _ = self.store.save(&paths.archives_file());
     }

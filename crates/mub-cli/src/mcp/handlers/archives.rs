@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use mub_core::{
-    SohoBackupMode, backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map,
-    init_local_soho_repo, inspect_map_store, list_soho_stats, parse_day_spec,
+    SohoBackupMode, add_quick_map, backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map,
+    init_local_soho_repo, inspect_map_store, list_quick_maps, list_soho_stats, parse_day_spec,
     repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,
 };
 use serde_json::{Value, json};
@@ -173,4 +173,21 @@ pub async fn soho_map_status(state: &McpState, args: Value) -> Result<Value> {
     let (_, store_dir) = resolve_repo_and_store(state, repo_arg, store_arg)?;
     let status = tokio::task::spawn_blocking(move || inspect_map_store(&store_dir)).await?;
     Ok(serde_json::to_value(status)?)
+}
+
+pub async fn map_add_world(state: &McpState, args: Value) -> Result<Value> {
+    let source = PathBuf::from(req_str(&args, "source")?);
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let paths = state.paths.clone();
+    let map =
+        tokio::task::spawn_blocking(move || add_quick_map(&paths, &source, name.as_deref(), None))
+            .await??;
+    Ok(serde_json::to_value(map)?)
+}
+
+pub async fn map_list_quick(state: &McpState) -> Result<Value> {
+    Ok(json!({ "maps": list_quick_maps(&state.paths) }))
 }

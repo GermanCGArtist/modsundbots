@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Subcommand;
 use mub_core::{
-    backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map, init_local_soho_repo,
-    list_soho_stats, open_url_in_browser, parse_day_spec, repair_soho_repo_path,
+    AppPaths, add_quick_map, backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map,
+    init_local_soho_repo, list_installed_client_jars, list_quick_maps, list_soho_stats,
+    open_url_in_browser, parse_day_spec, remove_quick_map, repair_soho_repo_path,
     restore_soho_snapshot, serve_map_web_blocking, sweep_map_thumbs, verify_soho_repo,
 };
 
@@ -61,6 +62,23 @@ pub enum ArchiveAction {
         #[arg(long)]
         days: Option<String>,
     },
+    /// Make a web map of one world folder or .zip in the Quick maps library
+    MapAdd {
+        source: PathBuf,
+        /// Name of the map (defaults to the folder or file name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Serve the new map and open it in your default browser
+        #[arg(long)]
+        open: bool,
+        /// Minecraft client .jar for block colors (defaults to the newest installed one)
+        #[arg(long)]
+        jar: Option<PathBuf>,
+    },
+    /// List the maps in the Quick maps library
+    MapList,
+    /// Delete a map from the Quick maps library
+    MapRemove { name: String },
     /// Start the interactive Claudius web map viewer for a block store
     MapView {
         store: PathBuf,
@@ -152,6 +170,44 @@ pub fn handle_archive(action: ArchiveAction) -> Result<()> {
                 "Checked {} generation(s), repaired {} generation(s)",
                 report.generations_checked, report.repaired_generations
             );
+        }
+        ArchiveAction::MapAdd {
+            source,
+            name,
+            open,
+            jar,
+        } => {
+            let paths = AppPaths::default_root()?;
+            let map = add_quick_map(&paths, &source, name.as_deref(), None)?;
+            println!(
+                "Created quick map '{}' in {}",
+                map.name,
+                map.store_dir.display()
+            );
+            if open {
+                let jar = jar
+                    .or_else(|| {
+                        list_installed_client_jars(&paths)
+                            .into_iter()
+                            .next()
+                            .map(|(_, path)| path)
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("No Minecraft client .jar installed; pass --jar")
+                    })?;
+                serve_map_web_blocking(map.store_dir, &jar, &[], 8123, 10, |url| {
+                    let _ = open_url_in_browser(url);
+                })?;
+            }
+        }
+        ArchiveAction::MapList => {
+            for map in list_quick_maps(&AppPaths::default_root()?) {
+                println!("{}\t{}", map.name, map.store_dir.display());
+            }
+        }
+        ArchiveAction::MapRemove { name } => {
+            remove_quick_map(&AppPaths::default_root()?, &name)?;
+            println!("Deleted quick map '{name}'");
         }
         ArchiveAction::MapIngest { repo, store, days } => {
             let store_dir = store.unwrap_or_else(|| {

@@ -82,8 +82,7 @@ impl WorldDir {
         let mut files = Vec::new();
         let mut todo = vec![(root.to_path_buf(), String::new())];
         while let Some((dir, prefix)) = todo.pop() {
-            let entries =
-                fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?;
+            let entries = fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?;
             for entry in entries {
                 let entry = entry?;
                 let kind = entry.file_type()?;

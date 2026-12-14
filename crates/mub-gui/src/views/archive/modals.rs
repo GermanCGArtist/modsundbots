@@ -158,12 +158,13 @@ impl ArchiveViewState {
                         &mut self.form_soho_auto_index,
                         "Auto-build restore index after backups (faster restores)",
                     );
-                    ui.checkbox(
-                        &mut self.form_map_auto_ingest,
-                        "Auto-update Claudius map store after backups",
-                    );
                     true
                 };
+
+                ui.checkbox(
+                    &mut self.form_map_auto_ingest,
+                    "Add each archived world to the Claudius web map",
+                );
 
                 ui.label(
                     RichText::new("GOOGLE DRIVE RCLONE REMOTE (optional)")
@@ -317,13 +318,15 @@ impl ArchiveViewState {
                                 c.map_auto_ingest = self.form_map_auto_ingest;
                                 c
                             } else {
-                                ArchiveRepoConfig::new(
+                                let mut c = ArchiveRepoConfig::new(
                                     name,
                                     tag,
                                     local_opt.clone(),
                                     pass.clone(),
                                     remote_opt,
-                                )
+                                );
+                                c.map_auto_ingest = self.form_map_auto_ingest;
+                                c
                             };
                             cfg.staging_dir = {
                                 let t = self.form_staging_dir.trim().trim_matches('"');
