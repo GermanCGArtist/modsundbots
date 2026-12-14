@@ -116,7 +116,7 @@ Toggle **FLEET MAP** on **06 WALL** to inspect all bots sharing coordinates on a
 A top-down web map of your worlds, served on `127.0.0.1` only.
 
 - **While archiving:** every world is added to the repository's map right after it is backed up (Soho and Restic). An open web page picks up new days by itself. Untick *Add each archived world to the Claudius web map* in the repository settings to turn this off.
-- **Older Soho backups:** `08 ARCHIVES` → `03 MAP VIEW` → **BUILD FULL MAP**. Old Restic snapshots are not backfilled.
+- **Older Soho backups:** `08 ARCHIVES` → `03 MAP VIEW` → **BUILD FULL MAP**. It shows the days done, the time left and the regions being read, and each finished day appears on the map. **PAUSE** frees the repository for backups; after **STOP**, or closing the app, **CONTINUE BUILD** picks up where it was. Old Restic snapshots are not backfilled.
 - **Just looking:** **QUICK MAPS** in the same tab maps a single world folder or `.zip` without archiving it, or use `mub archive map-add <world|zip> --open` (also `map-list`, `map-remove`; MCP `map_add_world`, `map_list_quick`).
 
 Block colours come from an installed Minecraft client `.jar`. In a multi-zip item, only the main world is mapped automatically.

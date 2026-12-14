@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use claudius_assets::BlockPalette;
-use claudius_store::{IngestOptions, StoreSource, ingest_with_cancel, ingest_world_dir};
+use claudius_store::{
+    Control, IngestOptions, StoreSource, ingest_with_cancel, ingest_with_progress, ingest_world_dir,
+};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use claudius_store::{DayReport, StoreDay};
+pub use claudius_store::{DayReport, IngestProgress, MapCell, StoreDay};
 pub use claudius_view::{
     DimBounds, ProbeHit, Renderer as MapRenderer, View as MapView, WebViewServer as MapWebServer,
 };
@@ -128,6 +130,23 @@ pub fn ingest_soho_to_map(
     cancel: Option<&AtomicBool>,
     mut on_day: impl FnMut(&DayReport),
 ) -> Result<MapIngestSummary> {
+    ingest_soho_to_map_with_progress(soho_repo, store_dir, days, cancel, None, |p| {
+        if let IngestProgress::Day(report) = p {
+            on_day(&report);
+        }
+    })
+}
+
+/// Like [`ingest_soho_to_map`], reporting every step. Setting `pause` holds the run and
+/// releases the repository until it is cleared.
+pub fn ingest_soho_to_map_with_progress(
+    soho_repo: &Path,
+    store_dir: &Path,
+    days: Option<HashSet<u32>>,
+    cancel: Option<&AtomicBool>,
+    pause: Option<&AtomicBool>,
+    mut on: impl FnMut(IngestProgress),
+) -> Result<MapIngestSummary> {
     let opts = IngestOptions {
         soho: soho_repo.to_path_buf(),
         store: store_dir.to_path_buf(),
@@ -135,16 +154,18 @@ pub fn ingest_soho_to_map(
         snapshots: None,
     };
     let mut summary = MapIngestSummary::default();
-    let cancelled = ingest_with_cancel(&opts, cancel, |report| {
-        summary.days_added += 1;
-        summary.new_sections = summary
-            .new_sections
-            .saturating_add(u64::from(report.new_sections));
-        summary.new_section_bytes = summary
-            .new_section_bytes
-            .saturating_add(report.new_section_bytes);
-        summary.errors = summary.errors.saturating_add(u64::from(report.errors));
-        on_day(report);
+    let cancelled = ingest_with_progress(&opts, Control { cancel, pause }, |p| {
+        if let IngestProgress::Day(report) = &p {
+            summary.days_added += 1;
+            summary.new_sections = summary
+                .new_sections
+                .saturating_add(u64::from(report.new_sections));
+            summary.new_section_bytes = summary
+                .new_section_bytes
+                .saturating_add(report.new_section_bytes);
+            summary.errors = summary.errors.saturating_add(u64::from(report.errors));
+        }
+        on(p);
     })
     .map_err(|e| MubError::Archive(format!("Claudius map ingest failed: {e:#}")))?;
 

@@ -18,10 +18,11 @@ pub use gdrive::{
     connect_google_drive, normalize_rclone_repo_target, strip_rclone_prefix, sync_repo_to_gdrive,
 };
 pub use map::{
-    DayReport, DimBounds, MapIngestSummary, MapRenderer, MapStoreStatus, MapView, MapWebServer,
-    ProbeHit, QuickMap, StoreDay, add_quick_map, clear_map_tile_cache, ingest_soho_to_map,
-    inspect_map_store, list_quick_maps, open_map_renderer, parse_day_spec, remove_quick_map,
-    resolve_client_jar, serve_map_web_blocking, start_map_web_server, sweep_map_thumbs,
+    DayReport, DimBounds, IngestProgress, MapCell, MapIngestSummary, MapRenderer, MapStoreStatus,
+    MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, add_quick_map, clear_map_tile_cache,
+    ingest_soho_to_map, ingest_soho_to_map_with_progress, inspect_map_store, list_quick_maps,
+    open_map_renderer, parse_day_spec, remove_quick_map, resolve_client_jar,
+    serve_map_web_blocking, start_map_web_server, sweep_map_thumbs,
 };
 pub use restic::{
     check_repo, import_existing_restic_repo, init_local_repo, list_snapshots,

@@ -1,4 +1,5 @@
 pub mod import_dedup;
+mod map_build;
 pub mod map_view;
 pub mod modals;
 pub mod sftp;
@@ -8,16 +9,17 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText};
 use map_view::MapViewState;
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
-    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, MapIngestSummary, QuickMap, RebuildScope,
-    RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport, ToolHealth, add_quick_map,
-    check_repo, check_tool_health, index_soho_repo, install_rclone_tool, install_restic_tool,
-    list_snapshots, measure_local_repo_bytes, repair_soho_repo, scan_dropped_paths,
-    sync_repo_to_gdrive,
+    ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, IngestProgress, MapIngestSummary,
+    QuickMap, RebuildScope, RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport,
+    ToolHealth, add_quick_map, check_repo, check_tool_health, index_soho_repo, install_rclone_tool,
+    install_restic_tool, list_snapshots, measure_local_repo_bytes, repair_soho_repo,
+    scan_dropped_paths, sync_repo_to_gdrive,
 };
 use tokio::sync::mpsc;
 
@@ -114,12 +116,7 @@ enum ArchiveBgEvent {
     MapPackPicked(PathBuf),
     QuickSourcePicked(PathBuf),
     QuickMapAdded(Result<QuickMap, String>),
-    MapIngestDay {
-        day: u32,
-        snapshot: String,
-        new_sections: u32,
-        seconds: f64,
-    },
+    MapIngestProgress(IngestProgress),
     MapIngestFinished {
         repo_id: String,
         result: Result<MapIngestSummary, String>,
@@ -190,6 +187,8 @@ pub struct ArchiveViewState {
     pub job_logs: VecDeque<String>,
     pause_flag: Option<Arc<AtomicBool>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    /// The "Build full map" run in progress, if any.
+    map_build: Option<map_build::MapBuild>,
 
     // Snapshots & Rebuild state
     pub snap_search: String,
@@ -290,6 +289,7 @@ impl ArchiveViewState {
             job_logs: VecDeque::with_capacity(500),
             pause_flag: None,
             cancel_flag: None,
+            map_build: None,
             snap_search: String::new(),
             selected_snapshot_ids: HashSet::new(),
             range_input: String::new(),
@@ -950,42 +950,74 @@ impl ArchiveViewState {
                         }
                     }
                 }
-                ArchiveBgEvent::MapIngestDay {
-                    day,
-                    snapshot,
-                    new_sections,
-                    seconds,
-                } => {
-                    self.job_done_items = self.job_done_items.saturating_add(1);
-                    let total = self.job_total_items.max(self.job_done_items).max(1);
-                    self.job_progress =
-                        (self.job_done_items as f32 / total as f32).clamp(0.05, 0.99);
-                    self.restic_active = Some((
-                        format!("CLAUDIUS {snapshot}"),
-                        self.job_progress,
-                        format!("day={day}, +{new_sections} sections ({seconds:.2}s)"),
-                    ));
-                    self.push_log(format!(
-                        "[claudius] day={day} ({snapshot}) +{new_sections} sections in {seconds:.2}s"
-                    ));
+                ArchiveBgEvent::MapIngestProgress(progress) => {
+                    let Some(build) = self.map_build.as_mut() else {
+                        continue;
+                    };
+                    let now = Instant::now();
+                    build.apply(&progress, now);
+                    // Show finished days on the map while the rest is still being built.
+                    let due = match progress {
+                        IngestProgress::Paused => true,
+                        IngestProgress::Day(_) => build
+                            .view_refreshed
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3)),
+                        _ => false,
+                    };
+                    if due {
+                        build.view_refreshed = Some(now);
+                    }
+                    let repo_id = build.repo_id.clone();
+                    self.job_progress = build.fraction();
+                    (self.job_done_items, self.job_total_items) = build.days_on_map();
+                    let status = build.overall_text(now, self.job_paused);
+                    if let IngestProgress::Day(report) = &progress {
+                        let what = if report.decoded_chunks == 0 {
+                            "unchanged".to_string()
+                        } else {
+                            format!(
+                                "+{} sections in {:.2}s",
+                                report.new_sections, report.seconds
+                            )
+                        };
+                        self.push_log(format!(
+                            "[claudius] day={} ({}) {what}",
+                            report.day, report.snapshot
+                        ));
+                    }
                     actions.push(ArchiveAction::TaskProgress(Some((
                         self.job_progress,
-                        format!("Map ingest: {snapshot}"),
+                        format!("Map build: {status}"),
                     ))));
+                    if due
+                        && !self.map_view.quick_mode
+                        && self.selected_repo_id.as_deref() == Some(repo_id.as_str())
+                        && let Some(repo) = self.store.get(&repo_id).cloned()
+                    {
+                        self.map_view.on_days_added(rt, ctx, paths, &repo);
+                    }
                 }
                 ArchiveBgEvent::MapIngestFinished { repo_id, result } => {
                     self.job_running = false;
                     self.job_paused = false;
                     self.restic_active = None;
                     self.unzip_active.clear();
+                    let planned_total = self.map_build.take().map(|b| b.days_on_map().1);
+                    self.pause_flag = None;
+                    self.cancel_flag = None;
+                    // The snapshot list could not be read while the build held the repository.
+                    self.loaded_repo_key = None;
                     actions.push(ArchiveAction::TaskProgress(None));
                     match result {
                         Ok(summary) => {
                             self.job_progress = 1.0;
                             let msg = if summary.cancelled {
+                                let of = planned_total
+                                    .filter(|&t| t > 0)
+                                    .map_or_else(String::new, |t| format!(" of {t}"));
                                 format!(
-                                    "Claudius map ingest paused after +{} day(s) ({} total in store).",
-                                    summary.days_added, summary.total_days
+                                    "Map build stopped: {}{of} day(s) are on the map. CONTINUE BUILD picks up from here.",
+                                    summary.total_days
                                 )
                             } else {
                                 format!(
@@ -2001,11 +2033,15 @@ impl ArchiveViewState {
                         |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&self.job_label)
-                                        .monospace()
-                                        .size(12.0)
-                                        .strong()
-                                        .color(palette.ink),
+                                    RichText::new(
+                                        self.map_build
+                                            .as_ref()
+                                            .map_or_else(|| self.job_label.clone(), |b| b.title()),
+                                    )
+                                    .monospace()
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.ink),
                                 )
                                 .truncate(),
                             );
@@ -2047,7 +2083,9 @@ impl ArchiveViewState {
 
                 ui.add_space(6.0);
                 let overall_pct = (self.job_progress * 100.0).round() as u32;
-                let overall_stat = if self.job_total_items > 0 {
+                let overall_stat = if let Some(build) = &self.map_build {
+                    build.overall_text(Instant::now(), self.job_paused)
+                } else if self.job_total_items > 0 {
                     format!(
                         "{}/{} items · {overall_pct}%",
                         self.job_done_items, self.job_total_items
@@ -2079,6 +2117,17 @@ impl ArchiveViewState {
                         pct,
                         palette.mr,
                     );
+                }
+
+                if let Some(build) = &self.map_build {
+                    if let Some((label, pct, detail)) = build.day_bar() {
+                        ui.add_space(5.0);
+                        Self::render_labeled_bar(ui, palette, &label, &detail, pct, palette.mr);
+                    }
+                    ui.add_space(6.0);
+                    build.draw_regions(ui, palette);
+                    // Keeps the time left current between steps.
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
                 }
 
                 for (day, (pct, detail)) in &self.unzip_active {

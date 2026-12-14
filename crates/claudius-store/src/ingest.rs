@@ -13,7 +13,8 @@ use soho::Repo;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 pub struct IngestOptions {
     pub soho: PathBuf,
@@ -25,7 +26,7 @@ pub struct IngestOptions {
 }
 
 /// What one day added.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DayReport {
     pub day: u32,
     pub snapshot: String,
@@ -38,6 +39,73 @@ pub struct DayReport {
     pub errors: u32,
     pub first_error: Option<String>,
     pub seconds: f64,
+}
+
+/// Flags another thread sets to stop or hold an ingest. Both take effect after the batch of
+/// regions being read; what was decoded is kept.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Control<'a> {
+    pub cancel: Option<&'a AtomicBool>,
+    pub pause: Option<&'a AtomicBool>,
+}
+
+impl Control<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    fn paused(&self) -> bool {
+        self.pause.is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    fn interrupted(&self) -> bool {
+        self.cancelled() || self.paused()
+    }
+}
+
+/// One region of one dimension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MapCell {
+    pub dim: String,
+    pub x: i32,
+    pub z: i32,
+}
+
+/// What an ingest is doing.
+#[derive(Debug, Clone)]
+pub enum IngestProgress {
+    /// Measuring the work ahead.
+    Planning {
+        checked: usize,
+        total: usize,
+    },
+    /// `mapped` days are already in the store; `days` are to be added, which takes
+    /// reading `regions` region files.
+    Planned {
+        mapped: usize,
+        days: usize,
+        regions: u64,
+    },
+    DayStart {
+        day: u32,
+        snapshot: String,
+        unchanged: Vec<MapCell>,
+        changed: Vec<MapCell>,
+    },
+    /// Changed regions of the current day that are now read.
+    Regions(Vec<MapCell>),
+    Day(DayReport),
+    /// Held; the Soho repository is free meanwhile.
+    Paused,
+    Resumed,
+}
+
+/// How a pass over the repository ended.
+#[derive(PartialEq, Eq)]
+enum Pass {
+    Done,
+    Cancelled,
+    Paused,
 }
 
 impl IngestOptions {
@@ -213,8 +281,22 @@ impl Writer<'_> {
     }
 }
 
-/// Regions read together: enough to keep all cores busy, few enough to bound memory.
-const BATCH: usize = 32;
+/// Regions read together: enough to keep all cores busy, few enough that progress, pause and
+/// stop respond within seconds.
+const BATCH: usize = 8;
+
+/// Threads of the ingest's own. Map tiles are drawn on rayon's global pool, and a build
+/// queued behind them there crawls while its map is being watched.
+fn pool() -> Result<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("claudius-ingest-{i}"))
+        .build()?;
+    Ok(POOL.get_or_init(|| pool))
+}
 
 fn region_batch<S: DaySource>(
     w: &mut Writer,
@@ -222,10 +304,13 @@ fn region_batch<S: DaySource>(
     dim: &str,
     files: &[&RegionFile],
 ) -> Result<()> {
-    let refs: Vec<_> = files
-        .par_iter()
-        .map(|f| snap.region_chunks(&f.path))
-        .collect();
+    let pool = pool()?;
+    let refs: Vec<_> = pool.install(|| {
+        files
+            .par_iter()
+            .map(|f| snap.region_chunks(&f.path))
+            .collect()
+    });
 
     // Split into chunks that are known, and chunks to decode.
     let mut columns: Vec<[u32; 1024]> = vec![[0; 1024]; files.len()];
@@ -249,14 +334,15 @@ fn region_batch<S: DaySource>(
     }
 
     for part in todo.chunks(4096) {
-        let decoded: Vec<Result<Option<Vec<RawSection>>>> = part
-            .par_iter()
-            .map(|(i, c)| {
-                let nbt = snap.chunk_nbt(&files[*i].path, c)?;
-                let chunk = parse_chunk(&nbt)?;
-                Ok(chunk.is_full().then(|| codec::reduce(&chunk)))
-            })
-            .collect();
+        let decoded: Vec<Result<Option<Vec<RawSection>>>> = pool.install(|| {
+            part.par_iter()
+                .map(|(i, c)| {
+                    let nbt = snap.chunk_nbt(&files[*i].path, c)?;
+                    let chunk = parse_chunk(&nbt)?;
+                    Ok(chunk.is_full().then(|| codec::reduce(&chunk)))
+                })
+                .collect()
+        });
         for ((i, c), d) in part.iter().zip(decoded) {
             let col = match d {
                 Ok(Some(sections)) => w.column(&sections)?,
@@ -292,13 +378,30 @@ fn region_batch<S: DaySource>(
     Ok(())
 }
 
-fn ingest_day<S: DaySource>(w: &mut Writer, snap: &S) -> Result<()> {
+fn cell(dim: &str, pos: RegionPos) -> MapCell {
+    MapCell {
+        dim: dim.to_string(),
+        x: pos.x,
+        z: pos.z,
+    }
+}
+
+/// Returns `false` if interrupted before every region was read.
+fn ingest_day<S: DaySource>(
+    w: &mut Writer,
+    snap: &S,
+    control: Control,
+    on: &mut dyn FnMut(IngestProgress),
+) -> Result<bool> {
+    let mut unchanged = Vec::new();
+    let mut todo = Vec::new();
     for (dim, files) in region_files(snap) {
         let mut changed = Vec::new();
-        for f in &files {
+        for f in files {
             match w.memo("SELECT region FROM file_memo WHERE digest = ?1", &f.digest)? {
                 Some(region) => {
                     w.report.unchanged_regions += 1;
+                    unchanged.push(cell(&dim, f.pos));
                     if region != 0 {
                         w.add_region(&dim, f.pos, region)?;
                     }
@@ -306,30 +409,91 @@ fn ingest_day<S: DaySource>(w: &mut Writer, snap: &S) -> Result<()> {
                 None => changed.push(f),
             }
         }
+        todo.push((dim, changed));
+    }
+    on(IngestProgress::DayStart {
+        day: w.report.day,
+        snapshot: w.report.snapshot.clone(),
+        unchanged,
+        changed: todo
+            .iter()
+            .flat_map(|(dim, files)| files.iter().map(|f| cell(dim, f.pos)))
+            .collect(),
+    });
+
+    for (dim, changed) in &todo {
+        let changed: Vec<&RegionFile> = changed.iter().collect();
         for batch in changed.chunks(BATCH) {
-            region_batch(w, snap, &dim, batch)?;
+            if control.interrupted() {
+                return Ok(false);
+            }
+            region_batch(w, snap, dim, batch)?;
+            // Keep what is decoded: an interrupted day does not start over.
+            w.db.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
+            on(IngestProgress::Regions(
+                batch.iter().map(|f| cell(dim, f.pos)).collect(),
+            ));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Ingest the selected snapshots that are not in the store yet, oldest day first. Each day is
-/// one transaction, so an interrupted run continues where it stopped.
+/// Ingest the selected snapshots that are not in the store yet, oldest day first. An
+/// interrupted run continues where it stopped.
 pub fn ingest(o: &IngestOptions, done: impl FnMut(&DayReport)) -> Result<()> {
     ingest_with_cancel(o, None, done)?;
     Ok(())
 }
 
-/// Like [`ingest`], but checks `cancel` before each day transaction and returns `true` if
-/// cancelled before all snapshots finished.
+/// Like [`ingest`], but stops soon after `cancel` is set and returns `true` if it did.
 pub fn ingest_with_cancel(
     o: &IngestOptions,
     cancel: Option<&AtomicBool>,
     mut done: impl FnMut(&DayReport),
 ) -> Result<bool> {
-    let db = open_db(&o.store, true)?;
-    let repo = Repo::open(&o.soho)?;
+    let control = Control {
+        cancel,
+        pause: None,
+    };
+    ingest_with_progress(o, control, |p| {
+        if let IngestProgress::Day(report) = p {
+            done(&report);
+        }
+    })
+}
 
+/// Like [`ingest`], reporting every step and obeying `control`. Returns `true` if cancelled.
+pub fn ingest_with_progress(
+    o: &IngestOptions,
+    control: Control,
+    mut on: impl FnMut(IngestProgress),
+) -> Result<bool> {
+    let db = open_db(&o.store, true)?;
+    let mut planned = false;
+    loop {
+        match ingest_pass(&db, o, control, &mut planned, &mut on)? {
+            Pass::Done => return Ok(false),
+            Pass::Cancelled => return Ok(true),
+            Pass::Paused => {
+                on(IngestProgress::Paused);
+                while control.paused() && !control.cancelled() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if control.cancelled() {
+                    return Ok(true);
+                }
+                on(IngestProgress::Resumed);
+            }
+        }
+    }
+}
+
+/// The snapshots that are selected and not in the store, with the day each one becomes.
+fn pending_days<'a>(
+    db: &Connection,
+    repo: &'a Repo,
+    o: &IngestOptions,
+) -> Result<(usize, BTreeMap<u32, &'a str>)> {
     let mut existing_snapshots: HashSet<String> = HashSet::new();
     let mut used_days: HashSet<u32> = HashSet::new();
     {
@@ -341,7 +505,7 @@ pub fn ingest_with_cancel(
             existing_snapshots.insert(snap_name);
         }
     }
-
+    let mapped = used_days.len();
     let mut candidates: Vec<&str> = repo
         .ids()
         .filter(|id| !existing_snapshots.contains(*id))
@@ -388,11 +552,78 @@ pub fn ingest_with_cancel(
         }
     }
 
-    let mut states = Dictionary::load(&db, STATES.0, STATES.1)?;
-    let mut biomes = Dictionary::load(&db, BIOMES.0, BIOMES.1)?;
+    Ok((mapped, days))
+}
+
+/// Region files the pending days will have to read. `None` if interrupted.
+fn measure(
+    db: &Connection,
+    repo: &Repo,
+    days: &BTreeMap<u32, &str>,
+    control: Control,
+    on: &mut dyn FnMut(IngestProgress),
+) -> Result<Option<u64>> {
+    let mut known = db.prepare("SELECT 1 FROM file_memo WHERE digest = ?1")?;
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut regions = 0u64;
+    for (checked, id) in days.values().enumerate() {
+        if control.interrupted() {
+            return Ok(None);
+        }
+        on(IngestProgress::Planning {
+            checked,
+            total: days.len(),
+        });
+        let snap = repo
+            .snapshot(id)
+            .with_context(|| format!("snapshot {id}"))?;
+        let mut new = Vec::new();
+        for f in region_files(&snap).into_values().flatten() {
+            if !seen.contains(&f.digest) && !known.exists([f.digest.as_slice()])? {
+                regions += 1;
+                new.push(f.digest);
+            }
+        }
+        seen.extend(new);
+    }
+    Ok(Some(regions))
+}
+
+/// Work through the pending days until done or interrupted. The repository is open, and so
+/// locked, only for the duration of one pass.
+fn ingest_pass(
+    db: &Connection,
+    o: &IngestOptions,
+    control: Control,
+    planned: &mut bool,
+    on: &mut dyn FnMut(IngestProgress),
+) -> Result<Pass> {
+    let interrupted = || match control.cancelled() {
+        true => Pass::Cancelled,
+        false => Pass::Paused,
+    };
+    if control.interrupted() {
+        return Ok(interrupted());
+    }
+    let repo = Repo::open(&o.soho)?;
+    let (mapped, days) = pending_days(db, &repo, o)?;
+    if !*planned {
+        let Some(regions) = measure(db, &repo, &days, control, on)? else {
+            return Ok(interrupted());
+        };
+        *planned = true;
+        on(IngestProgress::Planned {
+            mapped,
+            days: days.len(),
+            regions,
+        });
+    }
+
+    let mut states = Dictionary::load(db, STATES.0, STATES.1)?;
+    let mut biomes = Dictionary::load(db, BIOMES.0, BIOMES.1)?;
     for (day, id) in days {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Ok(true);
+        if control.interrupted() {
+            return Ok(interrupted());
         }
         let present: Option<u32> = db
             .query_row("SELECT day FROM days WHERE day = ?1", [day], |r| r.get(0))
@@ -403,12 +634,17 @@ pub fn ingest_with_cancel(
         let snap = repo
             .snapshot(id)
             .with_context(|| format!("snapshot {id}"))?;
-        done(&write_day(&db, &mut states, &mut biomes, &snap, day, id)?);
+        match write_day(db, &mut states, &mut biomes, &snap, day, id, control, on)? {
+            Some(report) => on(IngestProgress::Day(report)),
+            None => return Ok(interrupted()),
+        }
     }
-    Ok(false)
+    Ok(Pass::Done)
 }
 
-/// Add one day to the store, in one transaction.
+/// Add one day to the store. The day is listed only once every region is in; `None` if
+/// interrupted before that, with the decoded regions kept for the next attempt.
+#[allow(clippy::too_many_arguments)]
 fn write_day<S: DaySource>(
     db: &Connection,
     states: &mut Dictionary,
@@ -416,11 +652,13 @@ fn write_day<S: DaySource>(
     source: &S,
     day: u32,
     name: &str,
-) -> Result<DayReport> {
+    control: Control,
+    on: &mut dyn FnMut(IngestProgress),
+) -> Result<Option<DayReport>> {
     let start = Instant::now();
-    let tx = db.unchecked_transaction()?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
     let mut w = Writer {
-        db: &tx,
+        db,
         states,
         biomes,
         report: DayReport {
@@ -429,15 +667,29 @@ fn write_day<S: DaySource>(
             ..DayReport::default()
         },
     };
-    ingest_day(&mut w, source).with_context(|| format!("day {day}"))?;
+    let result = (|| -> Result<bool> {
+        // Rows of an earlier, interrupted attempt at this day number.
+        db.execute("DELETE FROM day_regions WHERE day = ?1", [day])?;
+        let complete = ingest_day(&mut w, source, control, on)?;
+        if complete {
+            db.execute(
+                "INSERT INTO days(day, snapshot, errors) VALUES(?1, ?2, ?3)",
+                params![day, name, w.report.errors],
+            )?;
+        }
+        db.execute_batch("COMMIT")?;
+        Ok(complete)
+    })();
+    let complete = match result {
+        Ok(complete) => complete,
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e.context(format!("day {day}")));
+        }
+    };
     let mut report = w.report;
-    tx.execute(
-        "INSERT INTO days(day, snapshot, errors) VALUES(?1, ?2, ?3)",
-        params![day, name, report.errors],
-    )?;
-    tx.commit()?;
     report.seconds = start.elapsed().as_secs_f64();
-    Ok(report)
+    Ok(complete.then_some(report))
 }
 
 const STATES: (&str, &str) = (
@@ -485,7 +737,16 @@ pub fn ingest_world_dir(store: &Path, world: &Path, name: &str) -> Result<Option
 
     let mut states = Dictionary::load(&db, STATES.0, STATES.1)?;
     let mut biomes = Dictionary::load(&db, BIOMES.0, BIOMES.1)?;
-    write_day(&db, &mut states, &mut biomes, &source, day, name).map(Some)
+    write_day(
+        &db,
+        &mut states,
+        &mut biomes,
+        &source,
+        day,
+        name,
+        Control::default(),
+        &mut |_| {},
+    )
 }
 
 #[cfg(test)]
@@ -703,6 +964,96 @@ mod tests {
         assert_eq!(again.day, 10);
 
         assert!(ingest_world_dir(&store, &dir.join("nothing"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_mid_day_keeps_the_decoded_regions() {
+        let dir = std::env::temp_dir().join(format!("claudius-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("soho");
+        let world = dir.join("world");
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::write(world.join("level.dat"), b"test").unwrap();
+        // Two and a bit batches, every region different.
+        let total = BATCH * 2 + 6;
+        for i in 0..total {
+            std::fs::write(
+                world.join(format!("region/r.{i}.0.mca")),
+                minimal_region_bytes(&format!("test:block_{i}")),
+            )
+            .unwrap();
+        }
+        soho::init(&repo).unwrap();
+        soho::backup_snapshot(
+            &repo,
+            &world,
+            "Day_1".to_string(),
+            soho::BackupMode::Zstd,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let opts = |store: &str| IngestOptions {
+            soho: repo.clone(),
+            store: dir.join(store),
+            days: None,
+            snapshots: None,
+        };
+        let listed = |store: &str| crate::StoreSource::days(&dir.join(store)).unwrap().len();
+
+        // Cancel after the first batch: no day yet, and the next run only reads the rest.
+        let cancel = AtomicBool::new(false);
+        let control = Control {
+            cancel: Some(&cancel),
+            pause: None,
+        };
+        let cancelled = ingest_with_progress(&opts("a"), control, |p| {
+            if let IngestProgress::Regions(_) = p {
+                // The map stays readable while a day is being written.
+                assert_eq!(listed("a"), 0);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert!(cancelled);
+        assert_eq!(listed("a"), 0);
+
+        let mut planned = None;
+        let mut report = None;
+        ingest_with_progress(&opts("a"), Control::default(), |p| match p {
+            IngestProgress::Planned { regions, .. } => planned = Some(regions),
+            IngestProgress::Day(r) => report = Some(r),
+            _ => {}
+        })
+        .unwrap();
+        let report = report.unwrap();
+        assert_eq!(planned, Some((total - BATCH) as u64));
+        assert_eq!(report.unchanged_regions as usize, BATCH);
+        assert_eq!(report.decoded_chunks as usize, total - BATCH);
+        assert_eq!(report.dimensions.values().sum::<u32>() as usize, total);
+
+        // Pause, then resume in the same run: the repository is free while held.
+        let pause = AtomicBool::new(false);
+        let control = Control {
+            cancel: None,
+            pause: Some(&pause),
+        };
+        let mut resumed = false;
+        let mut done = 0;
+        let cancelled = ingest_with_progress(&opts("b"), control, |p| match p {
+            IngestProgress::Regions(_) if !resumed => pause.store(true, Ordering::Relaxed),
+            IngestProgress::Paused => {
+                assert_eq!(soho::list(&repo).unwrap().snapshots.len(), 1);
+                pause.store(false, Ordering::Relaxed);
+            }
+            IngestProgress::Resumed => resumed = true,
+            IngestProgress::Day(_) => done += 1,
+            _ => {}
+        })
+        .unwrap();
+        assert!(!cancelled && resumed);
+        assert_eq!((done, listed("b")), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

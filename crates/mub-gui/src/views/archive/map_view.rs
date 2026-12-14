@@ -11,9 +11,9 @@ use eframe::egui::{
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveRepoConfig, DimBounds, MapRenderer, MapStoreStatus, MapView,
     MapWebServer, ProbeHit, QuickMap, StoreDay, VersionManager, clear_map_tile_cache,
-    ingest_soho_to_map, inspect_map_store, list_installed_client_jars, list_quick_maps,
-    open_in_file_manager, open_map_renderer, open_url_in_browser, remove_quick_map,
-    resolve_client_jar, start_map_web_server, sweep_map_thumbs,
+    ingest_soho_to_map_with_progress, inspect_map_store, list_installed_client_jars,
+    list_quick_maps, open_in_file_manager, open_map_renderer, open_url_in_browser,
+    remove_quick_map, resolve_client_jar, start_map_web_server, sweep_map_thumbs,
 };
 use tokio::sync::mpsc;
 
@@ -1217,10 +1217,17 @@ impl ArchiveViewState {
                     }
 
                     // Backfill every Soho backup into the map
+                    // A map file with days still missing was started before, even with no day finished.
+                    let started = status.as_ref().is_some_and(|s| s.exists);
+                    let build_label = if started && pending_new_count > 0 {
+                        "CONTINUE BUILD"
+                    } else {
+                        "BUILD FULL MAP"
+                    };
                     if can_build
-                        && theme::term_button(ui, palette, "BUILD FULL MAP", ButtonTone::Focus)
+                        && theme::term_button(ui, palette, build_label, ButtonTone::Focus)
                             .on_hover_text(
-                                "Add every Soho backup that is not on the map yet (can take long)",
+                                "Add every Soho backup that is not on the map yet. It can be paused or stopped and continued later.",
                             )
                             .clicked()
                         && !self.job_running
@@ -2336,20 +2343,18 @@ impl ArchiveViewState {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(Arc::clone(&cancel));
-        self.pause_flag = None;
+        self.pause_flag = Some(Arc::clone(&pause));
         self.job_paused = false;
         self.job_running = true;
         self.job_done_items = 0;
-        self.job_total_items = self.snapshots.len();
-        self.job_progress = 0.05;
-        self.job_label = "Building Claudius map store from Soho backups...".into();
+        self.job_total_items = 0;
+        self.job_progress = 0.0;
+        self.job_label = "Building the map from Soho backups".into();
         self.unzip_active.clear();
-        self.restic_active = Some((
-            "CLAUDIUS INGEST".into(),
-            0.05,
-            "Scanning Soho snapshots...".into(),
-        ));
+        self.restic_active = None;
+        self.map_build = Some(super::map_build::MapBuild::new(repo.id.clone()));
         self.push_log(format!(
             "Claudius map ingest started: {} -> {}",
             soho_repo.display(),
@@ -2360,18 +2365,20 @@ impl ArchiveViewState {
         let ctx_c = ctx.clone();
         let repo_id = repo.id.clone();
         rt.spawn(async move {
-            let tx_day = tx.clone();
-            let ctx_day = ctx_c.clone();
+            let tx_step = tx.clone();
+            let ctx_step = ctx_c.clone();
             let res = tokio::task::spawn_blocking(move || {
-                ingest_soho_to_map(&soho_repo, &store_dir, None, Some(&cancel), |report| {
-                    let _ = tx_day.send(ArchiveBgEvent::MapIngestDay {
-                        day: report.day,
-                        snapshot: report.snapshot.clone(),
-                        new_sections: report.new_sections,
-                        seconds: report.seconds,
-                    });
-                    ctx_day.request_repaint();
-                })
+                ingest_soho_to_map_with_progress(
+                    &soho_repo,
+                    &store_dir,
+                    None,
+                    Some(&cancel),
+                    Some(&pause),
+                    |progress| {
+                        let _ = tx_step.send(ArchiveBgEvent::MapIngestProgress(progress));
+                        ctx_step.request_repaint();
+                    },
+                )
             })
             .await;
 
