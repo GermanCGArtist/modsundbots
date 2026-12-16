@@ -10,6 +10,7 @@ pub mod github;
 pub mod http;
 pub mod java;
 pub mod launcher;
+pub mod manhattan;
 pub mod modpack;
 pub mod modrinth;
 pub mod mojang;
@@ -72,6 +73,11 @@ pub use launcher::{
     InstanceManager, InstanceState, InstanceStatus, detect_session_restart_error,
     prepare_profile_version,
 };
+pub use manhattan::{
+    ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity,
+    start_manhattan_bot_with_account,
+};
+pub use manhattan_engine;
 pub use modpack::{
     ModpackImportResult, MrpackEnv, MrpackFile, MrpackIndex, RestrictedPackFile, export_mrpack,
     import_curseforge_pack, import_mrpack, install_modpack_from_catalog,

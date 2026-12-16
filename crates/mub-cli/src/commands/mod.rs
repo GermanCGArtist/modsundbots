@@ -2,6 +2,7 @@ pub mod account;
 pub mod archive;
 pub mod collection;
 pub mod launch;
+pub mod manhattan;
 pub mod mods;
 pub mod pack;
 pub mod profile;

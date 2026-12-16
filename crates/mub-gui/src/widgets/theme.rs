@@ -95,6 +95,7 @@ pub enum NavIcon {
     Wall,
     Replays,
     Archives,
+    Manhattan,
     Config,
 }
 
@@ -1482,6 +1483,13 @@ fn paint_pixel_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Col
             px(8, 3, 1, 6);
             px(1, 8, 8, 1);
             px(3, 5, 4, 1);
+        }
+        NavIcon::Manhattan => {
+            // Skyline / pickaxe silhouette
+            px(1, 5, 2, 4);
+            px(4, 1, 2, 8);
+            px(7, 3, 2, 6);
+            px(1, 8, 8, 1);
         }
         NavIcon::Config => {
             px(1, 2, 8, 1);

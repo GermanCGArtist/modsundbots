@@ -1,0 +1,877 @@
+use std::collections::HashSet;
+
+use eframe::egui::{self, RichText};
+use mub_core::manhattan_engine::fleet::submit_job_msg;
+use mub_core::manhattan_engine::project::{SectionSpec, split_box_sections};
+use mub_core::manhattan_engine::work::Box3;
+use mub_core::manhattan_engine::{
+    BotRunConfig, BotRunState, BotStatusSnapshot, EngineMode, parse_server_addr,
+};
+use mub_core::{
+    Account, AccountRole, AppPaths, ManhattanSettings, MsaAuthClient, account_to_bot_identity,
+};
+use serde_json::{Value, json};
+
+use crate::app::{ActiveView, BgEvent, MubApp, ToastTone};
+use crate::widgets::theme::{self, ButtonTone, Palette};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManhattanSubTab {
+    Bots,
+    Studio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManhattanAccountFilter {
+    All,
+    Bots,
+    Msa,
+    Offline,
+}
+
+pub struct ManhattanViewState {
+    pub sub_tab: ManhattanSubTab,
+    pub filter: ManhattanAccountFilter,
+    pub settings: ManhattanSettings,
+    pub selected_accounts: HashSet<String>,
+    pub log_account_id: Option<String>,
+    pub studio_status: String,
+}
+
+impl ManhattanViewState {
+    pub fn load(paths: &AppPaths) -> Self {
+        let settings = ManhattanSettings::load(&paths.manhattan_file()).unwrap_or_default();
+        let selected_accounts = settings.selected_accounts.iter().cloned().collect();
+        Self {
+            sub_tab: ManhattanSubTab::Bots,
+            filter: ManhattanAccountFilter::All,
+            settings,
+            selected_accounts,
+            log_account_id: None,
+            studio_status: String::new(),
+        }
+    }
+
+    pub fn save(&mut self, paths: &AppPaths) {
+        self.settings.selected_accounts = self.selected_accounts.iter().cloned().collect();
+        self.settings.selected_accounts.sort();
+        let _ = self.settings.save(&paths.manhattan_file());
+    }
+}
+
+impl MubApp {
+    pub fn ui_manhattan(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
+        let running = self.manhattan_mgr.running_count();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 320.0).max(180.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("MANHATTAN")
+                            .monospace()
+                            .size(16.0)
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    ui.label(
+                        RichText::new(format!("[{running:02} LIVE]"))
+                            .monospace()
+                            .size(13.0)
+                            .strong()
+                            .color(if running > 0 {
+                                palette.mr
+                            } else {
+                                palette.ink_muted
+                            }),
+                    );
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Native Rust 26.3 headless workers using MUB accounts + offline excavation studio.",
+                        )
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_muted),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::term_button(
+                    ui,
+                    palette,
+                    "EXCAVATION STUDIO",
+                    if self.manhattan_view.sub_tab == ManhattanSubTab::Studio {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    self.manhattan_view.sub_tab = ManhattanSubTab::Studio;
+                }
+                if theme::term_button(
+                    ui,
+                    palette,
+                    "RUST BOTS",
+                    if self.manhattan_view.sub_tab == ManhattanSubTab::Bots {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    self.manhattan_view.sub_tab = ManhattanSubTab::Bots;
+                }
+            });
+        });
+        theme::term_divider(ui, palette);
+        ui.add_space(4.0);
+
+        match self.manhattan_view.sub_tab {
+            ManhattanSubTab::Bots => self.ui_manhattan_bots(ui, ctx, palette),
+            ManhattanSubTab::Studio => self.ui_manhattan_studio(ui, palette),
+        }
+    }
+
+    fn ui_manhattan_bots(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
+        let mut settings_dirty = false;
+        let mut launch_list: Vec<Account> = Vec::new();
+        let mut stop_ids: Vec<String> = Vec::new();
+        let mut stop_all_clicked = false;
+
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("SERVER:")
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(palette.ink_dim),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.manhattan_view.settings.server_addr)
+                        .desired_width(210.0)
+                        .hint_text("127.0.0.1:25565")
+                        .font(egui::FontId::monospace(12.0)),
+                );
+                if resp.changed() {
+                    settings_dirty = true;
+                }
+
+                ui.label(
+                    RichText::new("MODE:")
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(palette.ink_dim),
+                );
+                let mut mode = self.manhattan_view.settings.mode;
+                if theme::term_button(
+                    ui,
+                    palette,
+                    "FLEET WORKER",
+                    if mode == EngineMode::Worker {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    mode = EngineMode::Worker;
+                    self.manhattan_view.settings.mode = mode;
+                    settings_dirty = true;
+                }
+                if theme::term_button(
+                    ui,
+                    palette,
+                    "CONNECT ONLY",
+                    if mode == EngineMode::JoinOnly {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    mode = EngineMode::JoinOnly;
+                    self.manhattan_view.settings.mode = mode;
+                    settings_dirty = true;
+                }
+
+                ui.label(
+                    RichText::new("TAGS:")
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(palette.ink_dim),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.manhattan_view.settings.tags)
+                            .desired_width(110.0)
+                            .hint_text("mub")
+                            .font(egui::FontId::monospace(12.0)),
+                    )
+                    .changed()
+                {
+                    settings_dirty = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let sel_count = self.manhattan_view.selected_accounts.len();
+                let start_sel_lbl = format!("[▶] START SELECTED ({sel_count})");
+                if theme::term_button(ui, palette, &start_sel_lbl, ButtonTone::Bot).clicked() {
+                    for acc in &self.accounts.accounts {
+                        if self.manhattan_view.selected_accounts.contains(&acc.id) {
+                            launch_list.push(acc.clone());
+                        }
+                    }
+                    if launch_list.is_empty() {
+                        self.push_toast(ToastTone::Warn, "Select one or more MUB accounts first.");
+                    }
+                }
+                if theme::term_button(ui, palette, "[▶] START ALL BOTS", ButtonTone::Player)
+                    .clicked()
+                {
+                    for acc in &self.accounts.accounts {
+                        if acc.role == AccountRole::Bot {
+                            launch_list.push(acc.clone());
+                        }
+                    }
+                    if launch_list.is_empty() {
+                        self.push_toast(
+                            ToastTone::Warn,
+                            "No accounts marked with role BOT in 04 ACCOUNTS.",
+                        );
+                    }
+                }
+                let running = self.manhattan_mgr.running_count();
+                if theme::term_button(
+                    ui,
+                    palette,
+                    &format!("[■] STOP ALL ({running})"),
+                    if running > 0 {
+                        ButtonTone::Danger
+                    } else {
+                        ButtonTone::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    stop_all_clicked = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for (flt, lbl) in [
+                        (ManhattanAccountFilter::Offline, "OFFLINE"),
+                        (ManhattanAccountFilter::Msa, "MSA"),
+                        (ManhattanAccountFilter::Bots, "BOTS"),
+                        (ManhattanAccountFilter::All, "ALL"),
+                    ] {
+                        if theme::term_button(
+                            ui,
+                            palette,
+                            lbl,
+                            if self.manhattan_view.filter == flt {
+                                ButtonTone::Focus
+                            } else {
+                                ButtonTone::Subtle
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.manhattan_view.filter = flt;
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        if self.accounts.accounts.is_empty() {
+            theme::term_surface(ui, palette, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("No MUB accounts configured yet.")
+                            .monospace()
+                            .size(13.0)
+                            .color(palette.ink_dim),
+                    );
+                    ui.add_space(6.0);
+                    if theme::term_button(ui, palette, "OPEN 04 ACCOUNTS", ButtonTone::Player)
+                        .clicked()
+                    {
+                        self.active_view = ActiveView::Accounts;
+                    }
+                    ui.add_space(12.0);
+                });
+            });
+        } else {
+            let snapshots: Vec<BotStatusSnapshot> = self.manhattan_mgr.snapshots();
+            let filtered: Vec<Account> = self
+                .accounts
+                .accounts
+                .iter()
+                .filter(|a| match self.manhattan_view.filter {
+                    ManhattanAccountFilter::All => true,
+                    ManhattanAccountFilter::Bots => a.role == AccountRole::Bot,
+                    ManhattanAccountFilter::Msa => a.is_msa(),
+                    ManhattanAccountFilter::Offline => !a.is_msa(),
+                })
+                .cloned()
+                .collect();
+
+            let list_h = (ui.available_height() * 0.56).max(170.0);
+            egui::ScrollArea::vertical()
+                .id_salt("manhattan_accounts_list")
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    for acc in filtered {
+                        let snap = snapshots.iter().find(|s| s.account_id == acc.id);
+                        let is_active = snap.is_some_and(|s| s.state.is_active());
+                        let mut checked = self.manhattan_view.selected_accounts.contains(&acc.id);
+
+                        theme::term_row(ui, palette, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.manhattan_view
+                                            .selected_accounts
+                                            .insert(acc.id.clone());
+                                    } else {
+                                        self.manhattan_view.selected_accounts.remove(&acc.id);
+                                    }
+                                    settings_dirty = true;
+                                }
+
+                                let role_col = if acc.role == AccountRole::Bot {
+                                    palette.bot
+                                } else {
+                                    palette.player
+                                };
+                                theme::term_badge(
+                                    ui,
+                                    if acc.role == AccountRole::Bot {
+                                        "BOT"
+                                    } else {
+                                        "PLR"
+                                    },
+                                    palette.on_focus,
+                                    role_col,
+                                );
+
+                                if acc.is_msa() {
+                                    let tok_col = if acc.is_token_valid() {
+                                        palette.mr
+                                    } else {
+                                        palette.warn
+                                    };
+                                    theme::term_badge(ui, "MSA", palette.on_focus, tok_col);
+                                } else {
+                                    theme::term_badge(ui, "OFFLINE", palette.ink, palette.raised);
+                                }
+
+                                ui.label(
+                                    RichText::new(&acc.username)
+                                        .monospace()
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.ink),
+                                );
+
+                                if let Some(s) = snap {
+                                    let st_col = match s.state {
+                                        BotRunState::Working => palette.mr,
+                                        BotRunState::Idle | BotRunState::Connected => palette.focus,
+                                        BotRunState::Starting | BotRunState::Authenticating => {
+                                            palette.warn
+                                        }
+                                        BotRunState::Stopped => palette.ink_muted,
+                                        BotRunState::Error => palette.danger,
+                                    };
+                                    theme::term_badge(
+                                        ui,
+                                        s.state.label(),
+                                        palette.on_focus,
+                                        st_col,
+                                    );
+
+                                    if let Some([x, y, z]) = s.pos {
+                                        ui.label(
+                                            RichText::new(format!("{x:.0},{y:.0},{z:.0}"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(palette.ink_dim),
+                                        );
+                                    }
+                                    if let Some(chunk) = &s.active_chunk {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{chunk} [{}]",
+                                                s.completed_chunks
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(palette.bot),
+                                        );
+                                    } else if s.completed_chunks > 0 {
+                                        ui.label(
+                                            RichText::new(format!("[{} done]", s.completed_chunks))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(palette.mr),
+                                        );
+                                    }
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if is_active {
+                                            if theme::term_button(
+                                                ui,
+                                                palette,
+                                                "STOP",
+                                                ButtonTone::Danger,
+                                            )
+                                            .clicked()
+                                            {
+                                                stop_ids.push(acc.id.clone());
+                                            }
+                                        } else if theme::term_button(
+                                            ui,
+                                            palette,
+                                            "START",
+                                            ButtonTone::Bot,
+                                        )
+                                        .clicked()
+                                        {
+                                            launch_list.push(acc.clone());
+                                        }
+
+                                        let viewing_logs =
+                                            self.manhattan_view.log_account_id.as_deref()
+                                                == Some(acc.id.as_str());
+                                        if theme::term_button(
+                                            ui,
+                                            palette,
+                                            "LOGS",
+                                            if viewing_logs {
+                                                ButtonTone::Focus
+                                            } else {
+                                                ButtonTone::Subtle
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.manhattan_view.log_account_id = if viewing_logs {
+                                                None
+                                            } else {
+                                                Some(acc.id.clone())
+                                            };
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some(s) = snap {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "  {} · {}",
+                                            s.server, s.last_message
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(palette.ink_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    }
+                });
+        }
+
+        ui.add_space(6.0);
+        // Live Log Panel
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            let snapshots = self.manhattan_mgr.snapshots();
+            let focus_snap = self
+                .manhattan_view
+                .log_account_id
+                .as_deref()
+                .and_then(|id| snapshots.iter().find(|s| s.account_id == id));
+            ui.horizontal(|ui| {
+                let title = match focus_snap {
+                    Some(s) => format!("ENGINE LOGS · {}", s.username),
+                    None => "ENGINE LOGS · ALL WORKERS".to_string(),
+                };
+                theme::section_header(ui, palette, &title, palette.focus);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                        self.manhattan_mgr
+                            .clear_logs(self.manhattan_view.log_account_id.as_deref());
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("manhattan_logs_scroll")
+                .stick_to_bottom(true)
+                .max_height(ui.available_height().max(90.0))
+                .show(ui, |ui| {
+                    if let Some(s) = focus_snap {
+                        for line in &s.logs {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink_dim),
+                            );
+                        }
+                    } else {
+                        for s in &snapshots {
+                            for line in &s.logs {
+                                ui.label(
+                                    RichText::new(format!("[{}] {line}", s.username))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.ink_dim),
+                                );
+                            }
+                        }
+                    }
+                });
+        });
+
+        if settings_dirty {
+            self.manhattan_view.save(&self.paths);
+        }
+        if stop_all_clicked {
+            let n = self.manhattan_mgr.stop_all();
+            self.push_toast(
+                ToastTone::Warn,
+                format!("Stopped {n} Manhattan Rust bot(s)."),
+            );
+        }
+        for id in stop_ids {
+            self.manhattan_mgr.stop_bot(&id);
+        }
+        if !launch_list.is_empty() {
+            self.launch_manhattan_bots(launch_list, ctx);
+        }
+    }
+
+    fn launch_manhattan_bots(&mut self, accounts: Vec<Account>, ctx: &egui::Context) {
+        let server_addr = self.manhattan_view.settings.server_addr.clone();
+        let (host, port) = match parse_server_addr(&server_addr) {
+            Ok(hp) => hp,
+            Err(e) => {
+                self.push_toast(ToastTone::Danger, format!("Invalid server address: {e}"));
+                return;
+            }
+        };
+        self.manhattan_view.save(&self.paths);
+
+        let mode = self.manhattan_view.settings.mode;
+        let tags = self.manhattan_view.settings.parsed_tags();
+        let mgr = self.manhattan_mgr.clone();
+        let msa_client_id = self.settings.msa_client_id.clone();
+        let tx = self.tx.clone();
+        let ctx_ref = ctx.clone();
+
+        self.push_toast(
+            ToastTone::Bot,
+            format!(
+                "Starting {} Rust bot(s) -> {host}:{port}...",
+                accounts.len()
+            ),
+        );
+
+        let rt_handle = self.rt.handle().clone();
+        self.rt.spawn(async move {
+            for acc in accounts {
+                let fresh_acc = if acc.is_msa() && !acc.is_token_valid() {
+                    let client = MsaAuthClient::new(&msa_client_id);
+                    match client.refresh_account(&acc).await {
+                        Ok(refreshed) => {
+                            let _ = tx.send(BgEvent::AccountRefreshed(refreshed.clone()));
+                            refreshed
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgEvent::Toast(
+                                ToastTone::Danger,
+                                format!("Token refresh failed for {}: {e}", acc.username),
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    acc
+                };
+
+                let identity = match account_to_bot_identity(&fresh_acc) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::Toast(ToastTone::Danger, e.to_string()));
+                        continue;
+                    }
+                };
+
+                let cfg = BotRunConfig {
+                    host: host.clone(),
+                    port,
+                    identity,
+                    mode,
+                    tags: tags.clone(),
+                };
+                if let Err(e) = mgr.start_bot(&fresh_acc.id, cfg, &rt_handle) {
+                    let _ = tx.send(BgEvent::Toast(ToastTone::Danger, e.to_string()));
+                }
+                ctx_ref.request_repaint();
+            }
+        });
+    }
+
+    fn ui_manhattan_studio(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let mut dirty = false;
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_header(ui, palette, "NEW EXCAVATION DRAFT (OFFLINE)", palette.focus);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Project name:")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_dim),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.manhattan_view.settings.draft_name)
+                            .desired_width(240.0)
+                            .font(egui::FontId::monospace(12.0)),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("mub_studio_coords").show(ui, |ui| {
+                for h in ["Inclusive corners", "X", "Y", "Z"] {
+                    ui.label(
+                        RichText::new(h)
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(palette.ink_dim),
+                    );
+                }
+                ui.end_row();
+                for (row, corner) in self
+                    .manhattan_view
+                    .settings
+                    .draft_corners
+                    .iter_mut()
+                    .enumerate()
+                {
+                    ui.label(
+                        RichText::new(if row == 0 { "From" } else { "To" })
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.ink),
+                    );
+                    for (i, c) in corner.iter_mut().enumerate() {
+                        let range = if i == 1 {
+                            -64..=319
+                        } else {
+                            -29_999_984..=29_999_984
+                        };
+                        if ui.add(egui::DragValue::new(c).range(range)).changed() {
+                            dirty = true;
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Grid size:")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_dim),
+                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.manhattan_view.settings.draft_grid_size)
+                            .range(8..=128)
+                            .suffix(" blocks"),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+                ui.label(
+                    RichText::new("Worker limit:")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_dim),
+                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.manhattan_view.settings.draft_workers)
+                            .range(1..=64),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        let [a, b] = self.manhattan_view.settings.draft_corners;
+        let bounds = [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].min(b[2]),
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+            a[2].max(b[2]),
+        ];
+        let box3 = Box3::from_bounds(bounds);
+        let volume = i64::from(box3.east - box3.x + 1)
+            * i64::from(box3.top - box3.y + 1)
+            * i64::from(box3.south - box3.z + 1);
+
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            match split_box_sections(
+                "clear",
+                box3,
+                self.manhattan_view.settings.draft_grid_size,
+                Some(4096),
+            ) {
+                Err(e) => {
+                    ui.label(
+                        RichText::new(e.to_string())
+                            .monospace()
+                            .color(palette.danger),
+                    );
+                }
+                Ok(sections) => {
+                    ui.label(
+                        RichText::new(format!("{volume} blocks / {} sections", sections.len()))
+                            .monospace()
+                            .size(14.0)
+                            .strong()
+                            .color(palette.mr),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("mub_studio_sections")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for s in &sections {
+                                ui.monospace(format!(
+                                    "{:<26} center {}, {}",
+                                    s.chunk_key, s.center_x, s.center_z
+                                ));
+                            }
+                        });
+                    ui.add_space(6.0);
+                    let valid_name = !self.manhattan_view.settings.draft_name.trim().is_empty();
+                    ui.add_enabled_ui(valid_name, |ui| {
+                        ui.horizontal(|ui| {
+                            if theme::term_button(
+                                ui,
+                                palette,
+                                "SAVE PROJECT JSON",
+                                ButtonTone::Focus,
+                            )
+                            .clicked()
+                            {
+                                self.export_studio_draft(&sections, bounds, false);
+                            }
+                            if theme::term_button(
+                                ui,
+                                palette,
+                                "EXPORT FLEET REQUEST",
+                                ButtonTone::Bot,
+                            )
+                            .clicked()
+                            {
+                                self.export_studio_draft(&sections, bounds, true);
+                            }
+                        });
+                    });
+                }
+            }
+            if !self.manhattan_view.studio_status.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&self.manhattan_view.studio_status)
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.ink_dim),
+                );
+            }
+        });
+
+        if dirty {
+            self.manhattan_view.save(&self.paths);
+        }
+    }
+
+    fn export_studio_draft(&mut self, sections: &[SectionSpec], bounds: [i32; 6], fleet: bool) {
+        let project: Value = json!({
+            "version": 1,
+            "id": mub_core::manhattan_engine::fleet::RELEASE,
+            "name": self.manhattan_view.settings.draft_name.trim(),
+            "world": "manhattan",
+            "chunkSize": self.manhattan_view.settings.draft_grid_size,
+            "chunkSizeY": 0,
+            "places": {"areas": {"excavation": [bounds]}},
+            "tasks": [{"id": "clear", "kind": "CLEAR_AREA", "enabled": true, "label": "Excavation", "areaName": "excavation"}]
+        });
+        let value = if fleet {
+            submit_job_msg(
+                &project,
+                "minecraft:overworld",
+                self.manhattan_view.settings.draft_workers,
+                sections,
+            )
+        } else {
+            project
+        };
+        let filename = if fleet {
+            "excavation.fleet.json"
+        } else {
+            "excavation.json"
+        };
+        if let Some(path) = rfd::FileDialog::new().set_file_name(filename).save_file() {
+            self.manhattan_view.studio_status = match std::fs::write(
+                &path,
+                serde_json::to_vec_pretty(&value).unwrap_or_default(),
+            ) {
+                Ok(()) => format!("Saved {}", path.display()),
+                Err(e) => format!("Save failed — {e}"),
+            };
+        }
+    }
+}

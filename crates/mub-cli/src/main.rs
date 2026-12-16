@@ -12,6 +12,7 @@ use commands::{
     archive::{ArchiveAction, handle_archive},
     collection::{CollectionAction, handle_collection},
     launch::{handle_launch, handle_launch_all, handle_logs, handle_stop},
+    manhattan::{ManhattanAction, handle_manhattan},
     mods::{ModsAction, handle_mods},
     pack::{PackAction, handle_pack},
     profile::{ProfileAction, handle_profile},
@@ -104,6 +105,11 @@ enum Commands {
     Archive {
         #[command(subcommand)]
         action: ArchiveAction,
+    },
+    /// Run pure-Rust Manhattan protocol bots using configured MUB accounts
+    Manhattan {
+        #[command(subcommand)]
+        action: ManhattanAction,
     },
     /// Run an MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
     Mcp,
@@ -233,6 +239,7 @@ async fn main() -> Result<()> {
         Commands::Windows { action } => handle_windows(action, &paths)?,
         Commands::Replay { action } => handle_replay(action, &paths, &settings)?,
         Commands::Archive { action } => handle_archive(action, &paths).await?,
+        Commands::Manhattan { action } => handle_manhattan(action, &paths, &settings).await?,
         Commands::Mcp => unreachable!(),
         Commands::Update { check, token } => handle_update(check, token, &settings).await?,
     }
@@ -323,6 +330,22 @@ mod tests {
                 "Day_01",
                 "/world",
                 "/world_nether"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["mub", "manhattan", "accounts"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "mub",
+                "manhattan",
+                "run",
+                "--server",
+                "127.0.0.1:25565",
+                "--all-bots",
+                "--mode",
+                "worker",
+                "--tags",
+                "mub,deming"
             ])
             .is_ok()
         );

@@ -426,6 +426,8 @@ mod tests {
         );
         // Exercise parallel producer-consumer unzip pipeline
         cfg.unzip_workers = 2;
+        // Temp dirs under CI/dev hosts may have less than the 50 GB default free-space guard
+        cfg.min_free_gb = 0.0;
 
         let items = scan_dropped_paths(std::slice::from_ref(&worlds), &HashSet::new());
         assert_eq!(items.len(), 2);
@@ -445,13 +447,21 @@ mod tests {
         .await;
 
         let mut completed_ok = false;
+        let mut errors = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            if let ArchiveProgressEvent::Completed { processed, .. } = ev {
-                assert_eq!(processed, 2);
-                completed_ok = true;
+            match ev {
+                ArchiveProgressEvent::Completed { processed, .. } => {
+                    assert_eq!(processed, 2);
+                    completed_ok = true;
+                }
+                ArchiveProgressEvent::Error(err) => errors.push(err),
+                _ => {}
             }
         }
-        assert!(completed_ok);
+        assert!(
+            completed_ok,
+            "restic archive queue did not complete; errors: {errors:?}"
+        );
 
         let snaps = list_snapshots(&tools_dir, &cfg, RepoSource::Local)
             .await

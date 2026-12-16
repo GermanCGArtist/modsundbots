@@ -21,7 +21,9 @@ impl eframe::App for MubApp {
         self.handle_dropped_files(ctx);
 
         // Adaptive idle wake-up for external store mtime sync without burning 100% idle CPU.
-        if !self.has_active_background_work() {
+        if self.manhattan_mgr.running_count() > 0 {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if !self.has_active_background_work() {
             ctx.request_repaint_after(Duration::from_millis(2500));
         }
 
@@ -308,6 +310,8 @@ impl eframe::App for MubApp {
                         (None, palette.focus)
                     };
                 let arch_badge = format!("[{:02}]", self.archive.store.repos.len());
+                let manhattan_running = self.manhattan_mgr.running_count();
+                let manhattan_badge = format!("[{manhattan_running:02}]");
                 let nav_items = [
                     (
                         ActiveView::Instances,
@@ -374,8 +378,20 @@ impl eframe::App for MubApp {
                         palette.focus,
                     ),
                     (
-                        ActiveView::Config,
+                        ActiveView::Manhattan,
                         "09",
+                        NavIcon::Manhattan,
+                        "MANHATTAN",
+                        Some(manhattan_badge.as_str()),
+                        if manhattan_running > 0 {
+                            palette.bot
+                        } else {
+                            palette.focus
+                        },
+                    ),
+                    (
+                        ActiveView::Config,
+                        "10",
                         NavIcon::Config,
                         "CONFIG",
                         config_badge,
@@ -710,6 +726,7 @@ impl eframe::App for MubApp {
                     let actions = self.archive.ui(ui, &app);
                     self.handle_archive_actions(actions);
                 }
+                ActiveView::Manhattan => self.ui_manhattan(ui, ctx, &palette),
                 ActiveView::Config => self.ui_config(ui, ctx, &palette),
             });
 
@@ -840,7 +857,13 @@ impl MubApp {
                             palette.focus,
                             11,
                         ),
-                        ("> go config", "09 CONFIG", palette.meta, 5),
+                        (
+                            "> go manhattan (rust bots + studio)",
+                            "09 MANHATTAN",
+                            palette.bot,
+                            12,
+                        ),
+                        ("> go config", "10 CONFIG", palette.meta, 5),
                         ("> launch all bots (staggered)", "SWARM", palette.bot, 6),
                         ("> stop all active instances", "SIGKILL", palette.danger, 7),
                     ];
@@ -863,6 +886,7 @@ impl MubApp {
                                 9 => self.active_view = ActiveView::Wall,
                                 10 => self.active_view = ActiveView::Replays,
                                 11 => self.active_view = ActiveView::Archives,
+                                12 => self.active_view = ActiveView::Manhattan,
                                 _ => {}
                             }
                         }

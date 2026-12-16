@@ -329,13 +329,14 @@ impl MubApp {
     }
 
     pub fn stop_all(&self) {
+        self.manhattan_mgr.stop_all();
         let mgr = self.manager.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = mgr.stop_all().await;
             let _ = tx.send(BgEvent::Toast(
                 ToastTone::Danger,
-                "Sent stop signal to all active instances.".to_string(),
+                "Sent stop signal to all active instances and Rust bots.".to_string(),
             ));
         });
     }

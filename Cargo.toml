@@ -12,10 +12,11 @@ members = [
     "crates/mub-core",
     "crates/mub-cli",
     "crates/mub-gui",
+    "crates/manhattan-engine",
 ]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 license = "MIT"
 

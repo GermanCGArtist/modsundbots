@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32};
+use mub_core::manhattan_engine::ManhattanManager;
 use mub_core::{
     Account, AccountRole, AccountStore, AppPaths, BotCollectionStore, ContentKind,
     DeviceCodeResponse, FleetUpdateReport, InstalledUpdateResult, InstanceManager, InstanceState,
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::views::archive::ArchiveViewState;
 use crate::views::discover::ModsViewState;
 use crate::views::instance_detail::{InstanceDetailState, LogLevelFilter};
+use crate::views::manhattan::ManhattanViewState;
 use crate::views::replays::ReplaysViewState;
 use crate::views::wall::WallState;
 use crate::widgets::theme::{self, Palette, ThemePreset};
@@ -76,6 +78,7 @@ pub enum ActiveView {
     Wall,
     Replays,
     Archives,
+    Manhattan,
     Config,
 }
 
@@ -242,6 +245,8 @@ pub struct MubApp {
     pub wall: WallState,
     pub replays: ReplaysViewState,
     pub archive: ArchiveViewState,
+    pub manhattan_mgr: ManhattanManager,
+    pub manhattan_view: ManhattanViewState,
 
     // Accounts state
     pub new_offline_name: String,
@@ -408,6 +413,8 @@ impl MubApp {
 
         let archive = ArchiveViewState::new(&paths);
         let wall = WallState::new(&cc.egui_ctx, paths.clone());
+        let manhattan_mgr = ManhattanManager::new();
+        let manhattan_view = ManhattanViewState::load(&paths);
 
         Self {
             rt,
@@ -436,6 +443,7 @@ impl MubApp {
                 Ok("wall") => ActiveView::Wall,
                 Ok("console") => ActiveView::Console,
                 Ok("replays") => ActiveView::Replays,
+                Ok("manhattan") => ActiveView::Manhattan,
                 _ => ActiveView::Instances,
             },
             target_profile_id: first_profile_id.clone(),
@@ -487,6 +495,8 @@ impl MubApp {
             wall,
             replays: ReplaysViewState::new(),
             archive,
+            manhattan_mgr,
+            manhattan_view,
             new_offline_name: String::new(),
             new_offline_role: AccountRole::Bot,
             pending_device_code: None,
@@ -613,6 +623,7 @@ impl MubApp {
             || self.replays.splicing
             || self.replays.scanning
             || self.archive.job_running
+            || self.manhattan_mgr.running_count() > 0
     }
 
     pub fn current_breadcrumb(&self) -> String {
@@ -664,6 +675,7 @@ impl MubApp {
             ActiveView::Wall => "~/wall".to_string(),
             ActiveView::Replays => "~/replays".to_string(),
             ActiveView::Archives => "~/archives".to_string(),
+            ActiveView::Manhattan => "~/manhattan".to_string(),
             ActiveView::Config => "~/config".to_string(),
         }
     }
@@ -701,6 +713,9 @@ impl MubApp {
                 }
             }
         }
+        let rust_bots_run = self.manhattan_mgr.running_count();
+        running_count += rust_bots_run;
+        bots_run += rust_bots_run;
         let upd_tot: usize = self.profile_update_counts.values().sum();
         (
             running_count,

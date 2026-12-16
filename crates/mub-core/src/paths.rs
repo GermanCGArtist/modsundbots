@@ -54,6 +54,10 @@ impl AppPaths {
         self.root.join("settings.json")
     }
 
+    pub fn manhattan_file(&self) -> PathBuf {
+        self.root.join("manhattan.json")
+    }
+
     pub fn archives_file(&self) -> PathBuf {
         self.root.join("archives.json")
     }
