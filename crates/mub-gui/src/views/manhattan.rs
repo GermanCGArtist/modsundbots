@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use eframe::egui::{self, RichText};
 use mub_core::manhattan_engine::fleet::submit_job_msg;
@@ -8,9 +8,14 @@ use mub_core::manhattan_engine::{
     BotRunConfig, BotRunState, BotStatusSnapshot, EngineMode, parse_server_addr,
 };
 use mub_core::{
-    Account, AccountRole, AppPaths, ManhattanSettings, MsaAuthClient, account_to_bot_identity,
+    Account, AccountRole, AppPaths, ManhattanCommitRef, ManhattanInstalledBuild, ManhattanSettings,
+    MsaAuthClient, account_to_bot_identity, build_manhattan_from_github, delete_manhattan_build,
+    detect_local_cargo, list_installed_manhattan_builds, list_manhattan_branches,
+    list_manhattan_commits, resolve_manhattan_build,
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::app::{ActiveView, BgEvent, MubApp, ToastTone};
 use crate::widgets::theme::{self, ButtonTone, Palette};
@@ -29,6 +34,18 @@ pub enum ManhattanAccountFilter {
     Offline,
 }
 
+enum ManhattanSourceEvent {
+    CargoDetected(Option<String>),
+    RefsLoaded {
+        branches: Result<Vec<String>, String>,
+        commits: Result<Vec<ManhattanCommitRef>, String>,
+    },
+    BuildLog(String),
+    BuildFinished(Result<ManhattanInstalledBuild, String>),
+    ExtLog(String),
+    ExtExited(String),
+}
+
 pub struct ManhattanViewState {
     pub sub_tab: ManhattanSubTab,
     pub filter: ManhattanAccountFilter,
@@ -36,12 +53,31 @@ pub struct ManhattanViewState {
     pub selected_accounts: HashSet<String>,
     pub log_account_id: Option<String>,
     pub studio_status: String,
+
+    // Upstream GitHub version / commit selector & cached builds
+    pub show_source_drawer: bool,
+    pub installed_builds: Vec<ManhattanInstalledBuild>,
+    pub branches: Vec<String>,
+    pub commits: Vec<ManhattanCommitRef>,
+    pub selected_ref: String,
+    pub selected_ref_msg: String,
+    pub loading_refs: bool,
+    pub building: bool,
+    pub cargo_version: Option<String>,
+    cargo_checked: bool,
+    pub source_logs: VecDeque<String>,
+    pub ext_running: bool,
+    ext_kill_tx: Option<tokio::sync::watch::Sender<bool>>,
+    src_tx: mpsc::UnboundedSender<ManhattanSourceEvent>,
+    src_rx: mpsc::UnboundedReceiver<ManhattanSourceEvent>,
 }
 
 impl ManhattanViewState {
     pub fn load(paths: &AppPaths) -> Self {
         let settings = ManhattanSettings::load(&paths.manhattan_file()).unwrap_or_default();
         let selected_accounts = settings.selected_accounts.iter().cloned().collect();
+        let installed_builds = list_installed_manhattan_builds(paths);
+        let (src_tx, src_rx) = mpsc::unbounded_channel();
         Self {
             sub_tab: ManhattanSubTab::Bots,
             filter: ManhattanAccountFilter::All,
@@ -49,7 +85,29 @@ impl ManhattanViewState {
             selected_accounts,
             log_account_id: None,
             studio_status: String::new(),
+            show_source_drawer: false,
+            installed_builds,
+            branches: Vec::new(),
+            commits: Vec::new(),
+            selected_ref: String::new(),
+            selected_ref_msg: String::new(),
+            loading_refs: false,
+            building: false,
+            cargo_version: None,
+            cargo_checked: false,
+            source_logs: VecDeque::with_capacity(400),
+            ext_running: false,
+            ext_kill_tx: None,
+            src_tx,
+            src_rx,
         }
+    }
+
+    fn push_source_log(&mut self, line: impl Into<String>) {
+        if self.source_logs.len() >= 400 {
+            self.source_logs.pop_front();
+        }
+        self.source_logs.push_back(line.into());
     }
 
     pub fn save(&mut self, paths: &AppPaths) {
@@ -60,8 +118,91 @@ impl ManhattanViewState {
 }
 
 impl MubApp {
+    fn drain_manhattan_source_events(&mut self) {
+        let mut save_needed = false;
+        while let Ok(ev) = self.manhattan_view.src_rx.try_recv() {
+            match ev {
+                ManhattanSourceEvent::CargoDetected(v) => {
+                    self.manhattan_view.cargo_version = v;
+                }
+                ManhattanSourceEvent::RefsLoaded { branches, commits } => {
+                    self.manhattan_view.loading_refs = false;
+                    match branches {
+                        Ok(b) => self.manhattan_view.branches = b,
+                        Err(e) => self
+                            .manhattan_view
+                            .push_source_log(format!("Branches: {e}")),
+                    }
+                    match commits {
+                        Ok(c) => {
+                            if self.manhattan_view.selected_ref.is_empty()
+                                && let Some(first) = c.first()
+                            {
+                                self.manhattan_view.selected_ref = first.short_sha.clone();
+                                self.manhattan_view.selected_ref_msg = first.message.clone();
+                            }
+                            self.manhattan_view.commits = c;
+                        }
+                        Err(e) => {
+                            self.manhattan_view.push_source_log(format!("Commits: {e}"));
+                            self.push_toast(ToastTone::Warn, e);
+                        }
+                    }
+                }
+                ManhattanSourceEvent::BuildLog(line) => {
+                    self.manhattan_view.push_source_log(line);
+                }
+                ManhattanSourceEvent::BuildFinished(res) => {
+                    self.manhattan_view.building = false;
+                    match res {
+                        Ok(build) => {
+                            let id = build.id.clone();
+                            self.manhattan_view.installed_builds =
+                                list_installed_manhattan_builds(&self.paths);
+                            self.manhattan_view.settings.engine_source = format!("build:{id}");
+                            save_needed = true;
+                            self.push_toast(
+                                ToastTone::Mr,
+                                format!("Built & selected Manhattan {id}"),
+                            );
+                        }
+                        Err(e) => {
+                            self.manhattan_view
+                                .push_source_log(format!("BUILD FAILED: {e}"));
+                            self.push_toast(ToastTone::Danger, format!("Build failed: {e}"));
+                        }
+                    }
+                }
+                ManhattanSourceEvent::ExtLog(line) => {
+                    self.manhattan_view.push_source_log(line);
+                }
+                ManhattanSourceEvent::ExtExited(msg) => {
+                    self.manhattan_view.ext_running = false;
+                    self.manhattan_view.ext_kill_tx = None;
+                    self.manhattan_view.push_source_log(msg);
+                }
+            }
+        }
+        if save_needed {
+            self.manhattan_view.save(&self.paths);
+        }
+    }
+
     pub fn ui_manhattan(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
-        let running = self.manhattan_mgr.running_count();
+        self.drain_manhattan_source_events();
+        if !self.manhattan_view.cargo_checked {
+            self.manhattan_view.cargo_checked = true;
+            let tx = self.manhattan_view.src_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let v = detect_local_cargo().await;
+                let _ = tx.send(ManhattanSourceEvent::CargoDetected(v));
+                ctx_c.request_repaint();
+            });
+        }
+
+        let running =
+            self.manhattan_mgr.running_count() + usize::from(self.manhattan_view.ext_running);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_max_width((ui.available_width() - 320.0).max(180.0));
@@ -142,6 +283,278 @@ impl MubApp {
         let mut launch_list: Vec<Account> = Vec::new();
         let mut stop_ids: Vec<String> = Vec::new();
         let mut stop_all_clicked = false;
+        let mut refresh_refs = false;
+        let mut build_ref: Option<(String, String)> = None;
+        let mut delete_build_id: Option<String> = None;
+
+        // Engine Version / Commit Selector Bar
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("ENGINE:")
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(palette.ink_dim),
+                );
+                let active_label = if self.manhattan_view.settings.engine_source == "builtin" {
+                    format!("Built-in (v{})", env!("CARGO_PKG_VERSION"))
+                } else {
+                    let id = self
+                        .manhattan_view
+                        .settings
+                        .engine_source
+                        .strip_prefix("build:")
+                        .unwrap_or(&self.manhattan_view.settings.engine_source);
+                    format!("GitHub ({id})")
+                };
+                egui::ComboBox::from_id_salt("manhattan_engine_source")
+                    .selected_text(RichText::new(&active_label).monospace().size(11.5))
+                    .show_ui(ui, |ui| {
+                        let builtin_lbl = format!("Built-in (v{})", env!("CARGO_PKG_VERSION"));
+                        if ui
+                            .selectable_value(
+                                &mut self.manhattan_view.settings.engine_source,
+                                "builtin".to_string(),
+                                builtin_lbl,
+                            )
+                            .changed()
+                        {
+                            settings_dirty = true;
+                        }
+                        for b in &self.manhattan_view.installed_builds {
+                            let val = format!("build:{}", b.id);
+                            let lbl = if b.message.is_empty() {
+                                format!("GH {} ({})", b.id, b.git_ref)
+                            } else {
+                                let short: String = b.message.chars().take(42).collect();
+                                format!("GH {} · {}", b.id, short)
+                            };
+                            if ui
+                                .selectable_value(
+                                    &mut self.manhattan_view.settings.engine_source,
+                                    val,
+                                    lbl,
+                                )
+                                .changed()
+                            {
+                                settings_dirty = true;
+                            }
+                        }
+                    });
+
+                if self.manhattan_view.settings.engine_source != "builtin"
+                    && theme::term_button(ui, palette, "DEL", ButtonTone::Danger)
+                        .on_hover_text("Delete this cached GitHub build")
+                        .clicked()
+                {
+                    delete_build_id = Some(self.manhattan_view.settings.engine_source.clone());
+                }
+
+                let drawer_lbl = if self.manhattan_view.show_source_drawer {
+                    "▾ BUILD FROM GH"
+                } else {
+                    "▸ BUILD FROM GH"
+                };
+                if theme::term_button(
+                    ui,
+                    palette,
+                    drawer_lbl,
+                    if self.manhattan_view.show_source_drawer || self.manhattan_view.building {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    self.manhattan_view.show_source_drawer =
+                        !self.manhattan_view.show_source_drawer;
+                    if self.manhattan_view.show_source_drawer
+                        && self.manhattan_view.commits.is_empty()
+                        && !self.manhattan_view.loading_refs
+                    {
+                        refresh_refs = true;
+                    }
+                }
+
+                if self.manhattan_view.building {
+                    ui.label(
+                        RichText::new("BUILDING...")
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(palette.warn),
+                    );
+                } else if self.manhattan_view.ext_running {
+                    ui.label(
+                        RichText::new("EXTERNAL WORKER LIVE")
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(palette.mr),
+                    );
+                } else if let Some(cv) = &self.manhattan_view.cargo_version {
+                    ui.label(
+                        RichText::new(cv)
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.ink_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("no cargo detected")
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.warn),
+                    );
+                }
+            });
+
+            if self.manhattan_view.show_source_drawer {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("REPO:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.manhattan_view.settings.gh_repo)
+                                .desired_width(195.0)
+                                .font(egui::FontId::monospace(11.5)),
+                        )
+                        .changed()
+                    {
+                        settings_dirty = true;
+                    }
+                    ui.label(
+                        RichText::new("BRANCH:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    if self.manhattan_view.branches.is_empty() {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(
+                                    &mut self.manhattan_view.settings.gh_branch,
+                                )
+                                .desired_width(165.0)
+                                .font(egui::FontId::monospace(11.5)),
+                            )
+                            .changed()
+                        {
+                            settings_dirty = true;
+                        }
+                    } else {
+                        let cur_br = self.manhattan_view.settings.gh_branch.clone();
+                        egui::ComboBox::from_id_salt("manhattan_gh_branch")
+                            .selected_text(RichText::new(&cur_br).monospace().size(11.5))
+                            .show_ui(ui, |ui| {
+                                for br in &self.manhattan_view.branches {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.manhattan_view.settings.gh_branch,
+                                            br.clone(),
+                                            br,
+                                        )
+                                        .changed()
+                                    {
+                                        settings_dirty = true;
+                                        refresh_refs = true;
+                                    }
+                                }
+                            });
+                    }
+                    if theme::term_button(
+                        ui,
+                        palette,
+                        if self.manhattan_view.loading_refs {
+                            "LOADING..."
+                        } else {
+                            "REFRESH REFS"
+                        },
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                        && !self.manhattan_view.loading_refs
+                    {
+                        refresh_refs = true;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("COMMIT / REF:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink_muted),
+                    );
+                    if !self.manhattan_view.commits.is_empty() {
+                        let preview = if self.manhattan_view.selected_ref.is_empty() {
+                            "select commit...".to_string()
+                        } else {
+                            self.manhattan_view.selected_ref.clone()
+                        };
+                        egui::ComboBox::from_id_salt("manhattan_gh_commit")
+                            .selected_text(RichText::new(&preview).monospace().size(11.5))
+                            .width(310.0)
+                            .show_ui(ui, |ui| {
+                                for c in &self.manhattan_view.commits {
+                                    let short_msg: String = c.message.chars().take(48).collect();
+                                    let lbl =
+                                        format!("{} · {} · {}", c.short_sha, c.date, short_msg);
+                                    if ui
+                                        .selectable_label(
+                                            self.manhattan_view.selected_ref == c.short_sha
+                                                || self.manhattan_view.selected_ref == c.sha,
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.manhattan_view.selected_ref = c.short_sha.clone();
+                                        self.manhattan_view.selected_ref_msg = c.message.clone();
+                                    }
+                                }
+                            });
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manhattan_view.selected_ref)
+                            .desired_width(120.0)
+                            .hint_text("SHA / tag / branch")
+                            .font(egui::FontId::monospace(11.5)),
+                    );
+                    let can_build = !self.manhattan_view.building
+                        && !self.manhattan_view.selected_ref.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_build,
+                            egui::Button::new(
+                                RichText::new("BUILD & USE").monospace().size(11.5).strong(),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        build_ref = Some((
+                            self.manhattan_view.selected_ref.trim().to_string(),
+                            self.manhattan_view.selected_ref_msg.clone(),
+                        ));
+                    }
+                });
+                ui.label(
+                    RichText::new("Builds rust/engine straight from GitHub into shared/manhattan/builds/. External upstream builds run offline worker <port> <names>.")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+            }
+        });
+        ui.add_space(6.0);
 
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
@@ -520,11 +933,14 @@ impl MubApp {
             ui.horizontal(|ui| {
                 let title = match focus_snap {
                     Some(s) => format!("ENGINE LOGS · {}", s.username),
-                    None => "ENGINE LOGS · ALL WORKERS".to_string(),
+                    None => "ENGINE LOGS · ALL WORKERS / BUILD".to_string(),
                 };
                 theme::section_header(ui, palette, &title, palette.focus);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                        if self.manhattan_view.log_account_id.is_none() {
+                            self.manhattan_view.source_logs.clear();
+                        }
                         self.manhattan_mgr
                             .clear_logs(self.manhattan_view.log_account_id.as_deref());
                     }
@@ -546,6 +962,14 @@ impl MubApp {
                             );
                         }
                     } else {
+                        for line in &self.manhattan_view.source_logs {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.focus),
+                            );
+                        }
                         for s in &snapshots {
                             for line in &s.logs {
                                 ui.label(
@@ -560,14 +984,86 @@ impl MubApp {
                 });
         });
 
+        if let Some(del_id) = delete_build_id {
+            match delete_manhattan_build(&self.paths, &del_id) {
+                Ok(()) => {
+                    self.manhattan_view.installed_builds =
+                        list_installed_manhattan_builds(&self.paths);
+                    self.manhattan_view.settings.engine_source = "builtin".to_string();
+                    settings_dirty = true;
+                    self.push_toast(ToastTone::Warn, format!("Deleted cached build {del_id}"));
+                }
+                Err(e) => {
+                    self.push_toast(ToastTone::Danger, format!("Delete failed: {e}"));
+                }
+            }
+        }
+        if refresh_refs {
+            self.manhattan_view.loading_refs = true;
+            let repo = self.manhattan_view.settings.gh_repo.clone();
+            let branch = self.manhattan_view.settings.gh_branch.clone();
+            let tok = self.settings.effective_github_update_token();
+            let tx = self.manhattan_view.src_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let (branches, commits) = tokio::join!(
+                    list_manhattan_branches(&repo, tok.as_deref()),
+                    list_manhattan_commits(&repo, &branch, tok.as_deref(), 20),
+                );
+                let _ = tx.send(ManhattanSourceEvent::RefsLoaded {
+                    branches: branches.map_err(|e| e.to_string()),
+                    commits: commits.map_err(|e| e.to_string()),
+                });
+                ctx_c.request_repaint();
+            });
+        }
+        if let Some((git_ref, msg)) = build_ref {
+            self.manhattan_view.building = true;
+            self.manhattan_view.log_account_id = None;
+            self.manhattan_view.source_logs.clear();
+            let repo = self.manhattan_view.settings.gh_repo.clone();
+            let tok = self.settings.effective_github_update_token();
+            let paths = self.paths.clone();
+            let tx = self.manhattan_view.src_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let tx_log = tx.clone();
+                let ctx_log = ctx_c.clone();
+                let res = build_manhattan_from_github(
+                    &paths,
+                    &repo,
+                    &git_ref,
+                    &msg,
+                    tok.as_deref(),
+                    move |line| {
+                        let _ = tx_log.send(ManhattanSourceEvent::BuildLog(line));
+                        ctx_log.request_repaint();
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(ManhattanSourceEvent::BuildFinished(res));
+                ctx_c.request_repaint();
+            });
+        }
+
         if settings_dirty {
             self.manhattan_view.save(&self.paths);
         }
         if stop_all_clicked {
             let n = self.manhattan_mgr.stop_all();
+            let mut ext_stopped = false;
+            if let Some(kill_tx) = self.manhattan_view.ext_kill_tx.take() {
+                let _ = kill_tx.send(true);
+                ext_stopped = true;
+            }
             self.push_toast(
                 ToastTone::Warn,
-                format!("Stopped {n} Manhattan Rust bot(s)."),
+                if ext_stopped {
+                    format!("Stopped {n} built-in bot(s) and external worker.")
+                } else {
+                    format!("Stopped {n} Manhattan Rust bot(s).")
+                },
             );
         }
         for id in stop_ids {
@@ -588,6 +1084,89 @@ impl MubApp {
             }
         };
         self.manhattan_view.save(&self.paths);
+
+        // If an upstream cached GitHub build is selected, spawn it directly as a sidecar.
+        if self.manhattan_view.settings.engine_source != "builtin" {
+            let Some(build) =
+                resolve_manhattan_build(&self.paths, &self.manhattan_view.settings.engine_source)
+            else {
+                self.push_toast(
+                    ToastTone::Danger,
+                    "Selected GitHub Manhattan build was not found on disk. Rebuild it or switch to Built-in.",
+                );
+                return;
+            };
+            if let Some(prev) = self.manhattan_view.ext_kill_tx.take() {
+                let _ = prev.send(true);
+            }
+            let names: Vec<String> = accounts.iter().map(|a| a.username.clone()).collect();
+            let (kill_tx, mut kill_rx) = tokio::sync::watch::channel(false);
+            self.manhattan_view.ext_kill_tx = Some(kill_tx);
+            self.manhattan_view.ext_running = true;
+            self.manhattan_view.log_account_id = None;
+            self.manhattan_view.push_source_log(format!(
+                "Launching external Manhattan {} -> worker {port} {}",
+                build.id,
+                names.join(" ")
+            ));
+            let tx = self.manhattan_view.src_tx.clone();
+            let ctx_ref = ctx.clone();
+            self.rt.spawn(async move {
+                let mut cmd = tokio::process::Command::new(&build.binary_path);
+                cmd.arg("worker")
+                    .arg(port.to_string())
+                    .args(&names)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000);
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(ManhattanSourceEvent::ExtExited(format!(
+                            "Failed to launch external Manhattan: {e}"
+                        )));
+                        ctx_ref.request_repaint();
+                        return;
+                    }
+                };
+                if let Some(out) = child.stdout.take() {
+                    let tx_o = tx.clone();
+                    let ctx_o = ctx_ref.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(out).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let _ = tx_o.send(ManhattanSourceEvent::ExtLog(line));
+                            ctx_o.request_repaint();
+                        }
+                    });
+                }
+                if let Some(err) = child.stderr.take() {
+                    let tx_e = tx.clone();
+                    let ctx_e = ctx_ref.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(err).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let _ = tx_e.send(ManhattanSourceEvent::ExtLog(line));
+                            ctx_e.request_repaint();
+                        }
+                    });
+                }
+                let msg = tokio::select! {
+                    status = child.wait() => match status {
+                        Ok(s) => format!("External Manhattan exited ({s})"),
+                        Err(e) => format!("External Manhattan wait error: {e}"),
+                    },
+                    _ = kill_rx.changed() => {
+                        let _ = child.kill().await;
+                        "External Manhattan stopped.".to_string()
+                    }
+                };
+                let _ = tx.send(ManhattanSourceEvent::ExtExited(msg));
+                ctx_ref.request_repaint();
+            });
+            return;
+        }
 
         let mode = self.manhattan_view.settings.mode;
         let tags = self.manhattan_view.settings.parsed_tags();

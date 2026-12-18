@@ -21,6 +21,10 @@ pub struct ManhattanSettings {
     pub draft_corners: [[i32; 3]; 2],
     pub draft_grid_size: i32,
     pub draft_workers: u32,
+    /// `"builtin"` or `"build:<short_sha>"` for a cached upstream GitHub build.
+    pub engine_source: String,
+    pub gh_repo: String,
+    pub gh_branch: String,
 }
 
 impl Default for ManhattanSettings {
@@ -34,6 +38,9 @@ impl Default for ManhattanSettings {
             draft_corners: [[0, 64, 0], [47, 66, 47]],
             draft_grid_size: 16,
             draft_workers: 4,
+            engine_source: "builtin".to_string(),
+            gh_repo: crate::manhattan_source::DEFAULT_MANHATTAN_REPO.to_string(),
+            gh_branch: crate::manhattan_source::DEFAULT_MANHATTAN_BRANCH.to_string(),
         }
     }
 }
