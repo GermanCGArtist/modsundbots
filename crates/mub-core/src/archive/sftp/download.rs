@@ -1,12 +1,13 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -23,6 +24,8 @@ use super::client::{SftpClient, SftpEntry, join_remote_path};
 
 const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_CONCURRENCY: usize = 4;
+const MAX_FILE_RETRIES: usize = 6;
+const LARGE_FILE_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum SftpProgressEvent {
@@ -115,6 +118,7 @@ pub fn detect_archive_mode(
 struct RemoteFileTask {
     remote_path: String,
     local_rel: PathBuf,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -144,6 +148,108 @@ fn remote_leaf_name(remote_path: &str) -> Result<String> {
     sanitize_filename(leaf)
 }
 
+fn is_retryable_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "sender dropped",
+        "session closed",
+        "timeout",
+        "timed out",
+        "unexpected eof",
+        "connection reset",
+        "broken pipe",
+        "disconnect",
+        "channel closed",
+        "ssh connection",
+        "ssh transport",
+        "connection aborted",
+        "not connected",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_retryable_io_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::TimedOut
+        | ErrorKind::Interrupted
+        | ErrorKind::NotConnected => true,
+        ErrorKind::PermissionDenied | ErrorKind::NotFound | ErrorKind::InvalidInput => false,
+        _ => is_retryable_message(&err.to_string()),
+    }
+}
+
+fn is_retryable_mub_error(err: &MubError) -> bool {
+    match err {
+        MubError::Auth(_)
+        | MubError::SftpHostKeyUnknown { .. }
+        | MubError::SftpHostKeyMismatch { .. }
+        | MubError::ArchiveCancelled => false,
+        MubError::Io(io_err) => is_retryable_io_error(io_err),
+        MubError::Sftp(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("no such file")
+                || lower.contains("permission denied")
+                || lower.contains("was disconnected")
+            {
+                return false;
+            }
+            is_retryable_message(msg)
+        }
+        _ => false,
+    }
+}
+
+async fn sleep_with_cancel(
+    total: Duration,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+) -> bool {
+    let step = Duration::from_millis(200);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total {
+        if check_pause_cancel(pause, cancel).await {
+            return true;
+        }
+        let slice = (total - elapsed).min(step);
+        tokio::time::sleep(slice).await;
+        elapsed += slice;
+    }
+    check_pause_cancel(pause, cancel).await
+}
+
+async fn metadata_with_reconnect(
+    client: &SftpClient,
+    path: &str,
+) -> Result<russh_sftp::client::fs::Metadata> {
+    let session_gen = client.session_generation().await;
+    match client.metadata(path).await {
+        Ok(m) => Ok(m),
+        Err(e) if is_retryable_mub_error(&e) => {
+            client.reconnect_if_stale(session_gen).await?;
+            client.metadata(path).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn list_dir_with_reconnect(client: &SftpClient, path: &str) -> Result<Vec<SftpEntry>> {
+    let session_gen = client.session_generation().await;
+    match client.list_dir(path).await {
+        Ok(entries) => Ok(entries),
+        Err(e) if is_retryable_mub_error(&e) => {
+            client.reconnect_if_stale(session_gen).await?;
+            client.list_dir(path).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn walk_remote_entries(
     client: &SftpClient,
     remote_paths: &[String],
@@ -168,7 +274,7 @@ async fn walk_remote_entries(
         let rel = sanitize_rel_path(&leaf)?;
         manifest.top_local_paths.push(dest_dir.join(&rel));
 
-        let meta = client.metadata(remote).await?;
+        let meta = metadata_with_reconnect(client, remote).await?;
         if meta.is_dir() {
             manifest.dirs_to_create.push(rel.clone());
             dir_queue.push_back((remote.to_string(), rel));
@@ -178,6 +284,7 @@ async fn walk_remote_entries(
             manifest.files.push(RemoteFileTask {
                 remote_path: remote.to_string(),
                 local_rel: rel,
+                size,
             });
         }
     }
@@ -186,7 +293,7 @@ async fn walk_remote_entries(
         if check_pause_cancel(pause, cancel).await {
             return Ok(None);
         }
-        let entries = client.list_dir(&remote_dir).await?;
+        let entries = list_dir_with_reconnect(client, &remote_dir).await?;
         for entry in entries {
             if check_pause_cancel(pause, cancel).await {
                 return Ok(None);
@@ -201,6 +308,7 @@ async fn walk_remote_entries(
                 manifest.files.push(RemoteFileTask {
                     remote_path: entry.path,
                     local_rel: child_rel,
+                    size: entry.size,
                 });
             }
         }
@@ -220,14 +328,17 @@ async fn walk_remote_entries(
     Ok(Some(manifest))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_single_file(
     client: &SftpClient,
     remote_path: &str,
     local_path: &Path,
+    expected_size: u64,
     pause: &AtomicBool,
     cancel: &AtomicBool,
     bytes_done: &AtomicU64,
     current_file: &AsyncMutex<String>,
+    progress_tx: &mpsc::UnboundedSender<SftpProgressEvent>,
 ) -> Result<bool> {
     if let Some(parent) = local_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -250,39 +361,238 @@ async fn download_single_file(
             .unwrap_or("download")
     );
     let part_path = local_path.with_file_name(part_name);
+    let _ = tokio::fs::remove_file(&part_path).await;
 
-    let mut remote_file = client.open_read(remote_path).await?;
-    let local_file = tokio::fs::File::create(&part_path).await?;
-    let mut writer = BufWriter::with_capacity(DOWNLOAD_CHUNK_BYTES, local_file);
-    let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut file_bytes_counted: u64 = 0;
+    let mut attempt: usize = 0;
 
     loop {
         if check_pause_cancel(pause, cancel).await {
-            drop(writer);
             let _ = tokio::fs::remove_file(&part_path).await;
             return Ok(false);
         }
-        let n = match remote_file.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
+
+        let mut disk_offset = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if file_bytes_counted > disk_offset {
+            bytes_done.fetch_sub(file_bytes_counted - disk_offset, Ordering::Relaxed);
+            file_bytes_counted = disk_offset;
+        } else if disk_offset > file_bytes_counted {
+            bytes_done.fetch_add(disk_offset - file_bytes_counted, Ordering::Relaxed);
+            file_bytes_counted = disk_offset;
+        }
+
+        let mut failed_gen = client.session_generation().await;
+        let open_res = client.open_read_with_gen(remote_path).await;
+        let (mut remote_file, session_gen) = match open_res {
+            Ok(pair) => pair,
             Err(e) => {
-                drop(writer);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(MubError::Sftp(format!(
-                    "Read failed for '{remote_path}': {e}"
+                if !is_retryable_mub_error(&e) || attempt >= MAX_FILE_RETRIES {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(e);
+                }
+                attempt += 1;
+                let delay_secs = (2u64 << (attempt - 1).min(4)).min(30);
+                let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                    "SFTP: open dropped on '{remote_path}' ({e}); reconnecting in {delay_secs}s (attempt {attempt}/{MAX_FILE_RETRIES}, resuming from {})...",
+                    fmt_bytes_short(disk_offset)
                 )));
+                if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Ok(false);
+                }
+                match client.reconnect_if_stale(failed_gen).await {
+                    Ok(_) => {
+                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                            "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
+                            client.host(),
+                            client.port(),
+                            fmt_bytes_short(disk_offset)
+                        )));
+                    }
+                    Err(re) => {
+                        if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            return Err(re);
+                        }
+                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                            "SFTP: reconnect attempt {attempt}/{MAX_FILE_RETRIES} failed ({re}); will retry..."
+                        )));
+                    }
+                }
+                continue;
             }
         };
-        if let Err(e) = writer.write_all(&buf[..n]).await {
-            drop(writer);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(MubError::Io(e));
-        }
-        bytes_done.fetch_add(n as u64, Ordering::Relaxed);
-    }
+        failed_gen = session_gen;
 
-    writer.flush().await?;
-    drop(writer);
+        if disk_offset > 0 {
+            let mut size_changed = false;
+            if let Ok(meta) = remote_file.metadata().await
+                && let Some(remote_sz) = meta.size
+                && ((expected_size > 0 && remote_sz != expected_size) || disk_offset > remote_sz)
+            {
+                size_changed = true;
+                let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                    "SFTP: remote file '{remote_path}' changed size ({} -> {}); restarting from 0...",
+                    fmt_bytes_short(expected_size),
+                    fmt_bytes_short(remote_sz)
+                )));
+            }
+
+            if size_changed {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                if file_bytes_counted > 0 {
+                    bytes_done.fetch_sub(file_bytes_counted, Ordering::Relaxed);
+                    file_bytes_counted = 0;
+                }
+                disk_offset = 0;
+            } else if let Err(e) = remote_file.seek(SeekFrom::Start(disk_offset)).await {
+                let reason = client.last_disconnect_reason().await;
+                let err_detail = match reason {
+                    Some(r) => format!("{e} ({r})"),
+                    None => e.to_string(),
+                };
+                if !is_retryable_io_error(&e) || attempt >= MAX_FILE_RETRIES {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(MubError::Sftp(format!(
+                        "Seek failed for '{remote_path}' at {disk_offset}: {err_detail}"
+                    )));
+                }
+                attempt += 1;
+                let delay_secs = (2u64 << (attempt - 1).min(4)).min(30);
+                let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                    "SFTP: seek dropped on '{remote_path}' ({err_detail}); reconnecting in {delay_secs}s (attempt {attempt}/{MAX_FILE_RETRIES}, resuming from {})...",
+                    fmt_bytes_short(disk_offset)
+                )));
+                if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Ok(false);
+                }
+                match client.reconnect_if_stale(failed_gen).await {
+                    Ok(_) => {
+                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                            "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
+                            client.host(),
+                            client.port(),
+                            fmt_bytes_short(disk_offset)
+                        )));
+                    }
+                    Err(re) => {
+                        if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            return Err(re);
+                        }
+                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                            "SFTP: reconnect attempt {attempt}/{MAX_FILE_RETRIES} failed ({re}); will retry..."
+                        )));
+                    }
+                }
+                continue;
+            }
+        }
+
+        let local_file = if disk_offset == 0 {
+            tokio::fs::File::create(&part_path).await?
+        } else {
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(&part_path)
+                .await?;
+            f.set_len(disk_offset).await?;
+            f.seek(SeekFrom::Start(disk_offset)).await?;
+            f
+        };
+        let mut writer = BufWriter::with_capacity(DOWNLOAD_CHUNK_BYTES, local_file);
+        let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+        let mut retry_err_detail: Option<String> = None;
+
+        loop {
+            if check_pause_cancel(pause, cancel).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Ok(false);
+            }
+            let n = match remote_file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = writer.flush().await;
+                    let reason = client.last_disconnect_reason().await;
+                    let err_detail = match reason {
+                        Some(r) => format!("{e} ({r})"),
+                        None => e.to_string(),
+                    };
+                    if !is_retryable_io_error(&e) || attempt >= MAX_FILE_RETRIES {
+                        drop(writer);
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        let suffix = if attempt > 0 {
+                            format!(" after {attempt} reconnect attempt(s)")
+                        } else {
+                            String::new()
+                        };
+                        return Err(MubError::Sftp(format!(
+                            "Read failed for '{remote_path}'{suffix}: {err_detail}"
+                        )));
+                    }
+                    retry_err_detail = Some(err_detail);
+                    break;
+                }
+            };
+            if let Err(e) = writer.write_all(&buf[..n]).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(MubError::Io(e));
+            }
+            bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+            file_bytes_counted = file_bytes_counted.saturating_add(n as u64);
+        }
+
+        if let Some(err_detail) = retry_err_detail {
+            drop(writer);
+            drop(remote_file);
+            attempt += 1;
+            let delay_secs = (2u64 << (attempt - 1).min(4)).min(30);
+            let resume_from = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                "SFTP: connection dropped on '{remote_path}' ({err_detail}); reconnecting in {delay_secs}s (attempt {attempt}/{MAX_FILE_RETRIES}, resuming from {})...",
+                fmt_bytes_short(resume_from)
+            )));
+            if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Ok(false);
+            }
+            match client.reconnect_if_stale(failed_gen).await {
+                Ok(_) => {
+                    let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                        "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
+                        client.host(),
+                        client.port(),
+                        fmt_bytes_short(resume_from)
+                    )));
+                }
+                Err(re) => {
+                    if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        return Err(re);
+                    }
+                    let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                        "SFTP: reconnect attempt {attempt}/{MAX_FILE_RETRIES} failed ({re}); will retry..."
+                    )));
+                }
+            }
+            continue;
+        }
+
+        writer.flush().await?;
+        drop(writer);
+        break;
+    }
 
     if tokio::fs::try_exists(local_path).await.unwrap_or(false) {
         let _ = tokio::fs::remove_file(local_path).await;
@@ -317,7 +627,7 @@ pub async fn download_remote_entries(
         remote_paths.len()
     )));
 
-    let Some(manifest) = walk_remote_entries(
+    let Some(mut manifest) = walk_remote_entries(
         &client,
         &remote_paths,
         &dest_dir,
@@ -340,6 +650,11 @@ pub async fn download_remote_entries(
         tokio::fs::create_dir_all(dest_dir.join(rel_dir)).await?;
     }
 
+    // Download smaller files first so large (>= 100 MiB) files don't occupy all worker slots behind large_file_sem.
+    manifest
+        .files
+        .sort_by_key(|f| f.size >= LARGE_FILE_THRESHOLD_BYTES);
+
     let files_total = manifest.files.len();
     let bytes_total = manifest.total_bytes;
     let _ = progress_tx.send(SftpProgressEvent::Log(format!(
@@ -354,6 +669,7 @@ pub async fn download_remote_entries(
         concurrency.clamp(1, 8)
     };
     let semaphore = Arc::new(Semaphore::new(workers));
+    let large_file_sem = Arc::new(Semaphore::new(1));
     let bytes_done = Arc::new(AtomicU64::new(0));
     let files_done = Arc::new(AtomicUsize::new(0));
     let current_file = Arc::new(AsyncMutex::new(String::new()));
@@ -390,6 +706,17 @@ pub async fn download_remote_entries(
 
     let mut join_set = JoinSet::new();
     for task in manifest.files {
+        let large_permit = if task.size >= LARGE_FILE_THRESHOLD_BYTES {
+            Some(
+                large_file_sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| MubError::Sftp(format!("Large-file semaphore closed: {e}")))?,
+            )
+        } else {
+            None
+        };
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -402,16 +729,20 @@ pub async fn download_remote_entries(
         let b_done = Arc::clone(&bytes_done);
         let f_done = Arc::clone(&files_done);
         let cur_f = Arc::clone(&current_file);
+        let p_tx = progress_tx.clone();
         join_set.spawn(async move {
+            let _large_permit = large_permit;
             let _permit = permit;
             let ok = download_single_file(
                 &cli,
                 &task.remote_path,
                 &dst,
+                task.size,
                 &p_flag,
                 &c_flag,
                 &b_done,
                 &cur_f,
+                &p_tx,
             )
             .await?;
             if ok {
@@ -570,64 +901,23 @@ fn build_single_snapshot_item(label: &str, snapshot_dir: &Path) -> ArchiveQueueI
     }
 }
 
-/// Download selected remote entries into staging, archive them into `cfg` (Soho or Restic),
-/// and clean up temporary staging files afterward.
-#[allow(clippy::too_many_arguments)]
-pub async fn download_and_archive_from_sftp(
-    client: Arc<SftpClient>,
-    remote_paths: Vec<String>,
-    mode: SftpArchiveMode,
-    existing_day_tags: HashSet<String>,
-    cfg: ArchiveRepoConfig,
-    tools_dir: PathBuf,
-    default_staging: PathBuf,
-    concurrency: usize,
-    pause: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
+fn spawn_sftp_progress_bridge(
+    stage_label: String,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
+) -> (
+    mpsc::UnboundedSender<SftpProgressEvent>,
+    tokio::task::JoinHandle<()>,
 ) {
-    let base_staging = cfg.effective_staging_dir(&default_staging);
-    let batch_id = &Uuid::new_v4().to_string()[..8];
-    let batch_dir = base_staging.join(format!("sftp_{batch_id}"));
-
-    let (download_dest, single_label) = match &mode {
-        SftpArchiveMode::SingleSnapshot { label } => {
-            let safe_label = match sanitize_filename(label) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
-                    return;
-                }
-            };
-            (batch_dir.join(&safe_label), Some(safe_label))
-        }
-        SftpArchiveMode::PerItemScan => (batch_dir.clone(), None),
-    };
-
-    let stage_label = single_label
-        .clone()
-        .unwrap_or_else(|| format!("{} item(s)", remote_paths.len()));
-
-    let _ = progress_tx.send(ArchiveProgressEvent::Stage {
-        index: 1,
-        total: 1,
-        label: stage_label.clone(),
-        message: format!("Downloading from SFTP ({})...", client.host()),
-    });
-
-    // Bridge SFTP progress events into ArchiveProgressEvent.
     let (sftp_tx, mut sftp_rx) = mpsc::unbounded_channel();
-    let bridge_tx = progress_tx.clone();
-    let bridge_label = stage_label.clone();
-    let bridge_task = tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         while let Some(ev) = sftp_rx.recv().await {
             match ev {
                 SftpProgressEvent::Scanning {
                     files_found,
                     bytes_found,
                 } => {
-                    let _ = bridge_tx.send(ArchiveProgressEvent::ItemProgress {
-                        label: bridge_label.clone(),
+                    let _ = progress_tx.send(ArchiveProgressEvent::ItemProgress {
+                        label: stage_label.clone(),
                         phase: "SFTP SCAN".into(),
                         percent: 0.0,
                         detail: format!("{files_found} file(s), {}", fmt_bytes_short(bytes_found)),
@@ -654,8 +944,8 @@ pub async fn download_and_archive_from_sftp(
                     } else {
                         format!(" · {current_file}")
                     };
-                    let _ = bridge_tx.send(ArchiveProgressEvent::ItemProgress {
-                        label: bridge_label.clone(),
+                    let _ = progress_tx.send(ArchiveProgressEvent::ItemProgress {
+                        label: stage_label.clone(),
                         phase: "SFTP DL".into(),
                         percent: pct,
                         detail: format!(
@@ -666,12 +956,301 @@ pub async fn download_and_archive_from_sftp(
                     });
                 }
                 SftpProgressEvent::Log(msg) => {
-                    let _ = bridge_tx.send(ArchiveProgressEvent::Log(msg));
+                    let _ = progress_tx.send(ArchiveProgressEvent::Log(msg));
                 }
                 SftpProgressEvent::Completed { .. } | SftpProgressEvent::Error(_) => {}
             }
         }
     });
+    (sftp_tx, handle)
+}
+
+/// Download selected remote entries into staging, archive them into `cfg` (Soho or Restic),
+/// and clean up temporary staging files afterward.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_and_archive_from_sftp(
+    client: Arc<SftpClient>,
+    remote_paths: Vec<String>,
+    mode: SftpArchiveMode,
+    mut existing_day_tags: HashSet<String>,
+    cfg: ArchiveRepoConfig,
+    tools_dir: PathBuf,
+    default_staging: PathBuf,
+    concurrency: usize,
+    pause: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
+) {
+    let base_staging = cfg.effective_staging_dir(&default_staging);
+    let batch_id = &Uuid::new_v4().to_string()[..8];
+    let batch_dir = base_staging.join(format!("sftp_{batch_id}"));
+
+    if matches!(mode, SftpArchiveMode::PerItemScan) && remote_paths.len() > 1 {
+        let total_remote = remote_paths.len();
+        let mut total_processed = 0usize;
+        let mut total_raw = 0u64;
+        let mut total_packed_added = 0u64;
+        let mut was_cancelled = false;
+
+        for (idx, remote_path) in remote_paths.into_iter().enumerate() {
+            if check_pause_cancel(&pause, &cancel).await {
+                was_cancelled = true;
+                break;
+            }
+
+            let item_label = remote_leaf_name(&remote_path).unwrap_or_else(|_| remote_path.clone());
+            let item_dir = batch_dir.join(format!("item_{:03}", idx + 1));
+
+            let _ = progress_tx.send(ArchiveProgressEvent::Stage {
+                index: idx + 1,
+                total: total_remote,
+                label: item_label.clone(),
+                message: format!("Downloading from SFTP ({})...", client.host()),
+            });
+
+            let (sftp_tx, bridge_task) =
+                spawn_sftp_progress_bridge(item_label.clone(), progress_tx.clone());
+            let dl_res = download_remote_entries(
+                Arc::clone(&client),
+                vec![remote_path.clone()],
+                item_dir.clone(),
+                concurrency,
+                Arc::clone(&pause),
+                Arc::clone(&cancel),
+                sftp_tx,
+            )
+            .await;
+            let _ = bridge_task.await;
+
+            match dl_res {
+                Err(MubError::ArchiveCancelled) => {
+                    let _ = remove_dir_all_with_retry_async(&item_dir).await;
+                    was_cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = remove_dir_all_with_retry_async(&item_dir).await;
+                    let _ = remove_dir_all_with_retry_async(&batch_dir).await;
+                    if total_processed > 0 {
+                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                            "SFTP: {total_processed} earlier item(s) were already archived before failure."
+                        )));
+                    }
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                        "SFTP download failed: {e}"
+                    )));
+                    return;
+                }
+                Ok(downloaded_top_paths) => {
+                    let mut items = scan_dropped_paths(&downloaded_top_paths, &existing_day_tags);
+                    for it in &mut items {
+                        if !it.already_in_repo && it.mode != ArchiveItemMode::EmptySkip {
+                            it.selected = true;
+                        }
+                    }
+
+                    if items.is_empty() {
+                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                            "Warning: nothing archivable found in '{item_label}'; skipping."
+                        )));
+                        let _ = remove_dir_all_with_retry_async(&item_dir).await;
+                        continue;
+                    }
+
+                    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+                    let outer_tx = progress_tx.clone();
+                    let outer_idx = idx + 1;
+                    let fwd_task = tokio::spawn(async move {
+                        let mut sub_processed = 0usize;
+                        let mut sub_raw = 0u64;
+                        let mut sub_packed = 0u64;
+                        let mut sub_cancelled = false;
+                        let mut sub_err: Option<String> = None;
+                        let mut finished_labels: Vec<String> = Vec::new();
+
+                        while let Some(ev) = sub_rx.recv().await {
+                            match ev {
+                                ArchiveProgressEvent::Stage {
+                                    index,
+                                    total,
+                                    label,
+                                    message,
+                                } => {
+                                    let (mapped_idx, mapped_tot) = if total == 1 {
+                                        (outer_idx, total_remote)
+                                    } else {
+                                        (index, total)
+                                    };
+                                    let _ = outer_tx.send(ArchiveProgressEvent::Stage {
+                                        index: mapped_idx,
+                                        total: mapped_tot,
+                                        label,
+                                        message,
+                                    });
+                                }
+                                ArchiveProgressEvent::ItemFinished {
+                                    index,
+                                    total,
+                                    label,
+                                    mode,
+                                    snapshot_id,
+                                    raw_bytes,
+                                    packed_added,
+                                    elapsed_secs,
+                                } => {
+                                    finished_labels.push(label.clone());
+                                    let (mapped_idx, mapped_tot) = if total == 1 {
+                                        (outer_idx, total_remote)
+                                    } else {
+                                        (index, total)
+                                    };
+                                    let _ = outer_tx.send(ArchiveProgressEvent::ItemFinished {
+                                        index: mapped_idx,
+                                        total: mapped_tot,
+                                        label,
+                                        mode,
+                                        snapshot_id,
+                                        raw_bytes,
+                                        packed_added,
+                                        elapsed_secs,
+                                    });
+                                }
+                                ArchiveProgressEvent::ItemSkipped {
+                                    index,
+                                    total,
+                                    label,
+                                    reason,
+                                } => {
+                                    let (mapped_idx, mapped_tot) = if total == 1 {
+                                        (outer_idx, total_remote)
+                                    } else {
+                                        (index, total)
+                                    };
+                                    let _ = outer_tx.send(ArchiveProgressEvent::ItemSkipped {
+                                        index: mapped_idx,
+                                        total: mapped_tot,
+                                        label,
+                                        reason,
+                                    });
+                                }
+                                ArchiveProgressEvent::Completed {
+                                    processed,
+                                    total_raw,
+                                    total_packed_added,
+                                    cancelled,
+                                } => {
+                                    sub_processed = sub_processed.saturating_add(processed);
+                                    sub_raw = sub_raw.saturating_add(total_raw);
+                                    sub_packed = sub_packed.saturating_add(total_packed_added);
+                                    sub_cancelled = sub_cancelled || cancelled;
+                                }
+                                ArchiveProgressEvent::Error(err) => {
+                                    sub_err = Some(err.clone());
+                                    let _ = outer_tx.send(ArchiveProgressEvent::Error(err));
+                                }
+                                other => {
+                                    let _ = outer_tx.send(other);
+                                }
+                            }
+                        }
+
+                        (
+                            sub_processed,
+                            sub_raw,
+                            sub_packed,
+                            sub_cancelled,
+                            sub_err,
+                            finished_labels,
+                        )
+                    });
+
+                    run_archive_queue(
+                        cfg.clone(),
+                        tools_dir.clone(),
+                        default_staging.clone(),
+                        items,
+                        Arc::clone(&pause),
+                        Arc::clone(&cancel),
+                        sub_tx,
+                    )
+                    .await;
+
+                    let (sub_processed, sub_raw, sub_packed, sub_cancelled, sub_err, finished_labels) =
+                        match fwd_task.await {
+                            Ok(res) => res,
+                            Err(e) => (
+                                0,
+                                0,
+                                0,
+                                false,
+                                Some(format!("Archive progress task panicked: {e}")),
+                                Vec::new(),
+                            ),
+                        };
+
+                    let _ = remove_dir_all_with_retry_async(&item_dir).await;
+
+                    for lbl in finished_labels {
+                        existing_day_tags.insert(lbl);
+                    }
+                    total_processed = total_processed.saturating_add(sub_processed);
+                    total_raw = total_raw.saturating_add(sub_raw);
+                    total_packed_added = total_packed_added.saturating_add(sub_packed);
+
+                    if sub_err.is_some() {
+                        let _ = remove_dir_all_with_retry_async(&batch_dir).await;
+                        return;
+                    }
+                    if sub_cancelled {
+                        was_cancelled = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "Warning: failed to clean SFTP staging {}: {e}",
+                batch_dir.display()
+            )));
+        }
+
+        let _ = progress_tx.send(ArchiveProgressEvent::Completed {
+            processed: total_processed,
+            total_raw,
+            total_packed_added,
+            cancelled: was_cancelled,
+        });
+        return;
+    }
+
+    let (download_dest, single_label) = match &mode {
+        SftpArchiveMode::SingleSnapshot { label } => {
+            let safe_label = match sanitize_filename(label) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(e.to_string()));
+                    return;
+                }
+            };
+            (batch_dir.join(&safe_label), Some(safe_label))
+        }
+        SftpArchiveMode::PerItemScan => (batch_dir.clone(), None),
+    };
+
+    let stage_label = single_label
+        .clone()
+        .unwrap_or_else(|| format!("{} item(s)", remote_paths.len()));
+
+    let _ = progress_tx.send(ArchiveProgressEvent::Stage {
+        index: 1,
+        total: 1,
+        label: stage_label.clone(),
+        message: format!("Downloading from SFTP ({})...", client.host()),
+    });
+
+    let (sftp_tx, bridge_task) = spawn_sftp_progress_bridge(stage_label, progress_tx.clone());
 
     let dl_res = download_remote_entries(
         client,

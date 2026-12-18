@@ -11,6 +11,7 @@ pub use download::{
 };
 pub use store::{
     KnownHostEntry, SftpAuthKind, SftpKnownHostsStore, SftpServerConfig, SftpServerStore,
+    normalize_sftp_host_and_port,
 };
 
 #[cfg(test)]
@@ -18,18 +19,48 @@ mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
     use std::fs::{self, File};
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::{Mutex, mpsc};
     use uuid::Uuid;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
 
     use crate::archive::{
         ArchiveEngine, ArchiveProgressEvent, ArchiveRepoConfig, SohoBackupMode,
         init_local_soho_repo, list_soho_stats, restore_soho_snapshot,
     };
     use crate::error::MubError;
+
+    #[test]
+    fn normalize_sftp_host_and_port_handles_schemes_ports_and_ipv6() {
+        assert_eq!(
+            normalize_sftp_host_and_port("sftp://uk28.wisehosting.com:2022", 25624),
+            ("uk28.wisehosting.com".into(), 2022)
+        );
+        assert_eq!(
+            normalize_sftp_host_and_port("  SFTP://user@host.example.com:2022/files/ ", 22),
+            ("host.example.com".into(), 2022)
+        );
+        assert_eq!(
+            normalize_sftp_host_and_port("host.example.com:2022", 22),
+            ("host.example.com".into(), 2022)
+        );
+        assert_eq!(
+            normalize_sftp_host_and_port("play.example.com", 2022),
+            ("play.example.com".into(), 2022)
+        );
+        assert_eq!(
+            normalize_sftp_host_and_port("[::1]:2022", 22),
+            ("::1".into(), 2022)
+        );
+        assert_eq!(
+            normalize_sftp_host_and_port("play.example.com", 0),
+            ("play.example.com".into(), 22)
+        );
+    }
 
     #[test]
     fn sftp_server_store_roundtrip_and_password_persistence() {
@@ -183,20 +214,43 @@ mod tests {
 
     // ---- In-process loopback SSH/SFTP test server ----
 
+    #[derive(Clone, Default)]
+    struct FaultInject {
+        fail_first_conn_after_bytes: Option<u64>,
+        conn_counter: Arc<AtomicUsize>,
+        second_conn_first_offset: Arc<AtomicU64>,
+    }
+
     struct TestSftpFs {
         root: PathBuf,
         next_handle: u64,
         dirs: HashMap<russh_sftp::protocol::SftpHandle, Vec<russh_sftp::protocol::File>>,
         files: HashMap<russh_sftp::protocol::SftpHandle, File>,
+        conn_id: usize,
+        bytes_served: u64,
+        fail_after_bytes: Option<u64>,
+        drop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        second_conn_first_offset: Option<Arc<AtomicU64>>,
     }
 
     impl TestSftpFs {
-        fn new(root: PathBuf) -> Self {
+        fn new(
+            root: PathBuf,
+            conn_id: usize,
+            fail_after_bytes: Option<u64>,
+            drop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            second_conn_first_offset: Option<Arc<AtomicU64>>,
+        ) -> Self {
             Self {
                 root,
                 next_handle: 1,
                 dirs: HashMap::new(),
                 files: HashMap::new(),
+                conn_id,
+                bytes_served: 0,
+                fail_after_bytes,
+                drop_tx,
+                second_conn_first_offset,
             }
         }
 
@@ -354,19 +408,44 @@ mod tests {
             offset: u64,
             len: u32,
         ) -> std::result::Result<russh_sftp::protocol::Data, Self::Error> {
+            if self.conn_id == 2
+                && let Some(slot) = &self.second_conn_first_offset
+            {
+                let _ = slot.compare_exchange(
+                    u64::MAX,
+                    offset,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            if self.conn_id == 1
+                && let Some(limit) = self.fail_after_bytes
+                && self.bytes_served >= limit
+            {
+                if let Some(tx) = self.drop_tx.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+            }
             let file = self
                 .files
                 .get_mut(&handle)
                 .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|_| russh_sftp::protocol::StatusCode::Failure)?;
-            let mut buf = vec![0u8; (len as usize).min(256 * 1024)];
+            let max_chunk = if self.conn_id == 1 && self.fail_after_bytes.is_some() {
+                32 * 1024
+            } else {
+                256 * 1024
+            };
+            let mut buf = vec![0u8; (len as usize).min(max_chunk)];
             let n = file
                 .read(&mut buf)
                 .map_err(|_| russh_sftp::protocol::StatusCode::Failure)?;
             if n == 0 {
                 return Err(russh_sftp::protocol::StatusCode::Eof.into());
             }
+            self.bytes_served = self.bytes_served.saturating_add(n as u64);
             buf.truncate(n);
             Ok(russh_sftp::protocol::Data { id, data: buf })
         }
@@ -389,20 +468,26 @@ mod tests {
 
     struct TestSshServer {
         root: PathBuf,
+        fault: FaultInject,
     }
 
     struct TestSshSession {
         root: PathBuf,
         channels: Arc<Mutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
+        conn_id: usize,
+        fault: FaultInject,
     }
 
     impl russh::server::Server for TestSshServer {
         type Handler = TestSshSession;
 
         fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+            let conn_id = self.fault.conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
             TestSshSession {
                 root: self.root.clone(),
                 channels: Arc::new(Mutex::new(HashMap::new())),
+                conn_id,
+                fault: self.fault.clone(),
             }
         }
     }
@@ -444,9 +529,30 @@ mod tests {
                 && let Some(ch) = self.channels.lock().await.remove(&channel_id)
             {
                 let _ = session.channel_success(channel_id);
-                let fs_handler = TestSftpFs::new(self.root.clone());
-                tokio::spawn(async move {
+                let sess_handle = session.handle();
+                let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+                let fs_handler = TestSftpFs::new(
+                    self.root.clone(),
+                    self.conn_id,
+                    self.fault.fail_first_conn_after_bytes,
+                    Some(drop_tx),
+                    Some(Arc::clone(&self.fault.second_conn_first_offset)),
+                );
+                let sftp_task = tokio::spawn(async move {
                     russh_sftp::server::run(ch.into_stream(), fs_handler).await;
+                });
+                tokio::spawn(async move {
+                    if drop_rx.await.is_ok() {
+                        sftp_task.abort();
+                        let _ = sess_handle.close(channel_id).await;
+                        let _ = sess_handle
+                            .disconnect(
+                                russh::Disconnect::ConnectionLost,
+                                "simulated drop".into(),
+                                "en".into(),
+                            )
+                            .await;
+                    }
                 });
                 return Ok(());
             }
@@ -521,6 +627,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mut srv = TestSshServer {
             root: remote_root.clone(),
+            fault: FaultInject::default(),
         };
         let srv_handle = tokio::spawn(async move {
             let _ = srv.run_on_socket(Arc::new(srv_cfg), &listener).await;
@@ -686,6 +793,241 @@ mod tests {
             .unwrap(),
             b"nether-mca"
         );
+
+        let _ = client.disconnect().await;
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn create_test_world_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let f = File::create(path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_download_auto_reconnects_and_resumes_from_offset() {
+        use russh::server::Server as _;
+
+        let dir = std::env::temp_dir().join(format!("mub_sftp_resume_{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote_server");
+        let dest = dir.join("downloads");
+        fs::create_dir_all(&remote_root).unwrap();
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        fs::write(remote_root.join("big.zip"), &payload).unwrap();
+
+        let host_key = russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let mut srv_cfg = russh::server::Config {
+            auth_rejection_time: std::time::Duration::from_millis(50),
+            ..Default::default()
+        };
+        srv_cfg.keys.push(host_key);
+
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let second_conn_first_offset = Arc::new(AtomicU64::new(u64::MAX));
+        let fault = FaultInject {
+            fail_first_conn_after_bytes: Some(128 * 1024),
+            conn_counter: Arc::clone(&conn_counter),
+            second_conn_first_offset: Arc::clone(&second_conn_first_offset),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut srv = TestSshServer {
+            root: remote_root.clone(),
+            fault,
+        };
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.run_on_socket(Arc::new(srv_cfg), &listener).await;
+        });
+
+        let client = Arc::new(
+            SftpClient::connect(
+                "127.0.0.1",
+                port,
+                "mcadmin",
+                SftpCredentials::Password("secret".into()),
+                HostKeyPolicy::AcceptAny,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+        let out_paths = download_remote_entries(
+            Arc::clone(&client),
+            vec!["/big.zip".into()],
+            dest.clone(),
+            2,
+            pause,
+            cancel,
+            ptx,
+        )
+        .await
+        .unwrap();
+
+        let mut logs = Vec::new();
+        while let Ok(ev) = prx.try_recv() {
+            if let SftpProgressEvent::Log(msg) = ev {
+                logs.push(msg);
+            }
+        }
+
+        assert_eq!(out_paths.len(), 1);
+        assert!(
+            conn_counter.load(Ordering::SeqCst) >= 2,
+            "expected SftpClient to reconnect; logs={logs:?}"
+        );
+        let resumed_offset = second_conn_first_offset.load(Ordering::SeqCst);
+        assert!(
+            resumed_offset > 0 && resumed_offset < payload.len() as u64,
+            "expected resume from non-zero offset, got {resumed_offset}; logs={logs:?}"
+        );
+        assert_eq!(fs::read(dest.join("big.zip")).unwrap(), payload);
+        assert!(!dest.join("big.zip.mub_part").exists());
+        assert!(
+            logs.iter().any(|l| l.contains("reconnecting") && l.contains("resuming from")),
+            "expected reconnect/resume log line, got {logs:?}"
+        );
+
+        let _ = client.disconnect().await;
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_per_item_scan_downloads_and_archives_zips_one_by_one() {
+        use russh::server::Server as _;
+
+        let dir = std::env::temp_dir().join(format!("mub_sftp_per_item_{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote_server");
+        let soho_repo = dir.join("soho_repo");
+        let staging = dir.join("archive_stage");
+        fs::create_dir_all(&remote_root).unwrap();
+
+        create_test_world_zip(
+            &remote_root.join("Day_1.zip"),
+            &[
+                ("world/level.dat", b"level-day-1"),
+                ("world/region/r.0.0.mca", &[0x11u8; 4096]),
+            ],
+        );
+        create_test_world_zip(
+            &remote_root.join("Day_2.zip"),
+            &[
+                ("world/level.dat", b"level-day-2"),
+                ("world/region/r.0.0.mca", &[0x22u8; 4096]),
+            ],
+        );
+
+        let host_key = russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let mut srv_cfg = russh::server::Config {
+            auth_rejection_time: std::time::Duration::from_millis(50),
+            ..Default::default()
+        };
+        srv_cfg.keys.push(host_key);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut srv = TestSshServer {
+            root: remote_root.clone(),
+            fault: FaultInject::default(),
+        };
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.run_on_socket(Arc::new(srv_cfg), &listener).await;
+        });
+
+        let client = Arc::new(
+            SftpClient::connect(
+                "127.0.0.1",
+                port,
+                "mcadmin",
+                SftpCredentials::Password("secret".into()),
+                HostKeyPolicy::AcceptAny,
+            )
+            .await
+            .unwrap(),
+        );
+
+        init_local_soho_repo(&soho_repo).unwrap();
+        let mut cfg = ArchiveRepoConfig::new_soho(
+            "sftp_per_item",
+            "sftp_per_item",
+            Some(soho_repo.clone()),
+            SohoBackupMode::Zstd,
+            None,
+        );
+        cfg.engine = ArchiveEngine::Soho;
+        cfg.min_free_gb = 0.0;
+
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (atx, mut arx) = mpsc::unbounded_channel();
+
+        download_and_archive_from_sftp(
+            Arc::clone(&client),
+            vec!["/Day_1.zip".into(), "/Day_2.zip".into()],
+            SftpArchiveMode::PerItemScan,
+            HashSet::new(),
+            cfg,
+            dir.join("tools"),
+            staging.clone(),
+            2,
+            pause,
+            cancel,
+            atx,
+        )
+        .await;
+
+        let mut completed_events = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = arx.try_recv() {
+            match ev {
+                ArchiveProgressEvent::Completed {
+                    processed,
+                    cancelled,
+                    ..
+                } => completed_events.push((processed, cancelled)),
+                ArchiveProgressEvent::Error(e) => errors.push(e),
+                _ => {}
+            }
+        }
+
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(
+            completed_events,
+            vec![(2, false)],
+            "expected exactly one Completed event with processed=2"
+        );
+        assert!(
+            !dir_has_any_entries(&staging),
+            "expected staging directory to be empty after per-item archiving"
+        );
+
+        let stats = list_soho_stats(&soho_repo).unwrap();
+        let snap_ids: HashSet<String> = stats.snapshots.into_iter().map(|s| s.id).collect();
+        assert_eq!(snap_ids.len(), 2, "expected 2 snapshots, got {snap_ids:?}");
+        assert!(snap_ids.contains("Day_1"), "missing Day_1 in {snap_ids:?}");
+        assert!(snap_ids.contains("Day_2"), "missing Day_2 in {snap_ids:?}");
 
         let _ = client.disconnect().await;
         srv_handle.abort();
