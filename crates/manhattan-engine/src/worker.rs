@@ -4,6 +4,7 @@ use crate::crypto::{
     format_uuid_no_dashes, join_mojang_session, minecraft_server_hash, offline_uuid,
     random_shared_secret, rsa_pkcs1_v15_encrypt,
 };
+use crate::entities::{EntityTracker, TrackedEntity};
 use crate::fleet::{
     CHANNEL, MSG_WELCOME, PACKET_CHUNK, PacketReassembler, WelcomeBody, WorkGrant,
     chunk_report_msg, claim_work_msg, frame_for_wire, heartbeat_msg, hello_msg, phase_ack_msg,
@@ -12,13 +13,16 @@ use crate::movement::{self, Stepper, is_standable, look_at};
 use crate::project::{Project, resolve_section_work};
 use crate::protection::Protection;
 use crate::protocol::{
-    CB_BLOCK_UPDATE, CB_CHUNK_BATCH_FINISHED, CB_CUSTOM_PAYLOAD, CB_DISCONNECT,
-    CB_FORGET_LEVEL_CHUNK, CB_KEEP_ALIVE, CB_LEVEL_CHUNK_WITH_LIGHT, CB_LOGIN, CB_PING,
-    CB_PLAYER_POSITION, CB_RESPAWN, CB_SECTION_BLOCKS_UPDATE, CB_SET_HEALTH, CB_SET_HELD_SLOT,
-    Direction, PROTOCOL, PlayerActionKind, Pose, SB_ACCEPT_TELEPORTATION, SB_CHUNK_BATCH_RECEIVED,
+    CB_ADD_ENTITY, CB_BLOCK_UPDATE, CB_CHUNK_BATCH_FINISHED, CB_CUSTOM_PAYLOAD, CB_DISCONNECT,
+    CB_ENTITY_POSITION_SYNC, CB_FORGET_LEVEL_CHUNK, CB_KEEP_ALIVE, CB_LEVEL_CHUNK_WITH_LIGHT,
+    CB_LOGIN, CB_MOVE_ENTITY_POS, CB_MOVE_ENTITY_POS_ROT, CB_PING, CB_PLAYER_POSITION,
+    CB_REMOVE_ENTITIES, CB_RESPAWN, CB_SECTION_BLOCKS_UPDATE, CB_SET_ENTITY_DATA, CB_SET_HEALTH,
+    CB_SET_HELD_SLOT, CB_TAKE_ITEM_ENTITY, CB_TELEPORT_ENTITY, Direction, PROTOCOL,
+    PlayerActionKind, Pose, SB_ACCEPT_TELEPORTATION, SB_ATTACK, SB_CHUNK_BATCH_RECEIVED,
     SB_CLIENT_COMMAND, SB_CLIENT_TICK_END, SB_CUSTOM_PAYLOAD, SB_KEEP_ALIVE,
     SB_MOVE_PLAYER_POS_ROT, SB_PLAYER_ACTION, SB_PLAYER_LOADED, SB_PONG, SB_PUNCH,
-    SB_SET_CARRIED_ITEM, encode_move_pos_rot, encode_player_action, encode_set_carried_item,
+    SB_SET_CARRIED_ITEM, encode_attack, encode_move_pos_rot, encode_player_action,
+    encode_set_carried_item,
 };
 use crate::wire::{
     Wire, byte_array, encode_packet, num, read_bool, read_byte_array, read_f32, read_packet,
@@ -138,6 +142,73 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Resolve `_minecraft._tcp.<host>` SRV record when connecting to default port 25565 on a domain.
+async fn resolve_minecraft_srv(host: &str, port: u16) -> (String, u16) {
+    if port != 25565
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return (host.to_owned(), port);
+    }
+    let query = format!("_minecraft._tcp.{host}");
+    #[cfg(windows)]
+    let out = {
+        let mut cmd = tokio::process::Command::new("nslookup");
+        cmd.args(["-type=srv", &query]);
+        cmd.creation_flags(0x0800_0000);
+        cmd.output().await.ok()
+    };
+    #[cfg(not(windows))]
+    let out = tokio::process::Command::new("dig")
+        .args(["+short", "SRV", &query])
+        .output()
+        .await
+        .ok();
+    let Some(out) = out.filter(|o| o.status.success()) else {
+        return (host.to_owned(), port);
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    #[cfg(windows)]
+    {
+        let mut srv_port: Option<u16> = None;
+        let mut srv_host: Option<String> = None;
+        for line in stdout.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix("port")
+                && let Some((_, val)) = rest.split_once('=')
+                && let Ok(p) = val.trim().parse::<u16>()
+            {
+                srv_port = Some(p);
+            } else if let Some(rest) = l.strip_prefix("svr hostname")
+                && let Some((_, val)) = rest.split_once('=')
+            {
+                let h = val.trim().trim_end_matches('.');
+                if !h.is_empty() {
+                    srv_host = Some(h.to_owned());
+                }
+            }
+        }
+        if let (Some(h), Some(p)) = (srv_host, srv_port) {
+            return (h, p);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(line) = stdout.lines().next() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4
+                && let Ok(p) = parts[2].parse::<u16>()
+            {
+                let h = parts[3].trim_end_matches('.');
+                if !h.is_empty() {
+                    return (h.to_owned(), p);
+                }
+            }
+        }
+    }
+    (host.to_owned(), port)
+}
+
 async fn connect_play(
     cfg: &BotRunConfig,
     events: &mpsc::UnboundedSender<BotEvent>,
@@ -147,21 +218,28 @@ async fn connect_play(
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
+    let (target_host, target_port) = resolve_minecraft_srv(&cfg.host, cfg.port).await;
+    if target_host != cfg.host || target_port != cfg.port {
+        let _ = events.send(BotEvent::Log(format!(
+            "Resolved SRV {} -> {target_host}:{target_port}",
+            cfg.host
+        )));
+    }
 
     let mut attempts = 0;
     let (mut io, first) = loop {
         attempts += 1;
-        let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))
+        let stream = TcpStream::connect((target_host.as_str(), target_port))
             .await
-            .with_context(|| format!("connect to {}:{}", cfg.host, cfg.port))?;
+            .with_context(|| format!("connect to {target_host}:{target_port}"))?;
         stream.set_nodelay(true)?;
         let mut io = Wire::new(stream);
         io.send(
             0,
             &[
                 var(PROTOCOL),
-                string(&cfg.host),
-                cfg.port.to_be_bytes().to_vec(),
+                string(&target_host),
+                target_port.to_be_bytes().to_vec(),
                 vec![2],
             ]
             .concat(),
@@ -312,6 +390,13 @@ struct WorkerState {
     work_world: WorkWorld,
     health: f32,
     food: i32,
+    air_supply: i32,
+    self_entity_id: i32,
+    entities: EntityTracker,
+    last_attack_tick: u64,
+    kiting_until_tick: u64,
+    last_defend_log_tick: u64,
+    last_defend_mob_id: Option<i32>,
     held_slot: i16,
     block_seq: i32,
     tick_num: u64,
@@ -354,6 +439,13 @@ impl WorkerState {
                 .unwrap_or_else(|_| WorkWorld::new("remote", "minecraft:overworld").unwrap()),
             health: 20.0,
             food: 20,
+            air_supply: 300,
+            self_entity_id: -1,
+            entities: EntityTracker::default(),
+            last_attack_tick: 0,
+            kiting_until_tick: 0,
+            last_defend_log_tick: 0,
+            last_defend_mob_id: None,
             held_slot: 0,
             block_seq: 0,
             tick_num: 0,
@@ -625,7 +717,41 @@ impl WorkerState {
                 self.world.apply_chunk_packet(b)?;
                 self.chunk_seen = true;
             }
+            CB_ADD_ENTITY => {
+                let _ = self.entities.apply_add_entity(b);
+            }
+            CB_REMOVE_ENTITIES => {
+                let _ = self.entities.apply_remove_entities(b);
+            }
+            CB_TAKE_ITEM_ENTITY => {
+                let _ = self.entities.apply_take_item_entity(b);
+            }
+            CB_MOVE_ENTITY_POS => {
+                let _ = self.entities.apply_move_entity(b);
+            }
+            CB_MOVE_ENTITY_POS_ROT => {
+                let _ = self.entities.apply_move_entity(b);
+            }
+            CB_ENTITY_POSITION_SYNC => {
+                let _ = self.entities.apply_position_sync(b);
+            }
+            CB_TELEPORT_ENTITY => {
+                let _ = self.entities.apply_teleport_entity(b);
+            }
+            CB_SET_ENTITY_DATA => {
+                if self.self_entity_id >= 0 {
+                    let _ = self.entities.apply_set_entity_data(
+                        self.self_entity_id,
+                        b,
+                        &mut self.air_supply,
+                    );
+                }
+            }
             CB_LOGIN => {
+                if b.len() >= 4 {
+                    self.self_entity_id = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                self.entities.clear();
                 self.joined = true;
                 if self.mode == EngineMode::Worker {
                     tx_wire
@@ -653,6 +779,7 @@ impl WorkerState {
                 });
             }
             CB_RESPAWN => {
+                self.entities.clear();
                 self.stepper.reset();
                 self.pending_break = None;
                 self.path_target = None;
@@ -680,6 +807,103 @@ impl WorkerState {
             self.loaded = true;
             self.loaded_at = Some(Instant::now());
             self.emit(BotEvent::Connected);
+        }
+        Ok(())
+    }
+
+    fn set_defend_goal(&mut self, goal: (i32, i32, i32)) {
+        let start = self.pose.block_pos();
+        if let Some(path) = movement::find_path(
+            &self.world,
+            start,
+            |x, y, z| x == goal.0 && (y - goal.1).abs() <= 1 && z == goal.2,
+            |x, y, z| (x - goal.0).abs() + (y - goal.1).abs() + (z - goal.2).abs(),
+            128,
+        ) {
+            self.stepper.set_path(path);
+        }
+    }
+
+    async fn step_defend_mob(
+        &mut self,
+        tx_wire: &mut WireWriter,
+        mob: TrackedEntity,
+    ) -> Result<()> {
+        if let Some(pb) = self.pending_break.take() {
+            self.block_seq += 1;
+            let _ = tx_wire
+                .send(
+                    SB_PLAYER_ACTION,
+                    &encode_player_action(
+                        PlayerActionKind::AbortDestroyBlock,
+                        pb.pos.0,
+                        pb.pos.1,
+                        pb.pos.2,
+                        Direction::Up,
+                        self.block_seq,
+                    ),
+                )
+                .await;
+        }
+        let ex = self.pose.xyz[0];
+        let ey = self.pose.xyz[1] + 1.62;
+        let ez = self.pose.xyz[2];
+        let tx = mob.xyz[0];
+        let ty = mob.xyz[1] + 0.9;
+        let tz = mob.xyz[2];
+        let dx = tx - ex;
+        let dy = ty - ey;
+        let dz = tz - ez;
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let (yaw, pitch) = look_at(ex, ey, ez, tx, ty, tz);
+        self.pose.angles = [yaw, pitch];
+
+        if mob.name == "creeper" && self.tick_num < self.kiting_until_tick {
+            let away = (
+                self.pose.xyz[0].floor() as i32 - dx.signum() as i32 * 4,
+                self.pose.xyz[1].floor() as i32,
+                self.pose.xyz[2].floor() as i32 - dz.signum() as i32 * 4,
+            );
+            self.set_defend_goal(away);
+            return Ok(());
+        }
+
+        if dist <= 3.25 {
+            if self.tick_num >= self.last_attack_tick + 13 {
+                tx_wire.send(SB_ATTACK, &encode_attack(mob.id)).await?;
+                tx_wire.send(SB_PUNCH, &[]).await?;
+                self.last_attack_tick = self.tick_num;
+                if mob.name == "creeper" {
+                    self.kiting_until_tick = self.tick_num + 10;
+                }
+                if self.last_defend_mob_id != Some(mob.id)
+                    || self.tick_num >= self.last_defend_log_tick + 40
+                {
+                    self.emit(BotEvent::Log(format!(
+                        "Defending against {} ({dist:.1}m)",
+                        mob.name
+                    )));
+                    self.last_defend_mob_id = Some(mob.id);
+                    self.last_defend_log_tick = self.tick_num;
+                }
+            }
+            if mob.name != "creeper" && dist > 2.2 {
+                let goal = (
+                    tx.floor() as i32,
+                    mob.xyz[1].floor() as i32,
+                    tz.floor() as i32,
+                );
+                self.set_defend_goal(goal);
+            } else {
+                self.stepper.clear_path();
+            }
+        } else {
+            let goal = (
+                tx.floor() as i32,
+                mob.xyz[1].floor() as i32,
+                tz.floor() as i32,
+            );
+            self.set_defend_goal(goal);
         }
         Ok(())
     }
@@ -770,6 +994,19 @@ impl WorkerState {
             tx_wire.send_fleet(&msg).await?;
             self.pending_claim = Some(cid);
             self.next_claim = now + Duration::from_secs(2);
+        }
+
+        if let Some(mob) = self.entities.nearest_hostile(self.pose.xyz, 5.5) {
+            self.step_defend_mob(tx_wire, mob).await?;
+            let (on_ground, h_coll) = self.stepper.tick(&mut self.pose, &self.world);
+            tx_wire
+                .send(
+                    SB_MOVE_PLAYER_POS_ROT,
+                    &encode_move_pos_rot(&self.pose, on_ground, h_coll),
+                )
+                .await?;
+            tx_wire.send(SB_CLIENT_TICK_END, &[]).await?;
+            return Ok(());
         }
 
         if self.active_lease.is_some() {

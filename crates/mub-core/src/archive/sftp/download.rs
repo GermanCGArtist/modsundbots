@@ -327,7 +327,11 @@ async fn walk_remote_entries(
 #[allow(clippy::too_many_arguments)]
 /// Format remaining transfer time from byte counters and live throughput.
 pub fn format_sftp_eta(bytes_done: u64, bytes_total: u64, bytes_per_sec: f64) -> Option<String> {
-    if bytes_total == 0 || bytes_done >= bytes_total || !bytes_per_sec.is_finite() || bytes_per_sec < 1024.0 {
+    if bytes_total == 0
+        || bytes_done >= bytes_total
+        || !bytes_per_sec.is_finite()
+        || bytes_per_sec < 1024.0
+    {
         return None;
     }
     let remaining = (bytes_total - bytes_done) as f64;

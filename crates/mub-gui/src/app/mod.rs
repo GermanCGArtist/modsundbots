@@ -654,9 +654,7 @@ impl MubApp {
             .filter(|s| s.state.is_active())
             .count();
         if active_mc > 0 {
-            out.push(format!(
-                "{active_mc} running Minecraft / bot instance(s)"
-            ));
+            out.push(format!("{active_mc} running Minecraft / bot instance(s)"));
         }
         let rust_bots = self.manhattan_mgr.running_count();
         if rust_bots > 0 {

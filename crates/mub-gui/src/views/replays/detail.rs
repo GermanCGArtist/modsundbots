@@ -90,53 +90,56 @@ impl ReplaysViewState {
                 Vec2::new(ui.available_width(), 24.0),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {} raw",
-                        fmt_duration_ms(inc_dur_ms),
-                        fmt_bytes(inc_raw_bytes)
-                    ))
-                    .monospace()
-                    .size(11.5)
-                    .color(palette.ink_dim),
-                );
-                for bot in &session.bots {
-                    let bc = bot_color(bot, palette);
-                    theme::term_badge_bordered(ui, bot, bc, palette.bg, palette.border);
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let title = if session.project_name.is_empty() {
-                        session.session_id.as_str()
-                    } else {
-                        session.project_name.as_str()
-                    };
-                    let (st_lbl, st_fg, st_bg) = status_badge_style(session.status, palette);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::term_badge(ui, st_lbl, st_fg, st_bg);
-                        if !session.job_id.is_empty() {
-                            theme::term_badge_bordered(
-                                ui,
-                                &session.job_id,
-                                palette.ink_dim,
-                                palette.bg,
-                                palette.border,
-                            );
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(title)
-                                        .monospace()
-                                        .size(14.5)
-                                        .strong()
-                                        .color(palette.ink),
-                                )
-                                .truncate(),
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} raw",
+                            fmt_duration_ms(inc_dur_ms),
+                            fmt_bytes(inc_raw_bytes)
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_dim),
+                    );
+                    for bot in &session.bots {
+                        let bc = bot_color(bot, palette);
+                        theme::term_badge_bordered(ui, bot, bc, palette.bg, palette.border);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = if session.project_name.is_empty() {
+                            session.session_id.as_str()
+                        } else {
+                            session.project_name.as_str()
+                        };
+                        let (st_lbl, st_fg, st_bg) = status_badge_style(session.status, palette);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::term_badge(ui, st_lbl, st_fg, st_bg);
+                            if !session.job_id.is_empty() {
+                                theme::term_badge_bordered(
+                                    ui,
+                                    &session.job_id,
+                                    palette.ink_dim,
+                                    palette.bg,
+                                    palette.border,
+                                );
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .monospace()
+                                                .size(14.5)
+                                                .strong()
+                                                .color(palette.ink),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
                             );
                         });
                     });
-                });
-            },
+                },
             );
             ui.add_space(2.0);
             let gap_summary = if session.gaps.is_empty() {

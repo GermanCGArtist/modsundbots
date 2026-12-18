@@ -1,0 +1,304 @@
+//! Entity tracking and self air-supply tracking from MC 26.3 Play packets.
+
+use crate::registry::{EntityKind, entity_info};
+use crate::wire::{
+    num, read_bytes, read_f64, read_i16, read_i32, read_u8, read_varint_i32, read_varlong_u64,
+};
+use anyhow::Result;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct TrackedEntity {
+    pub id: i32,
+    #[allow(dead_code)]
+    pub type_id: u32,
+    #[allow(dead_code)]
+    pub name: &'static str,
+    pub is_item: bool,
+    pub is_hostile: bool,
+    pub xyz: [f64; 3],
+}
+
+#[derive(Default, Debug)]
+pub struct EntityTracker {
+    pub by_id: HashMap<i32, TrackedEntity>,
+}
+
+impl EntityTracker {
+    pub fn clear(&mut self) {
+        self.by_id.clear();
+    }
+
+    pub fn apply_add_entity(&mut self, mut b: &[u8]) -> Result<()> {
+        let id = read_varint_i32(&mut b)?;
+        let _uuid = read_bytes(&mut b, 16)?;
+        let type_id = num(&mut b)? as u32;
+        let x = read_f64(&mut b)?;
+        let y = read_f64(&mut b)?;
+        let z = read_f64(&mut b)?;
+        let info = entity_info(type_id);
+        let (name, is_item, is_hostile) = match info {
+            Some(ei) => (
+                ei.name,
+                ei.kind == EntityKind::Item,
+                ei.kind == EntityKind::Hostile,
+            ),
+            None => ("unknown", false, false),
+        };
+        if is_item || is_hostile {
+            self.by_id.insert(
+                id,
+                TrackedEntity {
+                    id,
+                    type_id,
+                    name,
+                    is_item,
+                    is_hostile,
+                    xyz: [x, y, z],
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn apply_remove_entities(&mut self, mut b: &[u8]) -> Result<()> {
+        let count = num(&mut b)?;
+        for _ in 0..count {
+            let id = read_varint_i32(&mut b)?;
+            self.by_id.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn apply_take_item_entity(&mut self, mut b: &[u8]) -> Result<()> {
+        let item_id = read_varint_i32(&mut b)?;
+        self.by_id.remove(&item_id);
+        Ok(())
+    }
+
+    pub fn apply_move_entity(&mut self, mut b: &[u8]) -> Result<()> {
+        let id = read_varint_i32(&mut b)?;
+        let Some(ent) = self.by_id.get_mut(&id) else {
+            return Ok(());
+        };
+        let props = num(&mut b)?;
+        let step_count = props >> 1;
+        if step_count == 0 {
+            let dx = f64::from(read_i16(&mut b)?) / 4096.0;
+            let dy = f64::from(read_i16(&mut b)?) / 4096.0;
+            let dz = f64::from(read_i16(&mut b)?) / 4096.0;
+            ent.xyz[0] += dx;
+            ent.xyz[1] += dy;
+            ent.xyz[2] += dz;
+        } else {
+            for _ in 0..step_count {
+                let _tick_offset = num(&mut b)?;
+                let dx = f64::from(read_i16(&mut b)?) / 4096.0;
+                let dy = f64::from(read_i16(&mut b)?) / 4096.0;
+                let dz = f64::from(read_i16(&mut b)?) / 4096.0;
+                ent.xyz[0] += dx;
+                ent.xyz[1] += dy;
+                ent.xyz[2] += dz;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_position_sync(&mut self, mut b: &[u8]) -> Result<()> {
+        let id = read_varint_i32(&mut b)?;
+        let Some(ent) = self.by_id.get_mut(&id) else {
+            return Ok(());
+        };
+        let path_type = num(&mut b)?;
+        if path_type == 0 {
+            let x = read_f64(&mut b)?;
+            let y = read_f64(&mut b)?;
+            let z = read_f64(&mut b)?;
+            ent.xyz = [x, y, z];
+        } else if path_type == 1 {
+            let len = num(&mut b)?;
+            for _ in 0..len {
+                let x = read_f64(&mut b)?;
+                let y = read_f64(&mut b)?;
+                let z = read_f64(&mut b)?;
+                let _tick = num(&mut b)?;
+                ent.xyz = [x, y, z];
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_teleport_entity(&mut self, mut b: &[u8]) -> Result<()> {
+        let id = read_varint_i32(&mut b)?;
+        let Some(ent) = self.by_id.get_mut(&id) else {
+            return Ok(());
+        };
+        let x = read_f64(&mut b)?;
+        let y = read_f64(&mut b)?;
+        let z = read_f64(&mut b)?;
+        let _vx = read_f64(&mut b)?;
+        let _vy = read_f64(&mut b)?;
+        let _vz = read_f64(&mut b)?;
+        let _yaw = read_bytes(&mut b, 4)?;
+        let _pitch = read_bytes(&mut b, 4)?;
+        let flags = if b.len() >= 4 { read_i32(&mut b)? } else { 0 };
+        ent.xyz[0] = if (flags & 1) != 0 { ent.xyz[0] + x } else { x };
+        ent.xyz[1] = if (flags & 2) != 0 { ent.xyz[1] + y } else { y };
+        ent.xyz[2] = if (flags & 4) != 0 { ent.xyz[2] + z } else { z };
+        Ok(())
+    }
+
+    /// Reads `Entity.DATA_AIR_SUPPLY_ID` (index 1, serializer 1 = INT) when present on `self_id`.
+    pub fn apply_set_entity_data(
+        &self,
+        self_id: i32,
+        mut b: &[u8],
+        air_supply: &mut i32,
+    ) -> Result<()> {
+        let id = read_varint_i32(&mut b)?;
+        if id != self_id {
+            return Ok(());
+        }
+        while !b.is_empty() {
+            let key = read_u8(&mut b)?;
+            if key == 255 {
+                break;
+            }
+            let ser = num(&mut b)?;
+            match ser {
+                0 => {
+                    let _ = read_u8(&mut b)?;
+                }
+                1 => {
+                    let v = read_varint_i32(&mut b)?;
+                    if key == 1 {
+                        *air_supply = v;
+                    }
+                }
+                2 => {
+                    let _ = read_varlong_u64(&mut b)?;
+                }
+                3 => {
+                    let _ = read_bytes(&mut b, 4)?;
+                }
+                _ => {
+                    // Stop cleanly if an unrecognized metadata serializer appears later in the entry list.
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn nearest_item(&self, xyz: [f64; 3], max_dist: f64) -> Option<TrackedEntity> {
+        let empty = HashSet::new();
+        self.nearest_item_excluding(xyz, max_dist, &empty)
+    }
+
+    pub fn nearest_item_excluding(
+        &self,
+        xyz: [f64; 3],
+        max_dist: f64,
+        excluded: &HashSet<i32>,
+    ) -> Option<TrackedEntity> {
+        let max_d2 = max_dist * max_dist;
+        self.by_id
+            .values()
+            .filter(|e| e.is_item && !excluded.contains(&e.id))
+            .filter_map(|e| {
+                let d2 = (e.xyz[0] - xyz[0]).powi(2)
+                    + (e.xyz[1] - xyz[1]).powi(2)
+                    + (e.xyz[2] - xyz[2]).powi(2);
+                (d2 <= max_d2).then_some((d2, e))
+            })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(_, e)| e.clone())
+    }
+
+    pub fn nearest_hostile(&self, xyz: [f64; 3], max_dist: f64) -> Option<TrackedEntity> {
+        let max_d2 = max_dist * max_dist;
+        self.by_id
+            .values()
+            .filter(|e| e.is_hostile)
+            .filter_map(|e| {
+                let d2 = (e.xyz[0] - xyz[0]).powi(2)
+                    + (e.xyz[1] - xyz[1]).powi(2)
+                    + (e.xyz[2] - xyz[2]).powi(2);
+                (d2 <= max_d2).then_some((d2, e))
+            })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(_, e)| e.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::var;
+
+    #[test]
+    fn tracks_item_and_hostile_add_move_remove_and_air() {
+        let item_type = (0u32..300)
+            .find(|&id| entity_info(id).is_some_and(|e| e.name == "item"))
+            .unwrap();
+        let zombie_type = (0u32..300)
+            .find(|&id| entity_info(id).is_some_and(|e| e.name == "zombie"))
+            .unwrap();
+
+        let mut tracker = EntityTracker::default();
+        let mut add = Vec::new();
+        add.extend(var(42));
+        add.extend([0u8; 16]);
+        add.extend(var(item_type as usize));
+        add.extend(105.5f64.to_be_bytes());
+        add.extend((-56.0f64).to_be_bytes());
+        add.extend(97.5f64.to_be_bytes());
+        tracker.apply_add_entity(&add).unwrap();
+
+        let mut mv = Vec::new();
+        mv.extend(var(42));
+        mv.extend(var(0)); // onGround=false, stepCount=0 (Linear)
+        mv.extend(2048i16.to_be_bytes()); // +0.5
+        mv.extend(0i16.to_be_bytes());
+        mv.extend((-4096i16).to_be_bytes()); // -1.0
+        tracker.apply_move_entity(&mv).unwrap();
+
+        let item = tracker.nearest_item([105.0, -56.0, 97.0], 10.0).unwrap();
+        assert_eq!(item.id, 42);
+        assert!((item.xyz[0] - 106.0).abs() < 1e-6);
+        assert!((item.xyz[2] - 96.5).abs() < 1e-6);
+
+        let mut add_z = Vec::new();
+        add_z.extend(var(77));
+        add_z.extend([1u8; 16]);
+        add_z.extend(var(zombie_type as usize));
+        add_z.extend(103.0f64.to_be_bytes());
+        add_z.extend((-60.0f64).to_be_bytes());
+        add_z.extend(100.0f64.to_be_bytes());
+        tracker.apply_add_entity(&add_z).unwrap();
+        assert_eq!(
+            tracker
+                .nearest_hostile([100.0, -60.0, 100.0], 16.0)
+                .unwrap()
+                .id,
+            77
+        );
+
+        let mut air = 300;
+        let mut meta = Vec::new();
+        meta.extend(var(9)); // self id
+        meta.push(1); // key 1 = DATA_AIR_SUPPLY_ID
+        meta.extend(var(1)); // serializer INT
+        meta.extend(var(120));
+        meta.push(255);
+        tracker.apply_set_entity_data(9, &meta, &mut air).unwrap();
+        assert_eq!(air, 120);
+
+        let mut rm = Vec::new();
+        rm.extend(var(1));
+        rm.extend(var(42));
+        tracker.apply_remove_entities(&rm).unwrap();
+        assert!(tracker.nearest_item([105.0, -56.0, 97.0], 10.0).is_none());
+    }
+}

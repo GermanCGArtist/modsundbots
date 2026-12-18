@@ -139,6 +139,17 @@ pub fn read_f32(b: &mut &[u8]) -> Result<f32> {
     Ok(f32::from_be_bytes(head.try_into()?))
 }
 
+pub fn read_f64(b: &mut &[u8]) -> Result<f64> {
+    ensure!(b.len() >= 8, "short f64");
+    let (head, tail) = b.split_at(8);
+    *b = tail;
+    Ok(f64::from_be_bytes(head.try_into()?))
+}
+
+pub fn read_varint_i32(b: &mut &[u8]) -> Result<i32> {
+    Ok(num(b)? as u32 as i32)
+}
+
 pub fn read_bytes<'a>(b: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
     ensure!(
         b.len() >= len,

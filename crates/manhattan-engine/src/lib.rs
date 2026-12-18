@@ -1,10 +1,12 @@
 pub mod crypto;
+pub mod entities;
 pub mod fleet;
 pub mod manager;
 pub mod movement;
 pub mod project;
 pub mod protection;
 pub mod protocol;
+pub mod registry;
 pub mod wire;
 pub mod work;
 pub mod worker;

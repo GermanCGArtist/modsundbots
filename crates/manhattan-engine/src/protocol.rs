@@ -6,25 +6,34 @@ use anyhow::{Result, ensure};
 pub const PROTOCOL: usize = 777;
 
 // Clientbound Play packet IDs (26.3 GameProtocols)
+pub const CB_ADD_ENTITY: usize = 1;
 #[allow(dead_code)]
 pub const CB_BLOCK_CHANGED_ACK: usize = 4;
 pub const CB_BLOCK_UPDATE: usize = 8;
 pub const CB_CHUNK_BATCH_FINISHED: usize = 11;
 pub const CB_CUSTOM_PAYLOAD: usize = 24;
 pub const CB_DISCONNECT: usize = 32;
+pub const CB_ENTITY_POSITION_SYNC: usize = 35;
 pub const CB_FORGET_LEVEL_CHUNK: usize = 38;
 pub const CB_KEEP_ALIVE: usize = 45;
 pub const CB_LEVEL_CHUNK_WITH_LIGHT: usize = 46;
 pub const CB_LOGIN: usize = 50;
+pub const CB_MOVE_ENTITY_POS: usize = 54;
+pub const CB_MOVE_ENTITY_POS_ROT: usize = 55;
 pub const CB_PING: usize = 62;
 pub const CB_PLAYER_POSITION: usize = 73;
+pub const CB_REMOVE_ENTITIES: usize = 78;
 pub const CB_RESPAWN: usize = 84;
 pub const CB_SECTION_BLOCKS_UPDATE: usize = 86;
+pub const CB_SET_ENTITY_DATA: usize = 101;
 pub const CB_SET_HEALTH: usize = 106;
 pub const CB_SET_HELD_SLOT: usize = 107;
+pub const CB_TAKE_ITEM_ENTITY: usize = 127;
+pub const CB_TELEPORT_ENTITY: usize = 128;
 
 // Serverbound Play packet IDs (26.3 GameProtocols)
 pub const SB_ACCEPT_TELEPORTATION: usize = 0;
+pub const SB_ATTACK: usize = 1;
 pub const SB_CHUNK_BATCH_RECEIVED: usize = 11;
 pub const SB_CLIENT_COMMAND: usize = 12;
 pub const SB_CLIENT_TICK_END: usize = 13;
@@ -42,6 +51,8 @@ pub const SB_PLAYER_LOADED: usize = 44;
 pub const SB_PONG: usize = 45;
 pub const SB_PUNCH: usize = 46;
 pub const SB_SET_CARRIED_ITEM: usize = 54;
+#[allow(dead_code)]
+pub const SB_USE_ITEM: usize = 67;
 
 #[allow(dead_code)]
 #[repr(i32)]
@@ -141,6 +152,20 @@ pub fn encode_player_action(
 
 pub fn encode_set_carried_item(slot: i16) -> Vec<u8> {
     slot.to_be_bytes().to_vec()
+}
+
+pub fn encode_attack(entity_id: i32) -> Vec<u8> {
+    var(entity_id as u32 as usize)
+}
+
+#[allow(dead_code)]
+pub fn encode_use_item(hand: usize, sequence: i32, yaw: f32, pitch: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend(var(hand));
+    out.extend(var_i32(sequence));
+    out.extend(yaw.to_be_bytes());
+    out.extend(pitch.to_be_bytes());
+    out
 }
 
 #[cfg(test)]
