@@ -139,6 +139,10 @@ enum ArchiveBgEvent {
         path: String,
         result: Result<Vec<mub_core::SftpEntry>, String>,
     },
+    SftpTreeDirLoaded {
+        path: String,
+        result: Result<Vec<mub_core::SftpEntry>, String>,
+    },
     SftpKeyFilePicked(PathBuf),
     SftpDownloadProgress(mub_core::SftpProgressEvent),
     SftpDownloadFinished {
@@ -1103,13 +1107,9 @@ impl ArchiveViewState {
                     self.sftp.connecting = false;
                     let host_desc =
                         format!("{}@{}:{}", client.username(), client.host(), client.port());
-                    self.sftp.connected_server_id = Some(server_id);
-                    self.sftp.client = Some(client);
-                    self.sftp.current_path = path.clone();
-                    self.sftp.path_input = path.clone();
                     match entries {
                         Ok(list) => {
-                            self.sftp.entries = list;
+                            self.sftp.on_connected(server_id, client, path.clone(), Some(list));
                             self.push_log(format!("SFTP connected to {host_desc} at {path}"));
                             actions.push(ArchiveAction::Toast(
                                 ToastTone::Mr,
@@ -1117,7 +1117,7 @@ impl ArchiveViewState {
                             ));
                         }
                         Err(err) => {
-                            self.sftp.entries.clear();
+                            self.sftp.on_connected(server_id, client, path, None);
                             self.push_log(format!("SFTP connected, list error: {err}"));
                             actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
                         }
@@ -1131,15 +1131,19 @@ impl ArchiveViewState {
                     self.sftp.loading_dir = false;
                     match result {
                         Ok(list) => {
-                            self.sftp.current_path = path.clone();
-                            self.sftp.path_input = path;
-                            self.sftp.entries = list;
-                            self.sftp.selected_paths.clear();
+                            self.sftp.on_dir_loaded(path, list);
                         }
                         Err(err) => {
                             self.push_log(format!("SFTP list failed: {err}"));
                             actions.push(ArchiveAction::Toast(ToastTone::Warn, err));
                         }
+                    }
+                }
+                ArchiveBgEvent::SftpTreeDirLoaded { path, result } => {
+                    let err_opt = result.as_ref().err().cloned();
+                    self.sftp.on_tree_dir_loaded(path, result);
+                    if let Some(err) = err_opt {
+                        self.push_log(format!("SFTP tree list failed: {err}"));
                     }
                 }
                 ArchiveBgEvent::SftpKeyFilePicked(path) => {

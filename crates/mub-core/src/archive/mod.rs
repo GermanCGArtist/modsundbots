@@ -19,9 +19,9 @@ pub use gdrive::{
 };
 pub use map::{
     DayReport, DimBounds, IngestProgress, MapCell, MapIngestSummary, MapRenderer, MapStoreStatus,
-    MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, add_quick_map, clear_map_tile_cache,
-    ingest_soho_to_map, ingest_soho_to_map_with_progress, inspect_map_store, list_quick_maps,
-    open_map_renderer, parse_day_spec, remove_quick_map, resolve_client_jar,
+    MapTileOutcome, MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, add_quick_map,
+    clear_map_tile_cache, ingest_soho_to_map, ingest_soho_to_map_with_progress, inspect_map_store,
+    list_quick_maps, open_map_renderer, parse_day_spec, remove_quick_map, resolve_client_jar,
     serve_map_web_blocking, start_map_web_server, sweep_map_thumbs,
 };
 pub use restic::{
@@ -33,7 +33,7 @@ pub use sftp::{
     HostKeyPolicy, KnownHostEntry, SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials,
     SftpEntry, SftpKnownHostsStore, SftpProgressEvent, SftpServerConfig, SftpServerStore,
     detect_archive_mode, download_and_archive_from_sftp, download_remote_entries, join_remote_path,
-    parent_remote_path, suggest_next_snapshot_label,
+    normalize_sftp_host_and_port, parent_remote_path, suggest_next_snapshot_label,
 };
 pub use soho::{
     backup_soho_snapshot, import_existing_soho_repo, index_soho_repo, index_soho_repo_path,

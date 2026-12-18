@@ -17,11 +17,12 @@ pub use ingest::{
     ingest, ingest_with_cancel, ingest_with_progress, ingest_world_dir, Control, DayReport,
     IngestOptions, IngestProgress, MapCell,
 };
-pub use source::{compare_region, StoreDay, StoreSource};
+pub use source::{compare_region, SharedStore, StoreDay, StoreSource};
 pub use window::Window;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
+use std::time::Duration;
 
 pub const OVERWORLD: &str = "minecraft:overworld";
 pub const NETHER: &str = "minecraft:the_nether";
@@ -55,5 +56,17 @@ fn open_db(dir: &Path, create: bool) -> anyhow::Result<Connection> {
          PRAGMA cache_size=-1000000;",
     )?;
     db.execute_batch(SCHEMA)?;
+    Ok(db)
+}
+
+/// Open an existing store database in read-only mode for querying/rendering.
+pub(crate) fn open_db_readonly(dir: &Path) -> anyhow::Result<Connection> {
+    let file = dir.join("claudius.db");
+    anyhow::ensure!(file.is_file(), "no block store in {}", dir.display());
+    let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    db.execute_batch(
+        "PRAGMA mmap_size=68719476736; PRAGMA cache_size=-65536; PRAGMA query_only=ON;",
+    )?;
     Ok(db)
 }

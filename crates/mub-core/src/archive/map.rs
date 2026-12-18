@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 pub use claudius_store::{DayReport, IngestProgress, MapCell, StoreDay};
 pub use claudius_view::{
-    DimBounds, ProbeHit, Renderer as MapRenderer, View as MapView, WebViewServer as MapWebServer,
+    DimBounds, ProbeHit, Renderer as MapRenderer, TileOutcome as MapTileOutcome, View as MapView,
+    WebViewServer as MapWebServer,
 };
 
 use super::scanner::sanitize_filename;

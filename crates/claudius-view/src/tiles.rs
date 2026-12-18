@@ -10,13 +10,13 @@ use claudius_extract::{extract_region_with, ExtractOptions, Gbuffer};
 use claudius_render::{
     prepare_for, render_tile_textured, shade_cpu, Around, Atlas, PaletteClassifier, REGION,
 };
-use claudius_store::{Cache, StoreDay, StoreSource};
+use claudius_store::{Cache, SharedStore, StoreDay, StoreSource};
 use claudius_world::ChunkSource;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Edge of every tile in pixels.
@@ -28,6 +28,13 @@ const GBUFFERS: usize = 1000;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Key = [u8; 32];
+
+/// Result of a cancellable tile render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TileOutcome<T> {
+    Ready(Option<T>),
+    Cancelled,
+}
 
 /// Region bounding box of one dimension in a stored day.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +94,7 @@ pub struct Renderer {
     pal: BlockPalette,
     thumbs: Cache,
     atlases: [OnceLock<Atlas>; 3],
+    shared: Mutex<Option<Arc<SharedStore>>>,
     sources: Mutex<HashMap<u32, Arc<StoreSource>>>,
     buffers: Mutex<Buffers>,
     temp: AtomicU64,
@@ -94,6 +102,11 @@ pub struct Renderer {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn never_cancelled() -> &'static AtomicBool {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    &NEVER
 }
 
 impl Renderer {
@@ -104,6 +117,7 @@ impl Renderer {
             store,
             pal,
             atlases: Default::default(),
+            shared: Mutex::default(),
             sources: Mutex::default(),
             buffers: Mutex::default(),
             temp: AtomicU64::new(0),
@@ -114,9 +128,22 @@ impl Renderer {
         &self.store
     }
 
-    /// Clear cached day handles so newly ingested days become visible immediately.
+    fn shared(&self) -> Res<Arc<SharedStore>> {
+        let mut guard = lock(&self.shared);
+        if let Some(s) = guard.as_ref() {
+            return Ok(Arc::clone(s));
+        }
+        let s = SharedStore::open(&self.store)?;
+        *guard = Some(Arc::clone(&s));
+        Ok(s)
+    }
+
+    /// Clear cached day handles so newly ingested days and dictionaries become visible immediately.
     pub fn reload_sources(&self) {
         lock(&self.sources).clear();
+        if let Some(shared) = lock(&self.shared).as_ref().cloned() {
+            let _ = shared.reload_dictionaries();
+        }
     }
 
     pub fn days(&self) -> Res<Vec<StoreDay>> {
@@ -151,7 +178,8 @@ impl Renderer {
         if let Some(s) = lock(&self.sources).get(&day) {
             return Ok(s.clone());
         }
-        let s = Arc::new(StoreSource::open(&self.store, day)?);
+        let shared = self.shared()?;
+        let s = Arc::new(StoreSource::open_shared(shared, day)?);
         lock(&self.sources).insert(day, s.clone());
         Ok(s)
     }
@@ -197,8 +225,17 @@ impl Renderer {
         Ok(src.window(v.floor(), v.hi).key(&v.dim, r)?)
     }
 
-    /// Identifies what tile `(level, x, y)` shows. `None` = nothing there.
-    fn tile_key(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Key>> {
+    fn tile_key_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Key>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let mut h = blake3::Hasher::new();
         h.update(b"tile1");
         h.update(&self.pal.fingerprint().to_le_bytes());
@@ -214,11 +251,15 @@ impl Renderer {
         if level < 0 {
             let mut any = false;
             for (cx, cy) in children(x, y) {
-                let k = self.tile_key(v, level + 1, cx, cy)?;
-                any |= k.is_some();
-                h.update(&k.unwrap_or_default());
+                match self.tile_key_cancellable(v, level + 1, cx, cy, cancel)? {
+                    TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+                    TileOutcome::Ready(k) => {
+                        any |= k.is_some();
+                        h.update(&k.unwrap_or_default());
+                    }
+                }
             }
-            return Ok(any.then(|| *h.finalize().as_bytes()));
+            return Ok(TileOutcome::Ready(any.then(|| *h.finalize().as_bytes())));
         }
         let n = 1 << level;
         let r = RegionPos {
@@ -232,16 +273,21 @@ impl Renderer {
         if let Some(base) = v.base {
             let old = self.region_key(v, base, r)?;
             if own == old {
-                return Ok(None);
+                return Ok(TileOutcome::Ready(None));
             }
             h.update(&own.unwrap_or_default());
             h.update(&old.unwrap_or_default());
         } else {
-            let Some(own) = own else { return Ok(None) };
+            let Some(own) = own else {
+                return Ok(TileOutcome::Ready(None));
+            };
             h.update(&own);
             // Shading and biome blending read the neighbouring regions.
             for dz in -1..=1 {
                 for dx in -1..=1 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(TileOutcome::Cancelled);
+                    }
                     let near = RegionPos {
                         x: r.x + dx,
                         z: r.z + dz,
@@ -250,7 +296,7 @@ impl Renderer {
                 }
             }
         }
-        Ok(Some(*h.finalize().as_bytes()))
+        Ok(TileOutcome::Ready(Some(*h.finalize().as_bytes())))
     }
 
     fn path(&self, key: &Key) -> PathBuf {
@@ -258,67 +304,136 @@ impl Renderer {
         self.cache.join(&hex[..2]).join(format!("{hex}.png"))
     }
 
-    fn render_uncached_rgba(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
+    fn render_uncached_rgba_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         if level < 0 {
-            self.compose(v, level, x, y)
+            self.compose_cancellable(v, level, x, y, cancel)
         } else if v.base.is_some() {
-            self.changes(v, x, y)
+            self.changes_cancellable(v, x, y, cancel)
         } else if level == 0 {
-            self.flat(v, x, y)
+            self.flat_cancellable(v, x, y, cancel)
         } else {
-            self.textured(v, level, x, y)
+            self.textured_cancellable(v, level, x, y, cancel)
         }
     }
 
     /// PNG of a tile, from the cache or drawn now. `None` = nothing to show.
     pub fn tile(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
+        match self.tile_cancellable(v, level, x, y, never_cancelled())? {
+            TileOutcome::Ready(v) => Ok(v),
+            TileOutcome::Cancelled => Ok(None),
+        }
+    }
+
+    /// Cancellable PNG of a tile, from the cache or drawn now.
+    pub fn tile_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         // Single layers far out are put together from thumbnails, which is quick enough not to
         // keep the result.
         if level <= -3 && v.lo == v.hi && v.base.is_none() {
-            return match self.overview(v, level, x, y)? {
-                Some(p) => Ok(Some(encode_png(&p)?)),
-                None => Ok(None),
+            return match self.overview_cancellable(v, level, x, y, cancel)? {
+                TileOutcome::Cancelled => Ok(TileOutcome::Cancelled),
+                TileOutcome::Ready(Some(p)) => Ok(TileOutcome::Ready(Some(encode_png(&p)?))),
+                TileOutcome::Ready(None) => Ok(TileOutcome::Ready(None)),
             };
         }
-        let Some(key) = self.tile_key(v, level, x, y)? else {
-            return Ok(None);
+        let key = match self.tile_key_cancellable(v, level, x, y, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(Some(k)) => k,
+            TileOutcome::Ready(None) => return Ok(TileOutcome::Ready(None)),
         };
         let path = self.path(&key);
         if let Ok(data) = std::fs::read(&path) {
-            return Ok((!data.is_empty()).then_some(data));
+            return Ok(TileOutcome::Ready((!data.is_empty()).then_some(data)));
         }
-        let rgba = self.render_uncached_rgba(v, level, x, y)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
+        let rgba = match self.render_uncached_rgba_cancellable(v, level, x, y, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(rgba) => rgba,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let data = match &rgba {
             Some(p) => encode_png(p)?,
             None => Vec::new(),
         };
         self.save(&path, &data)?;
-        Ok(rgba.map(|_| data))
+        Ok(TileOutcome::Ready(rgba.map(|_| data)))
     }
 
     /// 512x512 RGBA pixels of a tile, sharing the same on-disk PNG cache as [`Renderer::tile`].
     pub fn tile_rgba(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
-        if level <= -3 && v.lo == v.hi && v.base.is_none() {
-            return self.overview(v, level, x, y);
+        match self.tile_rgba_cancellable(v, level, x, y, never_cancelled())? {
+            TileOutcome::Ready(v) => Ok(v),
+            TileOutcome::Cancelled => Ok(None),
         }
-        let Some(key) = self.tile_key(v, level, x, y)? else {
-            return Ok(None);
+    }
+
+    /// Cancellable 512x512 RGBA pixels of a tile, sharing the same on-disk PNG cache.
+    pub fn tile_rgba_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
+        if level <= -3 && v.lo == v.hi && v.base.is_none() {
+            return self.overview_cancellable(v, level, x, y, cancel);
+        }
+        let key = match self.tile_key_cancellable(v, level, x, y, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(Some(k)) => k,
+            TileOutcome::Ready(None) => return Ok(TileOutcome::Ready(None)),
         };
         let path = self.path(&key);
         if let Ok(data) = std::fs::read(&path) {
             return if data.is_empty() {
-                Ok(None)
+                Ok(TileOutcome::Ready(None))
             } else {
-                Ok(Some(decode_png(&data)?))
+                Ok(TileOutcome::Ready(Some(decode_png(&data)?)))
             };
         }
-        let rgba = self.render_uncached_rgba(v, level, x, y)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
+        let rgba = match self.render_uncached_rgba_cancellable(v, level, x, y, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(rgba) => rgba,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let data = match &rgba {
             Some(p) => encode_png(p)?,
             None => Vec::new(),
         };
         self.save(&path, &data)?;
-        Ok(rgba)
+        Ok(TileOutcome::Ready(rgba))
     }
 
     fn save(&self, path: &Path, data: &[u8]) -> Res<()> {
@@ -357,6 +472,19 @@ impl Renderer {
         Ok(Some(done.clone()?))
     }
 
+    fn gbuffer_cancellable(
+        &self,
+        v: &View,
+        day: u32,
+        r: RegionPos,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Arc<Gbuffer>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
+        Ok(TileOutcome::Ready(self.gbuffer(v, day, r)?))
+    }
+
     fn extract(&self, v: &View, day: u32, r: RegionPos) -> Res<Arc<Gbuffer>> {
         let src = self.source(day)?;
         let window = src.window(v.floor(), v.hi);
@@ -370,25 +498,54 @@ impl Renderer {
         )?))
     }
 
-    fn neighbourhood(&self, v: &View, r: RegionPos) -> Res<Vec<Option<Arc<Gbuffer>>>> {
-        (0..9)
+    fn neighbourhood_cancellable(
+        &self,
+        v: &View,
+        r: RegionPos,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<Option<Arc<Gbuffer>>>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
+        let items: Vec<TileOutcome<Arc<Gbuffer>>> = (0..9)
             .into_par_iter()
             .map(|i| {
                 let near = RegionPos {
                     x: r.x + i % 3 - 1,
                     z: r.z + i / 3 - 1,
                 };
-                self.gbuffer(v, v.day, near)
+                self.gbuffer_cancellable(v, v.day, near, cancel)
             })
-            .collect()
+            .collect::<Res<_>>()?;
+        let mut out = Vec::with_capacity(9);
+        for item in items {
+            match item {
+                TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+                TileOutcome::Ready(g) => out.push(g),
+            }
+        }
+        Ok(TileOutcome::Ready(Some(out)))
     }
 
-    fn flat(&self, v: &View, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
-        let near = self.neighbourhood(v, RegionPos { x, z: y })?;
+    fn flat_cancellable(
+        &self,
+        v: &View,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
+        let near = match self.neighbourhood_cancellable(v, RegionPos { x, z: y }, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(Some(n)) => n,
+            TileOutcome::Ready(None) => return Ok(TileOutcome::Ready(None)),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let around: Around =
             std::array::from_fn(|z| std::array::from_fn(|x| near[z * 3 + x].as_deref()));
         let Some(center) = around[1][1] else {
-            return Ok(None);
+            return Ok(TileOutcome::Ready(None));
         };
         let shaded = shade_cpu(&prepare_for(&around, &self.pal, false));
         let mut out: Vec<u8> = shaded.rgba.iter().flatten().copied().collect();
@@ -397,20 +554,34 @@ impl Renderer {
                 dim(px, v.lo - i32::from(center.height[i]));
             }
         }
-        Ok(visible(out))
+        Ok(TileOutcome::Ready(visible(out)))
     }
 
-    fn textured(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
+    fn textured_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
         let n = 1 << level;
         let r = RegionPos {
             x: x.div_euclid(n),
             z: y.div_euclid(n),
         };
-        let near = self.neighbourhood(v, r)?;
+        let near = match self.neighbourhood_cancellable(v, r, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(Some(n)) => n,
+            TileOutcome::Ready(None) => return Ok(TileOutcome::Ready(None)),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let around: Around =
             std::array::from_fn(|z| std::array::from_fn(|x| near[z * 3 + x].as_deref()));
         let Some(center) = around[1][1] else {
-            return Ok(None);
+            return Ok(TileOutcome::Ready(None));
         };
         let scale = n as usize;
         let atlas =
@@ -419,7 +590,7 @@ impl Renderer {
         let edge = 32 / scale as u32;
         let inp = prepare_for(&around, &self.pal, true);
         let Some(t) = render_tile_textured(&inp, atlas, edge, tx as u32, tz as u32) else {
-            return Ok(None);
+            return Ok(TileOutcome::Ready(None));
         };
         let mut out = vec![0u8; TILE * TILE * 4];
         let channels = if t.opaque { 3 } else { 4 };
@@ -439,15 +610,30 @@ impl Renderer {
                 dim(px, v.lo - i32::from(center.height[bz * REGION + bx]));
             }
         }
-        Ok(visible(out))
+        Ok(TileOutcome::Ready(visible(out)))
     }
 
     /// Blocks that differ from the base day, in magenta.
-    fn changes(&self, v: &View, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
+    fn changes_cancellable(
+        &self,
+        v: &View,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
         let base = v.base.ok_or("no day to compare with")?;
         let r = RegionPos { x, z: y };
-        let new = self.gbuffer(v, v.day, r)?;
-        let old = self.gbuffer(v, base, r)?;
+        let new = match self.gbuffer_cancellable(v, v.day, r, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(g) => g,
+        };
+        let old = match self.gbuffer_cancellable(v, base, r, cancel)? {
+            TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+            TileOutcome::Ready(g) => g,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let cell = |g: &Option<Arc<Gbuffer>>, i: usize| match g {
             Some(g) if g.block[i] != 0 => Some((g.name(g.block[i]).to_string(), g.height[i])),
             _ => None,
@@ -464,10 +650,20 @@ impl Renderer {
                 *px = [255, 0, 255, 220];
             }
         }
-        Ok(visible(out))
+        Ok(TileOutcome::Ready(visible(out)))
     }
 
-    fn overview(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
+    fn overview_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let n = 1i32 << -level;
         let size = TILE / n as usize;
         let src = self.source(v.day)?;
@@ -480,33 +676,57 @@ impl Renderer {
             cache: &self.thumbs,
             pal: &self.pal,
         };
-        let parts: Vec<Option<Vec<u8>>> = (0..n * n)
+        let parts: Vec<TileOutcome<Vec<u8>>> = (0..n * n)
             .into_par_iter()
             .map(|i| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(TileOutcome::Cancelled);
+                }
                 let r = RegionPos {
                     x: x * n + i % n,
                     z: y * n + i / n,
                 };
-                thumbs.layer(slabs, r, v.lo)
+                Ok(TileOutcome::Ready(thumbs.layer(slabs, r, v.lo)?))
             })
             .collect::<Res<_>>()?;
         let mut out = vec![0u8; TILE * TILE * 4];
-        for (i, part) in parts.into_iter().enumerate() {
-            let Some(part) = part else { continue };
+        for (i, outcome) in parts.into_iter().enumerate() {
+            let part = match outcome {
+                TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+                TileOutcome::Ready(Some(p)) => p,
+                TileOutcome::Ready(None) => continue,
+            };
             let (ox, oy) = (i % n as usize * size, i / n as usize * size);
             shrink(&part, EDGE / size, &mut out, ox, oy);
         }
-        Ok(visible(out))
+        Ok(TileOutcome::Ready(visible(out)))
     }
 
-    fn compose(&self, v: &View, level: i32, x: i32, y: i32) -> Res<Option<Vec<u8>>> {
-        let parts: Vec<Option<Vec<u8>>> = children(x, y)
+    fn compose_cancellable(
+        &self,
+        v: &View,
+        level: i32,
+        x: i32,
+        y: i32,
+        cancel: &AtomicBool,
+    ) -> Res<TileOutcome<Vec<u8>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
+        let parts: Vec<TileOutcome<Vec<u8>>> = children(x, y)
             .into_par_iter()
-            .map(|(cx, cy)| self.tile_rgba(v, level + 1, cx, cy))
+            .map(|(cx, cy)| self.tile_rgba_cancellable(v, level + 1, cx, cy, cancel))
             .collect::<Res<_>>()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TileOutcome::Cancelled);
+        }
         let mut out = vec![0u8; TILE * TILE * 4];
-        for (i, part) in parts.into_iter().enumerate() {
-            let Some(src) = part else { continue };
+        for (i, outcome) in parts.into_iter().enumerate() {
+            let src = match outcome {
+                TileOutcome::Cancelled => return Ok(TileOutcome::Cancelled),
+                TileOutcome::Ready(Some(src)) => src,
+                TileOutcome::Ready(None) => continue,
+            };
             if src.len() != TILE * TILE * 4 {
                 return Err("damaged cached tile".into());
             }
@@ -536,7 +756,7 @@ impl Renderer {
                 }
             }
         }
-        Ok(visible(out))
+        Ok(TileOutcome::Ready(visible(out)))
     }
 }
 

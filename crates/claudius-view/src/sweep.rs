@@ -3,11 +3,12 @@
 use super::thumbs::{Slabs, Thumbs};
 use super::tiles::Res;
 use claudius_assets::BlockPalette;
-use claudius_store::{Cache, StoreSource};
+use claudius_store::{Cache, SharedStore, StoreSource};
 use claudius_world::ChunkSource;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -42,6 +43,7 @@ pub fn sweep_with_progress(
         .into_iter()
         .filter(|day| days.as_ref().is_none_or(|d| d.contains(day)))
         .collect();
+    let shared = SharedStore::open(store)?;
     let total = all_days.len();
     let mut total_drawn = 0u32;
     for (idx, day) in all_days.into_iter().enumerate() {
@@ -49,7 +51,7 @@ pub fn sweep_with_progress(
             break;
         }
         let start = Instant::now();
-        let src = StoreSource::open(store, day)?;
+        let src = StoreSource::open_shared(Arc::clone(&shared), day)?;
         for d in src.dimensions() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break;

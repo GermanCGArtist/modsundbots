@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -9,11 +9,12 @@ use eframe::egui::{
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use mub_core::{
-    AppPaths, ArchiveEngine, ArchiveRepoConfig, DimBounds, MapRenderer, MapStoreStatus, MapView,
-    MapWebServer, ProbeHit, QuickMap, StoreDay, VersionManager, clear_map_tile_cache,
-    ingest_soho_to_map_with_progress, inspect_map_store, list_installed_client_jars,
-    list_quick_maps, open_in_file_manager, open_map_renderer, open_url_in_browser,
-    remove_quick_map, resolve_client_jar, start_map_web_server, sweep_map_thumbs,
+    AppPaths, ArchiveEngine, ArchiveRepoConfig, DimBounds, MapRenderer, MapStoreStatus,
+    MapTileOutcome, MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, VersionManager,
+    clear_map_tile_cache, ingest_soho_to_map_with_progress, inspect_map_store,
+    list_installed_client_jars, list_quick_maps, open_in_file_manager, open_map_renderer,
+    open_url_in_browser, remove_quick_map, resolve_client_jar, start_map_web_server,
+    sweep_map_thumbs,
 };
 use tokio::sync::mpsc;
 
@@ -77,6 +78,13 @@ struct TileDrawTarget<'a> {
     renderer: &'a Arc<MapRenderer>,
 }
 
+enum TileFetchOutcome {
+    Image(Vec<u8>),
+    Empty,
+    Cancelled,
+    Error(String),
+}
+
 enum MapBgEvent {
     StatusLoaded {
         repo_id: String,
@@ -101,8 +109,9 @@ enum MapBgEvent {
     },
     TileReady {
         epoch: u64,
+        view_gen: u64,
         key: TileKey,
-        rgba: Option<Vec<u8>>,
+        outcome: TileFetchOutcome,
     },
     ProbeReady {
         seq: u64,
@@ -181,6 +190,15 @@ pub struct MapViewState {
     tile_clock: u64,
     in_flight: HashSet<TileKey>,
     last_complete_view: Option<(MapView, i32)>,
+    view_gen: u64,
+    active_cancel: Arc<AtomicBool>,
+    active_view_sig: Option<(MapView, Option<u32>, MapCompareMode, i32)>,
+    dims_loading: bool,
+    loading_started_at: Option<Instant>,
+    last_tile_error: Option<String>,
+    slider_debounce_until: Option<Instant>,
+    cache_dirty: bool,
+    last_cache_refresh: Option<Instant>,
 
     playing: Option<MapPlayKind>,
     last_play_step: Instant,
@@ -260,6 +278,15 @@ impl MapViewState {
             tile_clock: 0,
             in_flight: HashSet::new(),
             last_complete_view: None,
+            view_gen: 0,
+            active_cancel: Arc::new(AtomicBool::new(false)),
+            active_view_sig: None,
+            dims_loading: false,
+            loading_started_at: None,
+            last_tile_error: None,
+            slider_debounce_until: None,
+            cache_dirty: false,
+            last_cache_refresh: None,
             playing: None,
             last_play_step: Instant::now(),
             last_missing_count: 1,
@@ -298,6 +325,9 @@ impl MapViewState {
             return;
         }
         self.stop_web_server();
+        self.active_cancel.store(true, Ordering::Relaxed);
+        self.active_cancel = Arc::new(AtomicBool::new(false));
+        self.view_gen += 1;
         self.epoch += 1;
         self.probe_seq += 1;
         self.active_repo_id = repo_id.map(str::to_string);
@@ -309,11 +339,17 @@ impl MapViewState {
         self.renderer_error = None;
         self.days.clear();
         self.dims.clear();
+        self.dims_loading = false;
         self.selected_day_idx = 0;
         self.compare_day = None;
         self.tiles.clear();
         self.in_flight.clear();
         self.last_complete_view = None;
+        self.active_view_sig = None;
+        self.loading_started_at = None;
+        self.last_tile_error = None;
+        self.slider_debounce_until = None;
+        self.cache_dirty = false;
         self.fitted_dim = None;
         self.last_probe = None;
         self.playing = None;
@@ -356,9 +392,14 @@ impl MapViewState {
         paths: &AppPaths,
         repo: &ArchiveRepoConfig,
     ) {
+        self.active_cancel.store(true, Ordering::Relaxed);
+        self.active_cancel = Arc::new(AtomicBool::new(false));
+        self.view_gen += 1;
         self.tiles.clear();
         self.in_flight.clear();
         self.last_complete_view = None;
+        self.active_view_sig = None;
+        self.last_tile_error = None;
         if let Some(renderer) = self.renderer.clone() {
             renderer.reload_sources();
             if let Ok(days) = renderer.days() {
@@ -593,13 +634,14 @@ impl MapViewState {
     }
 
     fn spawn_load_dims(
-        &self,
+        &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
         ctx: &egui::Context,
         repo_id: &str,
         renderer: Arc<MapRenderer>,
         day: u32,
     ) {
+        self.dims_loading = true;
         let repo_id = repo_id.to_string();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
@@ -729,30 +771,54 @@ impl MapViewState {
                     day,
                     dims,
                 } => {
-                    if ev_repo == repo_id && self.current_day_num() == Some(day) && !dims.is_empty()
-                    {
-                        self.dims = dims;
-                        if !self.dims.iter().any(|d| d.dim == self.dim)
-                            && let Some(first) = self.dims.first()
-                        {
-                            self.dim = first.dim.clone();
-                            self.reset_heights_for_dim();
-                            self.fitted_dim = None;
+                    if ev_repo == repo_id && self.current_day_num() == Some(day) {
+                        self.dims_loading = false;
+                        if !dims.is_empty() {
+                            self.dims = dims;
+                            if !self.dims.iter().any(|d| d.dim == self.dim)
+                                && let Some(first) = self.dims.first()
+                            {
+                                self.dim = first.dim.clone();
+                                self.reset_heights_for_dim();
+                                self.fitted_dim = None;
+                            }
                         }
                     }
                 }
-                MapBgEvent::TileReady { epoch, key, rgba } => {
+                MapBgEvent::TileReady {
+                    epoch,
+                    view_gen,
+                    key,
+                    outcome,
+                } => {
                     if epoch != self.epoch {
                         continue;
                     }
-                    self.in_flight.remove(&key);
+                    if view_gen == self.view_gen {
+                        self.in_flight.remove(&key);
+                    }
+                    let rgba = match outcome {
+                        TileFetchOutcome::Cancelled => continue,
+                        TileFetchOutcome::Error(err) => {
+                            if view_gen == self.view_gen {
+                                self.last_tile_error = Some(err);
+                            }
+                            continue;
+                        }
+                        TileFetchOutcome::Empty => None,
+                        TileFetchOutcome::Image(bytes) => {
+                            self.cache_dirty = true;
+                            Some(bytes)
+                        }
+                    };
                     let tex = rgba.and_then(|bytes| {
                         if bytes.len() != TILE_PX * TILE_PX * 4 {
                             return None;
                         }
                         let image = ColorImage::from_rgba_unmultiplied([TILE_PX, TILE_PX], &bytes);
                         let name = format!(
-                            "claudius_{}_{}_{}_{}_{}_{}_{}_{}",
+                            "claudius_{}_{}_{}_{}_{}_{}_{}_{}_{}",
+                            key.dim,
                             key.day,
                             key.base.unwrap_or(0),
                             key.lo,
@@ -895,15 +961,29 @@ impl MapViewState {
         let ctx_c = ctx.clone();
         let level = key.level;
         let epoch = self.epoch;
+        let view_gen = self.view_gen;
+        let cancel = Arc::clone(&self.active_cancel);
         let x = key.x;
         let y = key.y;
         rt.spawn(async move {
-            let rgba = tokio::task::spawn_blocking(move || r.tile_rgba(&view, level, x, y))
-                .await
-                .ok()
-                .and_then(|res| res.ok())
-                .flatten();
-            let _ = tx.send(MapBgEvent::TileReady { epoch, key, rgba });
+            let res = tokio::task::spawn_blocking(move || {
+                r.tile_rgba_cancellable(&view, level, x, y, &cancel)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            let outcome = match res {
+                Ok(Ok(MapTileOutcome::Ready(Some(bytes)))) => TileFetchOutcome::Image(bytes),
+                Ok(Ok(MapTileOutcome::Ready(None))) => TileFetchOutcome::Empty,
+                Ok(Ok(MapTileOutcome::Cancelled)) => TileFetchOutcome::Cancelled,
+                Ok(Err(err)) => TileFetchOutcome::Error(err),
+                Err(e) => TileFetchOutcome::Error(format!("Tile render task panicked: {e}")),
+            };
+            let _ = tx.send(MapBgEvent::TileReady {
+                epoch,
+                view_gen,
+                key,
+                outcome,
+            });
             ctx_c.request_repaint();
         });
         None
@@ -918,19 +998,7 @@ impl MapViewState {
         }
     }
 
-    fn draw_tile_layer(
-        &mut self,
-        rt: &Arc<tokio::runtime::Runtime>,
-        ctx: &egui::Context,
-        target: TileDrawTarget<'_>,
-        view: &MapView,
-        level: i32,
-    ) -> usize {
-        let TileDrawTarget {
-            painter,
-            rect,
-            renderer,
-        } = target;
+    fn visible_tile_coords(&self, rect: Rect, level: i32) -> (f64, f64, f64, f32, Vec<(i32, i32)>) {
         let blocks = 512.0 * 2.0_f64.powi(-level);
         let size_px = (blocks * self.scale) as f32;
         let left_w = self.cx - (rect.width() as f64 * 0.5) / self.scale;
@@ -955,10 +1023,71 @@ impl MapViewState {
             }
         }
         list.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let coords = list.into_iter().map(|(tx, ty, _)| (tx, ty)).collect();
+        (blocks, left_w, top_w, size_px, coords)
+    }
 
+    /// Paint cached tiles only — never schedules new background renders (used for previous-day underlay).
+    fn draw_cached_tiles_only(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        view: &MapView,
+        level: i32,
+    ) {
+        let (blocks, left_w, top_w, size_px, coords) = self.visible_tile_coords(rect, level);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        for (tx, ty) in coords {
+            let key = TileKey {
+                day: view.day,
+                base: view.base,
+                dim: view.dim.clone(),
+                lo: view.lo,
+                hi: view.hi,
+                ghost: view.ghost,
+                level,
+                x: tx,
+                y: ty,
+            };
+            if let Some(entry) = self.tiles.get_mut(&key) {
+                self.tile_clock += 1;
+                entry.last_used = self.tile_clock;
+                if let Some(ref tex) = entry.tex {
+                    let screen_x =
+                        rect.left() + ((tx as f64 * blocks - left_w) * self.scale).floor() as f32;
+                    let screen_y =
+                        rect.top() + ((ty as f64 * blocks - top_w) * self.scale).floor() as f32;
+                    let tile_rect = Rect::from_min_size(
+                        Pos2::new(screen_x, screen_y),
+                        Vec2::splat(size_px.ceil().max(1.0)),
+                    );
+                    painter.image(tex.id(), tile_rect, uv, Color32::WHITE);
+                }
+            }
+        }
+    }
+
+    fn draw_tile_layer(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        target: TileDrawTarget<'_>,
+        view: &MapView,
+        level: i32,
+        paint_placeholder: bool,
+    ) -> (usize, usize, usize) {
+        let (blocks, left_w, top_w, size_px, coords) = self.visible_tile_coords(target.rect, level);
+        let TileDrawTarget {
+            painter,
+            rect,
+            renderer,
+        } = target;
+
+        let total = coords.len();
+        let mut ready = 0usize;
         let mut missing = 0usize;
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        for (tx, ty, _) in list {
+        for (tx, ty) in coords {
             let key = TileKey {
                 day: view.day,
                 base: view.base,
@@ -981,16 +1110,34 @@ impl MapViewState {
             let already_done = self.tiles.contains_key(&key);
             if let Some(tex) = self.request_tile(rt, ctx, renderer, key) {
                 painter.image(tex.id(), tile_rect, uv, Color32::WHITE);
-            } else if !already_done {
+                ready += 1;
+            } else if already_done {
+                ready += 1;
+            } else {
                 missing += 1;
+                if paint_placeholder {
+                    painter.rect_stroke(
+                        tile_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
+                        StrokeKind::Inside,
+                    );
+                }
             }
         }
-        missing
+        (total, ready, missing)
     }
+
     pub(super) fn on_cache_cleared(&mut self) {
+        self.active_cancel.store(true, Ordering::Relaxed);
+        self.active_cancel = Arc::new(AtomicBool::new(false));
+        self.view_gen += 1;
         self.tiles.clear();
         self.in_flight.clear();
         self.last_complete_view = None;
+        self.active_view_sig = None;
+        self.last_tile_error = None;
+        self.cache_dirty = false;
         self.status = None;
     }
 
@@ -1518,7 +1665,7 @@ impl ArchiveViewState {
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                // Backup / Day selector + slider
+                // Backup / Day selector + step buttons + slider
                 ui.label(
                     RichText::new("BACKUP:")
                         .monospace()
@@ -1533,6 +1680,19 @@ impl ArchiveViewState {
                     .map(|d| d.snapshot.clone())
                     .unwrap_or_default();
 
+                if ui
+                    .add_enabled(
+                        self.map_view.selected_day_idx > 0,
+                        egui::Button::new(RichText::new("◀").monospace().size(11.0)),
+                    )
+                    .on_hover_text("Previous backup")
+                    .clicked()
+                {
+                    self.map_view.selected_day_idx -= 1;
+                    self.map_view.slider_debounce_until = None;
+                    day_changed = true;
+                }
+
                 egui::ComboBox::from_id_salt("map_day_select")
                     .selected_text(RichText::new(&cur_label).monospace().size(11.0))
                     .width(135.0)
@@ -1546,15 +1706,36 @@ impl ArchiveViewState {
                                 .clicked()
                             {
                                 self.map_view.selected_day_idx = idx;
+                                self.map_view.slider_debounce_until = None;
                                 day_changed = true;
                             }
                         }
                     });
 
+                if ui
+                    .add_enabled(
+                        self.map_view.selected_day_idx < max_idx,
+                        egui::Button::new(RichText::new("▶").monospace().size(11.0)),
+                    )
+                    .on_hover_text("Next backup")
+                    .clicked()
+                {
+                    self.map_view.selected_day_idx += 1;
+                    self.map_view.slider_debounce_until = None;
+                    day_changed = true;
+                }
+
                 if self.map_view.days.len() > 1 {
                     let slider = egui::Slider::new(&mut self.map_view.selected_day_idx, 0..=max_idx)
                         .show_value(false);
-                    if ui.add_sized([110.0, 20.0], slider).changed() {
+                    let slider_resp = ui.add_sized([110.0, 20.0], slider);
+                    if slider_resp.dragged() {
+                        if slider_resp.changed() {
+                            self.map_view.slider_debounce_until =
+                                Some(Instant::now() + Duration::from_millis(85));
+                        }
+                    } else if slider_resp.changed() || slider_resp.drag_stopped() {
+                        self.map_view.slider_debounce_until = None;
                         day_changed = true;
                     }
                 }
@@ -1768,6 +1949,14 @@ impl ArchiveViewState {
             });
         });
 
+        if let Some(until) = self.map_view.slider_debounce_until {
+            if Instant::now() >= until {
+                self.map_view.slider_debounce_until = None;
+                day_changed = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
         if day_changed && let Some(day) = self.map_view.current_day_num() {
             self.map_view
                 .spawn_load_dims(rt, ctx, &repo.id, Arc::clone(&renderer), day);
@@ -1898,92 +2087,104 @@ impl ArchiveViewState {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(20, 22, 26));
 
+        let mut total_tiles = 0usize;
+        let mut ready_tiles = 0usize;
         let mut missing = 0usize;
+        let debouncing = self.map_view.slider_debounce_until.is_some();
+
         if let Some(view) = self.map_view.current_view() {
             let lv = MapViewState::tile_level(self.map_view.scale, 4);
-            if is_split && let Some(base_day) = active_compare_base {
-                let split_x = rect.left() + rect.width() * self.map_view.split_ratio;
-                let left_rect = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
-                let right_rect = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
-
-                let base_view = MapView {
-                    day: base_day,
-                    ..view.clone()
-                };
-                let left_painter = painter.with_clip_rect(left_rect);
-                missing += self.map_view.draw_tile_layer(
-                    rt,
-                    ctx,
-                    TileDrawTarget {
-                        painter: &left_painter,
-                        rect,
-                        renderer: &renderer,
-                    },
-                    &base_view,
-                    lv,
-                );
-
-                let right_painter = painter.with_clip_rect(right_rect);
-                missing += self.map_view.draw_tile_layer(
-                    rt,
-                    ctx,
-                    TileDrawTarget {
-                        painter: &right_painter,
-                        rect,
-                        renderer: &renderer,
-                    },
-                    &view,
-                    lv,
-                );
-
-                painter.line_segment(
-                    [
-                        Pos2::new(split_x, rect.top()),
-                        Pos2::new(split_x, rect.bottom()),
-                    ],
-                    Stroke::new(2.0_f32, palette.focus),
-                );
-                let handle = Rect::from_center_size(
-                    Pos2::new(split_x, rect.center().y),
-                    Vec2::new(14.0, 34.0),
-                );
-                painter.rect_filled(handle, CornerRadius::same(3), palette.focus);
+            if debouncing {
+                if let Some((ref prev_v, prev_lv)) = self.map_view.last_complete_view.clone() {
+                    self.map_view
+                        .draw_cached_tiles_only(&painter, rect, prev_v, prev_lv);
+                }
             } else {
-                if let Some((ref prev_v, prev_lv)) = self.map_view.last_complete_view.clone()
-                    && (prev_v != &view || prev_lv != lv)
-                {
-                    let _ = self.map_view.draw_tile_layer(
-                        rt,
-                        ctx,
-                        TileDrawTarget {
-                            painter: &painter,
-                            rect,
-                            renderer: &renderer,
-                        },
-                        prev_v,
-                        prev_lv,
-                    );
+                let sig = (
+                    view.clone(),
+                    active_compare_base,
+                    self.map_view.compare_mode,
+                    lv,
+                );
+                if self.map_view.active_view_sig.as_ref() != Some(&sig) {
+                    self.map_view.active_cancel.store(true, Ordering::Relaxed);
+                    self.map_view.active_cancel = Arc::new(AtomicBool::new(false));
+                    self.map_view.view_gen += 1;
+                    self.map_view.in_flight.clear();
+                    self.map_view.last_tile_error = None;
+                    self.map_view.loading_started_at = Some(Instant::now());
+                    self.map_view.active_view_sig = Some(sig);
                 }
 
-                missing += self.map_view.draw_tile_layer(
-                    rt,
-                    ctx,
-                    TileDrawTarget {
-                        painter: &painter,
-                        rect,
-                        renderer: &renderer,
-                    },
-                    &view,
-                    lv,
-                );
+                if is_split && let Some(base_day) = active_compare_base {
+                    let split_x = rect.left() + rect.width() * self.map_view.split_ratio;
+                    let left_rect = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
+                    let right_rect = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
 
-                if let Some(base_day) = active_compare_base {
-                    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(136));
-                    let diff_view = MapView {
-                        base: Some(base_day),
+                    let base_view = MapView {
+                        day: base_day,
                         ..view.clone()
                     };
-                    missing += self.map_view.draw_tile_layer(
+                    let left_painter = painter.with_clip_rect(left_rect);
+                    let (t1, r1, m1) = self.map_view.draw_tile_layer(
+                        rt,
+                        ctx,
+                        TileDrawTarget {
+                            painter: &left_painter,
+                            rect,
+                            renderer: &renderer,
+                        },
+                        &base_view,
+                        lv,
+                        true,
+                    );
+                    total_tiles += t1;
+                    ready_tiles += r1;
+                    missing += m1;
+
+                    let right_painter = painter.with_clip_rect(right_rect);
+                    let (t2, r2, m2) = self.map_view.draw_tile_layer(
+                        rt,
+                        ctx,
+                        TileDrawTarget {
+                            painter: &right_painter,
+                            rect,
+                            renderer: &renderer,
+                        },
+                        &view,
+                        lv,
+                        true,
+                    );
+                    total_tiles += t2;
+                    ready_tiles += r2;
+                    missing += m2;
+
+                    painter.line_segment(
+                        [
+                            Pos2::new(split_x, rect.top()),
+                            Pos2::new(split_x, rect.bottom()),
+                        ],
+                        Stroke::new(2.0_f32, palette.focus),
+                    );
+                    let handle = Rect::from_center_size(
+                        Pos2::new(split_x, rect.center().y),
+                        Vec2::new(14.0, 34.0),
+                    );
+                    painter.rect_filled(handle, CornerRadius::same(3), palette.focus);
+                } else {
+                    let has_underlay = self
+                        .map_view
+                        .last_complete_view
+                        .as_ref()
+                        .is_some_and(|(prev_v, prev_lv)| prev_v != &view || *prev_lv != lv);
+                    if let Some((ref prev_v, prev_lv)) = self.map_view.last_complete_view.clone()
+                        && (prev_v != &view || prev_lv != lv)
+                    {
+                        self.map_view
+                            .draw_cached_tiles_only(&painter, rect, prev_v, prev_lv);
+                    }
+
+                    let (t1, r1, m1) = self.map_view.draw_tile_layer(
                         rt,
                         ctx,
                         TileDrawTarget {
@@ -1991,18 +2192,65 @@ impl ArchiveViewState {
                             rect,
                             renderer: &renderer,
                         },
-                        &diff_view,
-                        lv.min(0),
+                        &view,
+                        lv,
+                        !has_underlay,
                     );
-                } else if missing == 0 {
-                    self.map_view.last_complete_view = Some((view.clone(), lv));
+                    total_tiles += t1;
+                    ready_tiles += r1;
+                    missing += m1;
+
+                    if let Some(base_day) = active_compare_base {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::ZERO,
+                            Color32::from_black_alpha(136),
+                        );
+                        let diff_view = MapView {
+                            base: Some(base_day),
+                            ..view.clone()
+                        };
+                        let (t2, r2, m2) = self.map_view.draw_tile_layer(
+                            rt,
+                            ctx,
+                            TileDrawTarget {
+                                painter: &painter,
+                                rect,
+                                renderer: &renderer,
+                            },
+                            &diff_view,
+                            lv.min(0),
+                            false,
+                        );
+                        total_tiles += t2;
+                        ready_tiles += r2;
+                        missing += m2;
+                    } else if missing == 0 && self.map_view.last_tile_error.is_none() {
+                        self.map_view.last_complete_view = Some((view.clone(), lv));
+                    }
                 }
             }
         }
 
         self.map_view.last_missing_count = missing;
-        if missing > 0 {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        let is_loading = missing > 0 || self.map_view.dims_loading || debouncing;
+        if is_loading {
+            if self.map_view.loading_started_at.is_none() {
+                self.map_view.loading_started_at = Some(Instant::now());
+            }
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            self.map_view.loading_started_at = None;
+            if self.map_view.cache_dirty
+                && self
+                    .map_view
+                    .last_cache_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                self.map_view.cache_dirty = false;
+                self.map_view.last_cache_refresh = Some(Instant::now());
+                self.map_view.refresh_status(rt, ctx, paths, &repo);
+            }
         }
 
         // Playback stepper
@@ -2045,13 +2293,137 @@ impl ArchiveViewState {
             }
         }
 
-        // Canvas border + HUD overlays
+        // Canvas border + top progress bar + HUD overlays
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
             Stroke::new(1.0_f32, palette.border_hi),
             StrokeKind::Inside,
         );
+
+        if is_loading {
+            let track_rect = Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.right(), rect.top() + 3.0),
+            );
+            painter.rect_filled(track_rect, CornerRadius::ZERO, palette.border);
+            if total_tiles > 0 && ready_tiles > 0 && !debouncing {
+                let frac = (ready_tiles as f32 / total_tiles as f32).clamp(0.05, 1.0);
+                let fill_rect = Rect::from_min_max(
+                    rect.min,
+                    Pos2::new(rect.left() + rect.width() * frac, rect.top() + 3.0),
+                );
+                painter.rect_filled(fill_rect, CornerRadius::ZERO, palette.focus);
+            } else {
+                let t = ui.input(|i| i.time) as f32;
+                let phase = (t * 0.9).fract();
+                let bar_w = rect.width() * 0.28;
+                let x0 = (rect.left() - bar_w + phase * (rect.width() + bar_w)).max(rect.left());
+                let x1 = (x0 + bar_w).min(rect.right());
+                if x1 > x0 {
+                    let pulse_rect = Rect::from_min_max(
+                        Pos2::new(x0, rect.top()),
+                        Pos2::new(x1, rect.top() + 3.0),
+                    );
+                    painter.rect_filled(pulse_rect, CornerRadius::ZERO, palette.focus);
+                }
+            }
+
+            const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let spin_idx = ((ui.input(|i| i.time) * 12.0) as usize) % SPINNER.len();
+            let cur_lbl = self
+                .map_view
+                .current_day()
+                .map(|d| d.snapshot.as_str())
+                .unwrap_or("day");
+            let elapsed = self
+                .map_view
+                .loading_started_at
+                .map_or(0.0, |t| t.elapsed().as_secs_f32());
+            let mut status_msg = if debouncing {
+                format!("{} SELECTING {cur_lbl}...", SPINNER[spin_idx])
+            } else if self.map_view.dims_loading && total_tiles == 0 {
+                format!("{} LOADING {cur_lbl} DIMENSIONS · {elapsed:.1}s", SPINNER[spin_idx])
+            } else {
+                format!(
+                    "{} LOADING {cur_lbl} · {ready_tiles}/{total_tiles} TILES · {elapsed:.1}s",
+                    SPINNER[spin_idx]
+                )
+            };
+            if let Some((ref prev_v, _)) = self.map_view.last_complete_view
+                && Some(prev_v.day) != self.map_view.current_day_num()
+            {
+                let prev_lbl = self
+                    .map_view
+                    .days
+                    .iter()
+                    .find(|d| d.day == prev_v.day)
+                    .map(|d| d.snapshot.as_str())
+                    .unwrap_or("prev");
+                status_msg.push_str(&format!(" · preview: {prev_lbl}"));
+            }
+            paint_hud_pill(
+                &painter,
+                Pos2::new(rect.center().x, rect.top() + 10.0),
+                Align2::CENTER_TOP,
+                &status_msg,
+                palette,
+            );
+        } else if let Some(err) = self.map_view.last_tile_error.clone() {
+            let msg = format!("TILE ERROR: {err}");
+            let font = FontId::monospace(11.0);
+            let galley = painter.layout_no_wrap(msg, font.clone(), palette.danger);
+            let btn_galley = painter.layout_no_wrap("RETRY".to_string(), font, palette.on_solid());
+            let pad = Vec2::new(8.0, 4.0);
+            let btn_w = btn_galley.size().x + 14.0;
+            let total_size = Vec2::new(
+                galley.size().x + btn_w + pad.x * 3.0,
+                galley.size().y.max(btn_galley.size().y) + pad.y * 2.0,
+            );
+            let pill_rect =
+                Align2::CENTER_TOP.anchor_size(Pos2::new(rect.center().x, rect.top() + 10.0), total_size);
+            painter.rect_filled(pill_rect, CornerRadius::same(3), Color32::from_black_alpha(215));
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, palette.danger),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                Pos2::new(
+                    pill_rect.left() + pad.x,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                palette.danger,
+            );
+            let btn_rect = Rect::from_min_size(
+                Pos2::new(pill_rect.right() - pad.x - btn_w, pill_rect.top() + 2.0),
+                Vec2::new(btn_w, pill_rect.height() - 4.0),
+            );
+            let btn_resp = ui.interact(btn_rect, ui.id().with("map_tile_retry"), Sense::click());
+            painter.rect_filled(
+                btn_rect,
+                CornerRadius::same(2),
+                if btn_resp.hovered() {
+                    palette.focus
+                } else {
+                    palette.danger
+                },
+            );
+            painter.galley(
+                Pos2::new(
+                    btn_rect.center().x - btn_galley.size().x * 0.5,
+                    btn_rect.center().y - btn_galley.size().y * 0.5,
+                ),
+                btn_galley,
+                palette.on_solid(),
+            );
+            if btn_resp.clicked() {
+                self.map_view.last_tile_error = None;
+                self.map_view.active_view_sig = None;
+            }
+        }
 
         if is_split && let Some(base_day) = active_compare_base {
             let base_lbl = self

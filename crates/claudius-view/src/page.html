@@ -8,8 +8,25 @@
     font: 13px system-ui, sans-serif; }
   canvas { display: block; cursor: grab; touch-action: none; }
   canvas.drag { cursor: grabbing; }
-  #panel { position: fixed; top: 8px; left: 8px; width: 320px; background: #20242cee;
-    border: 1px solid #3a404c; border-radius: 6px; padding: 10px; }
+  #progressTrack { position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 30;
+    background: transparent; pointer-events: none; opacity: 0; transition: opacity 120ms ease; }
+  #progressTrack.active { opacity: 1; background: #262b36; }
+  #progressFill { height: 100%; width: 0%; background: #4fa3ff; transition: width 120ms linear; }
+  #progressFill.indeterminate { width: 38%; animation: shimmer 1.1s infinite ease-in-out; }
+  @keyframes shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
+  }
+  #loadingPill { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 25;
+    display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 6px;
+    background: #1b2029ee; border: 1px solid #454c5a; box-shadow: 0 4px 16px #0006;
+    font-size: 12px; font-variant-numeric: tabular-nums; }
+  #loadingPill.error { border-color: #d9534f; background: #2a181bee; }
+  .spinner { width: 13px; height: 13px; border: 2px solid #4fa3ff44; border-top-color: #4fa3ff;
+    border-radius: 50%; animation: spin 0.7s linear infinite; flex-shrink: 0; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #panel { position: fixed; top: 8px; left: 8px; width: 340px; background: #20242cee;
+    border: 1px solid #3a404c; border-radius: 6px; padding: 10px; z-index: 20; }
   .row { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
   [hidden] { display: none !important; }
   .row > label { width: 64px; color: #aab; flex-shrink: 0; }
@@ -17,17 +34,35 @@
   .row output { min-width: 56px; max-width: 110px; text-align: right; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; }
   select, button { background: #2c313b; color: inherit; border: 1px solid #454c5a;
-    border-radius: 4px; padding: 2px 6px; max-width: 100%; }
+    border-radius: 4px; padding: 2px 6px; max-width: 100%; cursor: pointer; }
+  button:disabled { opacity: 0.45; cursor: default; }
   select { flex: 1; min-width: 0; }
   button[aria-pressed=true] { background: #3d6fd1; }
+  .stepBtn { padding: 2px 7px; font-weight: 600; flex-shrink: 0; }
   #info { position: fixed; left: 8px; bottom: 8px; background: #20242cee; padding: 5px 9px;
-    border-radius: 6px; border: 1px solid #3a404c; white-space: pre; }
+    border-radius: 6px; border: 1px solid #3a404c; white-space: pre; z-index: 20; }
 </style>
 </head>
 <body>
+<div id="progressTrack"><div id="progressFill"></div></div>
+<div id="loadingPill" hidden>
+  <span class="spinner" id="loadingSpinner"></span>
+  <span id="loadingText">Loading…</span>
+  <button id="retryBtn" hidden>Retry</button>
+</div>
 <canvas id="map"></canvas>
 <div id="panel">
-  <div class="row"><label for="day">Backup</label><input type="range" id="day"><output id="dayOut"></output></div>
+  <div class="row">
+    <label for="day">Backup</label>
+    <button id="prevDay" class="stepBtn" title="Previous backup">◀</button>
+    <select id="daySelect" aria-label="Select backup"></select>
+    <button id="nextDay" class="stepBtn" title="Next backup">▶</button>
+  </div>
+  <div class="row">
+    <label></label>
+    <input type="range" id="day">
+    <output id="dayOut"></output>
+  </div>
   <div class="row"><label for="dim">World</label><select id="dim"></select></div>
   <div class="row"><label for="mode">View</label><select id="mode">
     <option value="range">Range of layers</option><option value="layer">Single layer</option></select></div>
@@ -48,8 +83,12 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const canvas = $("map"), ctx = canvas.getContext("2d");
+const clientId = Math.random().toString(36).slice(2, 10);
 let snapshots = [], days = [], dims = {}, cx = 0, cz = 0, scale = 0.5, playing = null, pending = 0;
-const cache = new Map();           // url -> {img, state}
+let viewGen = 0, lastViewSig = "", dimsSeq = 0, loadingDims = false, loadingSince = 0;
+let failedCount = 0, dayDebounce = 0, loadingTimer = 0, lastStats = { total: 0, ready: 0, missing: 0, failed: 0 };
+const cache = new Map();           // cleanUrl -> {img, state}
+const activeControllers = new Map();
 const initQs = new URLSearchParams(location.search);
 
 const heights = dim => dim === "minecraft:overworld" ? [-64, 319] : [0, 255];
@@ -67,24 +106,65 @@ function params() {
 }
 const query = p => Object.entries(p).map(([k, v]) => k + "=" + v).join("&");
 
+function viewSig(p, lv, base, cmpMode) {
+  return `${p.d}|${p.dim}|${p.lo}|${p.hi}|${p.g}|${lv}|${base || ""}|${cmpMode}`;
+}
+
 function level(max) {
   const z = Math.log2(scale);
   if (z >= 1.5 && max >= 2) return Math.min(4, Math.round(z));
   return Math.max(-7, Math.min(0, Math.ceil(z - 0.25)));
 }
 
-// Fetch one tile. An empty answer (204) is remembered as blank.
-function tile(url) {
+function cancelInFlightForNewView() {
+  viewGen++;
+  for (const ac of activeControllers.values()) ac.abort();
+  activeControllers.clear();
+  pending = 0;
+  for (const [k, v] of cache) {
+    if (v.state === "loading") cache.delete(k);
+  }
+  failedCount = 0;
+  loadingSince = performance.now();
+  fetch(`/cancel?cid=${clientId}&gen=${viewGen}`).catch(() => {});
+}
+
+// Fetch one tile. An empty answer (204) is remembered as blank; aborted/409 requests are dropped.
+function tile(url, gen) {
   let e = cache.get(url);
   if (e) { cache.delete(url); cache.set(url, e); return e; }
   if (pending >= 6) return null;
   e = { img: null, state: "loading" };
   cache.set(url, e);
   pending++;
-  fetch(url).then(async r => {
+  const ac = new AbortController();
+  const reqKey = `${gen}:${url}`;
+  activeControllers.set(reqKey, ac);
+  fetch(`${url}&cid=${clientId}&gen=${gen}`, { signal: ac.signal }).then(async r => {
+    if (gen !== viewGen || r.status === 409) {
+      if (cache.get(url) === e) cache.delete(url);
+      return;
+    }
     if (r.status === 200) e.img = await createImageBitmap(await r.blob());
+    if (gen !== viewGen) {
+      if (e.img) { e.img.close(); e.img = null; }
+      if (cache.get(url) === e) cache.delete(url);
+      return;
+    }
     e.state = r.ok ? "done" : "failed";
-  }).catch(() => { e.state = "failed"; }).finally(() => { pending--; draw(); });
+  }).catch(err => {
+    if (err && err.name === "AbortError") {
+      if (cache.get(url) === e) cache.delete(url);
+    } else if (gen !== viewGen) {
+      if (cache.get(url) === e) cache.delete(url);
+    } else {
+      e.state = "failed";
+    }
+  }).finally(() => {
+    activeControllers.delete(reqKey);
+    pending = Math.max(0, pending - 1);
+    draw();
+  });
   while (cache.size > 800) {
     const [k, old] = cache.entries().next().value;
     cache.delete(k);
@@ -93,26 +173,84 @@ function tile(url) {
   return e;
 }
 
-// Draw all visible tiles of a view; returns how many are still missing.
-function layerOf(p, lv) {
+// Draw all visible tiles of a view; when cachedOnly is true, never triggers fetches.
+function layerOf(p, lv, cachedOnly = false) {
   const blocks = 512 * 2 ** -lv;   // blocks across one tile
-  const size = blocks * scale;
   const left = cx - canvas.width / 2 / scale, top = cz - canvas.height / 2 / scale;
   const list = [];
   for (let y = Math.floor(top / blocks); y * blocks < top + canvas.height / scale; y++)
     for (let x = Math.floor(left / blocks); x * blocks < left + canvas.width / scale; x++)
       list.push([x, y, Math.hypot((x + .5) * blocks - cx, (y + .5) * blocks - cz)]);
   list.sort((a, b) => a[2] - b[2]);  // middle of the screen first
-  let missing = 0;
+  let total = list.length, ready = 0, missing = 0, failed = 0;
   for (const [x, y] of list) {
-    const e = tile("/tile?" + query(p) + `&z=${lv}&x=${x}&y=${y}`);
-    if (!e || e.state === "loading") { missing++; continue; }
+    const url = "/tile?" + query(p) + `&z=${lv}&x=${x}&y=${y}`;
+    const e = cachedOnly ? cache.get(url) : tile(url, viewGen);
+    if (cachedOnly) {
+      if (!e || e.state !== "done" || !e.img) continue;
+    } else {
+      if (!e || e.state === "loading") { missing++; continue; }
+      if (e.state === "failed") { failed++; continue; }
+    }
+    ready++;
     // Both edges are rounded the same way as the neighbour's, so no seam can open.
     const x0 = Math.round((x * blocks - left) * scale), x1 = Math.round(((x + 1) * blocks - left) * scale);
     const y0 = Math.round((y * blocks - top) * scale), y1 = Math.round(((y + 1) * blocks - top) * scale);
     if (e.img) ctx.drawImage(e.img, x0, y0, x1 - x0, y1 - y0);
   }
-  return missing;
+  return { total, ready, missing, failed };
+}
+
+function updateLoadingUi() {
+  const { total, ready, missing, failed } = lastStats;
+  const isBusy = missing > 0 || loadingDims;
+  const track = $("progressTrack");
+  const fill = $("progressFill");
+  const pill = $("loadingPill");
+  const spinner = $("loadingSpinner");
+  const txt = $("loadingText");
+  const retry = $("retryBtn");
+
+  if (isBusy) {
+    track.classList.add("active");
+    if (total > 0 && ready > 0) {
+      fill.classList.remove("indeterminate");
+      fill.style.width = `${Math.round((ready / total) * 100)}%`;
+    } else {
+      fill.classList.add("indeterminate");
+      fill.style.width = "";
+    }
+
+    const elapsed = ((performance.now() - (loadingSince || performance.now())) / 1000).toFixed(1);
+    const curName = snapLabel(day());
+    let msg = loadingDims && total === 0
+      ? `Loading ${curName} dimensions…`
+      : `Loading ${curName} · ${ready}/${total} tiles · ${elapsed}s`;
+    if (shown && shown.p.d !== day()) {
+      msg += ` · showing ${snapLabel(shown.p.d)} preview`;
+    }
+    pill.classList.remove("error");
+    pill.hidden = false;
+    spinner.hidden = false;
+    retry.hidden = true;
+    txt.textContent = msg;
+
+    if (!loadingTimer) {
+      loadingTimer = setInterval(updateLoadingUi, 150);
+    }
+  } else if (failed > 0) {
+    track.classList.remove("active");
+    pill.classList.add("error");
+    pill.hidden = false;
+    spinner.hidden = true;
+    retry.hidden = false;
+    txt.textContent = `${failed} tile(s) failed to load for ${snapLabel(day())}`;
+    if (loadingTimer) { clearInterval(loadingTimer); loadingTimer = 0; }
+  } else {
+    track.classList.remove("active");
+    pill.hidden = true;
+    if (loadingTimer) { clearInterval(loadingTimer); loadingTimer = 0; }
+  }
 }
 
 let scheduled = false, lastMissing = 1, shown = null;
@@ -123,12 +261,20 @@ function draw() {
     scheduled = false;
     if (!days.length || !$("dim").value) return;
     const p = params(), lv = level(4);
+    const base = $("base").value;
+    const comparing = Boolean(base) && +base !== p.d;
+    const cmpMode = $("cmpMode").value;
+    const sig = viewSig(p, lv, comparing ? base : "", cmpMode);
+    if (sig !== lastViewSig) {
+      lastViewSig = sig;
+      cancelInFlightForNewView();
+    }
+
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const base = $("base").value;
-    const comparing = base && +base !== p.d;
-    const cmpMode = $("cmpMode").value;
-    let missing = 0;
+
+    let total = 0, ready = 0, missing = 0, failed = 0;
+    const acc = s => { total += s.total; ready += s.ready; missing += s.missing; failed += s.failed; };
 
     if (comparing && cmpMode === "split") {
       const splitX = Math.round(canvas.width * (+$("split").value / 100));
@@ -136,32 +282,35 @@ function draw() {
       ctx.beginPath();
       ctx.rect(0, 0, splitX, canvas.height);
       ctx.clip();
-      missing += layerOf({ ...p, d: +base }, lv);
+      acc(layerOf({ ...p, d: +base }, lv));
       ctx.restore();
 
       ctx.save();
       ctx.beginPath();
       ctx.rect(splitX, 0, canvas.width - splitX, canvas.height);
       ctx.clip();
-      missing += layerOf(p, lv);
+      acc(layerOf(p, lv));
       ctx.restore();
 
       ctx.fillStyle = "#4fa3ff";
       ctx.fillRect(splitX - 1, 0, 2, canvas.height);
     } else {
-      // Keep the last complete picture underneath while the new one arrives.
-      if (shown) layerOf(shown.p, shown.lv);
-      missing = layerOf(p, lv);
+      // Keep the last complete picture underneath while the new one arrives, using cache only!
+      if (shown) layerOf(shown.p, shown.lv, true);
+      acc(layerOf(p, lv));
       if (comparing) {
         ctx.fillStyle = "#0008";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        missing += layerOf({ ...p, base }, level(0));
+        acc(layerOf({ ...p, base }, level(0)));
       }
     }
 
     lastMissing = missing;
-    if (!missing && !comparing) shown = { p, lv };
+    failedCount = failed;
+    lastStats = { total, ready, missing, failed };
+    if (!missing && !failed && !comparing) shown = { p, lv };
     canvas.dataset.missing = missing;
+    updateLoadingUi();
   });
 }
 
@@ -173,9 +322,15 @@ function labels() {
   $("cmpModeRow").hidden = !hasBase;
   $("splitRow").hidden = !(hasBase && $("cmpMode").value === "split");
   $("hiLabel").textContent = layer ? "Layer y" : "To y";
+  const idx = +$("day").value;
   const s = snap();
   $("dayOut").textContent = s ? s.snapshot : day();
   $("dayOut").title = s ? `${s.snapshot} (day ${s.day})` : "";
+  if ($("daySelect").options.length === days.length) {
+    $("daySelect").value = String(idx);
+  }
+  $("prevDay").disabled = idx <= 0;
+  $("nextDay").disabled = idx >= days.length - 1;
   $("loOut").textContent = $("lo").value;
   $("hiOut").textContent = $("hi").value;
   $("splitOut").textContent = $("split").value + "%";
@@ -190,13 +345,41 @@ function setHeights() {
 }
 
 async function loadDims(fit) {
-  dims = await (await fetch("/dims?d=" + day())).json();
-  const old = $("dim").value;
-  $("dim").replaceChildren(...Object.keys(dims).sort().map(k => new Option(k.replace("minecraft:", ""), k)));
-  if (dims[old]) $("dim").value = old;
-  else { if (dims["minecraft:overworld"]) $("dim").value = "minecraft:overworld"; fit = true; }
-  if (fit) { setHeights(); fitMap(); }
+  const seq = ++dimsSeq;
+  const targetDay = day();
+  loadingDims = true;
+  if (!loadingSince) loadingSince = performance.now();
+  updateLoadingUi();
+  try {
+    const r = await fetch(`/dims?d=${targetDay}&cid=${clientId}&gen=${viewGen}`);
+    if (!r.ok) return false;
+    const nextDims = await r.json();
+    if (seq !== dimsSeq || targetDay !== day()) return false;
+    dims = nextDims;
+    const old = $("dim").value;
+    $("dim").replaceChildren(...Object.keys(dims).sort().map(k => new Option(k.replace("minecraft:", ""), k)));
+    let needRedraw = false;
+    if (dims[old]) {
+      $("dim").value = old;
+    } else {
+      if (dims["minecraft:overworld"]) $("dim").value = "minecraft:overworld";
+      fit = true;
+      needRedraw = true;
+    }
+    if (fit) {
+      setHeights();
+      fitMap();
+      needRedraw = true;
+    }
+    return needRedraw;
+  } finally {
+    if (seq === dimsSeq) {
+      loadingDims = false;
+      updateLoadingUi();
+    }
+  }
 }
+
 function fitMap() {
   const bounds = dims[$("dim").value];
   if (!bounds) return;
@@ -205,6 +388,16 @@ function fitMap() {
   cz = (z0 + z1 + 1) * 256;
   scale = Math.min(canvas.width / ((x1 - x0 + 1) * 512), canvas.height / ((z1 - z0 + 1) * 512));
   scale = Math.max(1 / 128, Math.min(16, scale));
+}
+
+function commitDayChange() {
+  clearTimeout(dayDebounce);
+  dayDebounce = 0;
+  labels();
+  draw();
+  loadDims(false).then(needRedraw => {
+    if (needRedraw) draw();
+  });
 }
 
 function resize() { canvas.width = innerWidth; canvas.height = innerHeight; draw(); }
@@ -265,12 +458,14 @@ function play(kind) {
     if (kind === "Y") {
       const s = $("hi");
       s.value = +s.value >= +s.max ? s.min : +s.value + 1;
+      lastMissing = 1;
+      changed();
     } else {
       const s = $("day");
       s.value = +s.value >= +s.max ? 0 : +s.value + 1;
+      lastMissing = 1;
+      commitDayChange();
     }
-    lastMissing = 1;
-    changed();
   }, 250) };
   $("playY").ariaPressed = String(playing?.kind === "Y");
   $("playDay").ariaPressed = String(playing?.kind === "Day");
@@ -278,11 +473,41 @@ function play(kind) {
 $("playY").onclick = () => play("Y");
 $("playDay").onclick = () => play("Day");
 $("fitBtn").onclick = () => { fitMap(); draw(); };
+$("retryBtn").onclick = () => {
+  for (const [k, v] of cache) {
+    if (v.state === "failed") cache.delete(k);
+  }
+  failedCount = 0;
+  loadingSince = performance.now();
+  draw();
+};
 
 for (const id of ["lo", "hi", "ghost", "mode", "base", "cmpMode", "split"]) {
   $(id).addEventListener("input", changed);
 }
-$("day").addEventListener("input", async () => { labels(); await loadDims(false); draw(); });
+$("day").addEventListener("input", () => {
+  labels();
+  clearTimeout(dayDebounce);
+  dayDebounce = setTimeout(commitDayChange, 65);
+});
+$("daySelect").addEventListener("change", () => {
+  $("day").value = $("daySelect").value;
+  commitDayChange();
+});
+$("prevDay").onclick = () => {
+  const idx = +$("day").value;
+  if (idx > 0) {
+    $("day").value = idx - 1;
+    commitDayChange();
+  }
+};
+$("nextDay").onclick = () => {
+  const idx = +$("day").value;
+  if (idx < days.length - 1) {
+    $("day").value = idx + 1;
+    commitDayChange();
+  }
+};
 $("dim").addEventListener("input", () => { shown = null; setHeights(); fitMap(); changed(); });
 $("mode").addEventListener("input", () => {
   if ($("mode").value === "layer") $("hi").value = 63;
@@ -290,7 +515,13 @@ $("mode").addEventListener("input", () => {
   changed();
 });
 
-function fillBase() {
+function fillDaySelectors() {
+  const curIdx = $("day").value;
+  $("daySelect").replaceChildren(
+    ...snapshots.map((s, idx) => new Option(`${s.snapshot} (#${s.day})`, String(idx)))
+  );
+  if (curIdx !== "") $("daySelect").value = curIdx;
+
   const old = $("base").value;
   $("base").replaceChildren(
     new Option("nothing", ""),
@@ -313,7 +544,7 @@ async function follow() {
     days = snapshots.map(s => s.day);
     $("day").max = Math.max(0, days.length - 1);
     $("day").value = wasNewest ? days.length - 1 : Math.max(0, days.indexOf(current));
-    fillBase();
+    fillDaySelectors();
     labels();
     await loadDims(false);
     draw();
@@ -343,7 +574,7 @@ async function poll() {
     if (idx >= 0) startIdx = idx;
   }
   $("day").value = startIdx;
-  fillBase();
+  fillDaySelectors();
   if (initQs.has("base") && days.includes(+initQs.get("base"))) {
     $("base").value = initQs.get("base");
   }

@@ -55,6 +55,69 @@ fn default_remote_path() -> String {
     "/".to_string()
 }
 
+pub fn normalize_sftp_host_and_port(raw_host: &str, port: u16) -> (String, u16) {
+    let trimmed = raw_host.trim();
+    let mut had_scheme = false;
+    let rest = if let Some(r) = trimmed
+        .strip_prefix("sftp://")
+        .or_else(|| trimmed.strip_prefix("SFTP://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .or_else(|| trimmed.strip_prefix("SSH://"))
+        .or_else(|| trimmed.strip_prefix("ftp://"))
+        .or_else(|| trimmed.strip_prefix("FTP://"))
+    {
+        had_scheme = true;
+        r
+    } else if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+            had_scheme = true;
+            &trimmed[idx + 3..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    // Strip any userinfo@ if pasted like user@host:port
+    let after_user = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    // Strip any trailing path
+    let authority = after_user.split('/').next().unwrap_or(after_user).trim();
+
+    let (host, parsed_port) = if let Some(inner) = authority.strip_prefix('[') {
+        if let Some((h, tail)) = inner.split_once(']') {
+            let p = tail
+                .strip_prefix(':')
+                .and_then(|ps| ps.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0);
+            (h.trim().to_string(), p)
+        } else {
+            (authority.to_string(), None)
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(p) = p_str.trim().parse::<u16>()
+        && p > 0
+    {
+        (h.trim().to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+
+    let final_port = match parsed_port {
+        Some(p) if had_scheme || port == 0 || port == 22 => p,
+        _ => {
+            if port == 0 {
+                22
+            } else {
+                port
+            }
+        }
+    };
+    (host, final_port)
+}
+
 impl SftpServerConfig {
     pub fn new(
         name: impl Into<String>,
@@ -64,11 +127,13 @@ impl SftpServerConfig {
         auth_kind: SftpAuthKind,
     ) -> Self {
         let remote = default_remote_path();
+        let raw_host = host.into();
+        let (norm_host, norm_port) = normalize_sftp_host_and_port(&raw_host, port);
         Self {
             id: Uuid::new_v4().to_string(),
             name: name.into(),
-            host: host.into(),
-            port: if port == 0 { 22 } else { port },
+            host: norm_host,
+            port: norm_port,
             username: username.into(),
             auth_kind,
             remember_password: false,
@@ -82,11 +147,10 @@ impl SftpServerConfig {
     /// Clear any persisted password if `remember_password` is disabled.
     pub fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
-        self.host = self.host.trim().to_string();
+        let (norm_host, norm_port) = normalize_sftp_host_and_port(&self.host, self.port);
+        self.host = norm_host;
+        self.port = norm_port;
         self.username = self.username.trim().to_string();
-        if self.port == 0 {
-            self.port = 22;
-        }
         let rp = self.default_remote_path.trim();
         self.default_remote_path = if rp.is_empty() {
             "/".to_string()

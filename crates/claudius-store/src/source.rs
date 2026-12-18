@@ -1,35 +1,291 @@
 //! One day of a store as a `ChunkSource`, so extraction and shading work on it unchanged.
 
-use crate::{codec, open_db};
+use crate::{codec, open_db_readonly};
 use anyhow::Result;
 use claudius_core::{ChunkPos, Error, RegionPos};
 use claudius_world::anvil::DimensionLayout;
 use claudius_world::{
     BlockState, ChunkColumn, ChunkSource, DimensionInfo, Paletted, RegionScan, Section,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::collections::HashMap;
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 type RegionMap = HashMap<(i32, i32), u32>;
 /// `(section Y, section id)` pairs.
 pub(crate) type Column = Arc<Vec<(i8, u32)>>;
 
-pub struct StoreSource {
-    /// Idle read connections: each query takes one, so threads do not wait for each other.
+const MAX_REGION_HASHES: usize = 65_536;
+const MAX_REGION_COLS: usize = 4_096;
+const MAX_COLUMNS: usize = 150_000;
+const MAX_WINDOW_KEYS: usize = 100_000;
+const SQL_IN_CHUNK: usize = 500;
+
+/// Caches shared across all days of an open Claudius block store.
+pub struct SharedStore {
     pool: Mutex<Vec<Connection>>,
     file: PathBuf,
+    states: RwLock<HashMap<u32, BlockState>>,
+    biomes: RwLock<HashMap<u32, String>>,
+    region_hashes: Mutex<HashMap<u32, [u8; 32]>>,
+    region_cols: Mutex<HashMap<u32, Arc<Vec<u32>>>>,
+    columns: Mutex<HashMap<u32, Column>>,
+    keys: Mutex<HashMap<(u32, i32, i32), [u8; 32]>>,
+}
+
+impl SharedStore {
+    pub fn open(store: &Path) -> Result<Arc<Self>> {
+        let db = open_db_readonly(store)?;
+        let (states, biomes) = Self::load_dicts(&db)?;
+        Ok(Arc::new(Self {
+            pool: Mutex::new(vec![db]),
+            file: store.join("claudius.db"),
+            states: RwLock::new(states),
+            biomes: RwLock::new(biomes),
+            region_hashes: Mutex::default(),
+            region_cols: Mutex::default(),
+            columns: Mutex::default(),
+            keys: Mutex::default(),
+        }))
+    }
+
+    fn load_dicts(db: &Connection) -> Result<(HashMap<u32, BlockState>, HashMap<u32, String>)> {
+        let mut states = HashMap::new();
+        let mut biomes = HashMap::new();
+        {
+            let mut q = db.prepare("SELECT id, key FROM states")?;
+            for row in q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+                let (id, key) = row?;
+                let (name, properties) = codec::parse_state_key(&key);
+                states.insert(id, BlockState { name, properties });
+            }
+        }
+        {
+            let mut q = db.prepare("SELECT id, name FROM biomes")?;
+            for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (id, name) = row?;
+                biomes.insert(id, name);
+            }
+        }
+        Ok((states, biomes))
+    }
+
+    pub fn reload_dictionaries(&self) -> Result<()> {
+        let (states, biomes) = self.query(Self::load_dicts)?;
+        *self
+            .states
+            .write()
+            .map_err(|e| anyhow::anyhow!("{e}"))? = states;
+        *self
+            .biomes
+            .write()
+            .map_err(|e| anyhow::anyhow!("{e}"))? = biomes;
+        Ok(())
+    }
+
+    pub(crate) fn query<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let idle = self.pool.lock().map_err(|e| anyhow::anyhow!("{e}"))?.pop();
+        let db = match idle {
+            Some(db) => db,
+            None => {
+                let db = Connection::open_with_flags(&self.file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                db.busy_timeout(Duration::from_secs(10))?;
+                // Map the file into memory: many small reads all over it.
+                db.execute_batch(
+                    "PRAGMA mmap_size=68719476736; PRAGMA cache_size=-65536; PRAGMA query_only=ON;",
+                )?;
+                db
+            }
+        };
+        let out = f(&db);
+        self.pool
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .push(db);
+        out
+    }
+
+    pub(crate) fn region_hash(&self, id: u32) -> Result<[u8; 32]> {
+        if let Some(h) = self
+            .region_hashes
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .get(&id)
+        {
+            return Ok(*h);
+        }
+        let hash_bytes: Vec<u8> = self.query(|db| {
+            let mut q = db.prepare_cached("SELECT hash FROM regions WHERE id = ?1")?;
+            Ok(q.query_row([id], |r| r.get(0))?)
+        })?;
+        let arr: [u8; 32] = hash_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid region hash length"))?;
+        let mut map = self
+            .region_hashes
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if map.len() >= MAX_REGION_HASHES {
+            map.clear();
+        }
+        map.insert(id, arr);
+        Ok(arr)
+    }
+
+    pub(crate) fn region_data(&self, id: u32) -> Result<Arc<Vec<u32>>> {
+        if let Some(cols) = self
+            .region_cols
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .get(&id)
+        {
+            return Ok(cols.clone());
+        }
+        let data: Vec<u8> = self.query(|db| {
+            let mut q = db.prepare_cached("SELECT data FROM regions WHERE id = ?1")?;
+            Ok(q.query_row([id], |r| r.get(0))?)
+        })?;
+        let raw = zstd::bulk::decompress(&data, 4096)?;
+        let cols: Arc<Vec<u32>> = Arc::new(codec::decode_region(&raw).collect());
+        let mut map = self
+            .region_cols
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if map.len() >= MAX_REGION_COLS {
+            map.clear();
+        }
+        map.insert(id, cols.clone());
+        Ok(cols)
+    }
+
+    pub(crate) fn column(&self, col: u32) -> Result<Column> {
+        if let Some(c) = self
+            .columns
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .get(&col)
+        {
+            return Ok(c.clone());
+        }
+        let data: Vec<u8> = self.query(|db| {
+            let mut q = db.prepare_cached("SELECT data FROM columns WHERE id = ?1")?;
+            Ok(q.query_row([col], |r| r.get(0))?)
+        })?;
+        let raw = zstd::bulk::decompress(&data, 1 << 16)?;
+        let list: Column = Arc::new(codec::decode_column(&raw).collect());
+        let mut map = self.columns.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if map.len() >= MAX_COLUMNS {
+            map.clear();
+        }
+        map.insert(col, list.clone());
+        Ok(list)
+    }
+
+    /// Batch-fetch and cache any missing non-zero column IDs in a single SQLite checkout.
+    pub(crate) fn prefetch_columns(&self, cols: &[u32]) -> Result<()> {
+        let mut missing: Vec<u32> = {
+            let cache = self.columns.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for &c in cols {
+                if c != 0 && !cache.contains_key(&c) && seen.insert(c) {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+
+        let fetched: Vec<(u32, Column)> = self.query(|db| {
+            let mut out = Vec::with_capacity(missing.len());
+            for chunk in missing.chunks(SQL_IN_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT id, data FROM columns WHERE id IN ({placeholders})");
+                let mut stmt = db.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let id: u32 = row.get(0)?;
+                    let data: Vec<u8> = row.get(1)?;
+                    let raw = zstd::bulk::decompress(&data, 1 << 16)?;
+                    let list: Column = Arc::new(codec::decode_column(&raw).collect());
+                    out.push((id, list));
+                }
+            }
+            Ok(out)
+        })?;
+
+        let mut cache = self.columns.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if cache.len() + fetched.len() > MAX_COLUMNS {
+            cache.clear();
+        }
+        for (id, list) in fetched {
+            cache.insert(id, list);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn section_blob(&self, id: u32) -> Result<Vec<u8>> {
+        self.query(|db| {
+            let mut q = db.prepare_cached("SELECT data FROM sections WHERE id = ?1")?;
+            Ok(q.query_row([id], |r| r.get(0))?)
+        })
+    }
+
+    /// Batch-load compressed section blobs for unique `ids` in a single SQLite checkout.
+    pub(crate) fn load_sections_batch(&self, ids: &[u32]) -> Result<HashMap<u32, Vec<u8>>> {
+        let mut unique: Vec<u32> = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.query(|db| {
+            let mut map = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(SQL_IN_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT id, data FROM sections WHERE id IN ({placeholders})");
+                let mut stmt = db.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let id: u32 = row.get(0)?;
+                    let data: Vec<u8> = row.get(1)?;
+                    map.insert(id, data);
+                }
+            }
+            Ok(map)
+        })
+    }
+
+    pub(crate) fn get_key(&self, memo: &(u32, i32, i32)) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .keys
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .get(memo)
+            .copied())
+    }
+
+    pub(crate) fn put_key(&self, memo: (u32, i32, i32), key: [u8; 32]) -> Result<()> {
+        let mut keys = self.keys.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if keys.len() >= MAX_WINDOW_KEYS {
+            keys.clear();
+        }
+        keys.insert(memo, key);
+        Ok(())
+    }
+}
+
+pub struct StoreSource {
+    pub(crate) shared: Arc<SharedStore>,
     day: u32,
-    states: HashMap<u32, BlockState>,
-    biomes: HashMap<u32, String>,
     dimensions: Vec<DimensionInfo>,
     /// Dimension -> (x, z) -> region id, loaded on first use.
     maps: Mutex<HashMap<String, Arc<RegionMap>>>,
-    /// Columns seen so far (they are shared by many regions and days).
-    columns: Mutex<HashMap<u32, Column>>,
-    /// (region id, lowest and highest section Y) -> content key.
-    pub(crate) keys: Mutex<HashMap<(u32, i32, i32), [u8; 32]>>,
 }
 
 fn fail(e: impl std::fmt::Display) -> Error {
@@ -50,7 +306,7 @@ pub struct StoreDay {
 impl StoreSource {
     /// Days that have been ingested, ascending.
     pub fn days(store: &Path) -> Result<Vec<u32>> {
-        let db = open_db(store, false)?;
+        let db = open_db_readonly(store)?;
         let mut q = db.prepare("SELECT day FROM days ORDER BY day")?;
         let days = q
             .query_map([], |r| r.get(0))?
@@ -60,7 +316,7 @@ impl StoreSource {
 
     /// Days with their original snapshot names and error counts, ascending by day.
     pub fn snapshot_days(store: &Path) -> Result<Vec<StoreDay>> {
-        let db = open_db(store, false)?;
+        let db = open_db_readonly(store)?;
         let mut q = db.prepare("SELECT day, snapshot, errors FROM days ORDER BY day")?;
         let rows = q
             .query_map([], |r| {
@@ -75,64 +331,33 @@ impl StoreSource {
     }
 
     pub fn open(store: &Path, day: u32) -> Result<Self> {
-        let db = open_db(store, false)?;
-        db.query_row("SELECT day FROM days WHERE day = ?1", [day], |_| Ok(()))
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("day {day} is not in the store"))?;
-        let mut states = HashMap::new();
-        let mut biomes = HashMap::new();
-        let mut dimensions = Vec::new();
-        {
-            let mut q = db.prepare("SELECT id, key FROM states")?;
-            for row in q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-                let (id, key) = row?;
-                let (name, properties) = codec::parse_state_key(&key);
-                states.insert(id, BlockState { name, properties });
-            }
-            let mut q = db.prepare("SELECT id, name FROM biomes")?;
-            for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-                let (id, name) = row?;
-                biomes.insert(id, name);
-            }
-            let mut q = db.prepare("SELECT DISTINCT dim FROM day_regions WHERE day = ?1")?;
+        let shared = SharedStore::open(store)?;
+        Self::open_shared(shared, day)
+    }
+
+    /// Open a day sharing dictionaries, connection pool, and content caches with other days.
+    pub fn open_shared(shared: Arc<SharedStore>, day: u32) -> Result<Self> {
+        let dimensions = shared.query(|db| {
+            db.query_row("SELECT day FROM days WHERE day = ?1", [day], |_| Ok(()))
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("day {day} is not in the store"))?;
+            let mut dims = Vec::new();
+            let mut q = db.prepare_cached("SELECT DISTINCT dim FROM day_regions WHERE day = ?1")?;
             for row in q.query_map([day], |r| r.get::<_, String>(0))? {
-                dimensions.push(DimensionInfo {
+                dims.push(DimensionInfo {
                     id: row?,
                     region_dir: PathBuf::new(),
                     layout: DimensionLayout::Namespaced,
                 });
             }
-        }
+            Ok(dims)
+        })?;
         Ok(Self {
-            pool: Mutex::new(vec![db]),
-            file: store.join("claudius.db"),
+            shared,
             day,
-            states,
-            biomes,
             dimensions,
             maps: Mutex::default(),
-            columns: Mutex::default(),
-            keys: Mutex::default(),
         })
-    }
-
-    fn query<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let idle = self.pool.lock().map_err(|e| anyhow::anyhow!("{e}"))?.pop();
-        let db = match idle {
-            Some(db) => db,
-            None => {
-                let db = Connection::open_with_flags(&self.file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                // Map the file into memory: many small reads all over it.
-                db.execute_batch("PRAGMA mmap_size=68719476736; PRAGMA cache_size=-20000;")?;
-                db
-            }
-        };
-        let out = f(&db);
-        self.pool
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .push(db);
-        out
     }
 
     fn region_map(&self, dim: &str) -> Result<Arc<RegionMap>> {
@@ -144,7 +369,7 @@ impl StoreSource {
         {
             return Ok(m.clone());
         }
-        let map: RegionMap = self.query(|db| {
+        let map: RegionMap = self.shared.query(|db| {
             let mut q = db.prepare_cached(
                 "SELECT x, z, region FROM day_regions WHERE day = ?1 AND dim = ?2",
             )?;
@@ -166,69 +391,72 @@ impl StoreSource {
     }
 
     /// The 1024 column ids of a region.
-    pub(crate) fn region_data(&self, id: u32) -> Result<Vec<u32>> {
-        let data: Vec<u8> = self.query(|db| {
-            let mut q = db.prepare_cached("SELECT data FROM regions WHERE id = ?1")?;
-            Ok(q.query_row([id], |r| r.get(0))?)
-        })?;
-        let raw = zstd::bulk::decompress(&data, 4096)?;
-        Ok(codec::decode_region(&raw).collect())
+    pub(crate) fn region_data(&self, id: u32) -> Result<Arc<Vec<u32>>> {
+        self.shared.region_data(id)
     }
 
     /// The `(section Y, section id)` list of a column.
-    pub(crate) fn column(&self, col: u32) -> Result<Arc<Vec<(i8, u32)>>> {
-        if let Some(c) = self
-            .columns
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .get(&col)
-        {
-            return Ok(c.clone());
-        }
-        let data: Vec<u8> = self.query(|db| {
-            let mut q = db.prepare_cached("SELECT data FROM columns WHERE id = ?1")?;
-            Ok(q.query_row([col], |r| r.get(0))?)
-        })?;
-        let raw = zstd::bulk::decompress(&data, 1 << 16)?;
-        let list: Arc<Vec<(i8, u32)>> = Arc::new(codec::decode_column(&raw).collect());
-        self.columns
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .insert(col, list.clone());
-        Ok(list)
+    pub(crate) fn column(&self, col: u32) -> Result<Column> {
+        self.shared.column(col)
     }
 
     pub(crate) fn section_blob(&self, id: u32) -> Result<Vec<u8>> {
-        self.query(|db| {
-            let mut q = db.prepare_cached("SELECT data FROM sections WHERE id = ?1")?;
-            Ok(q.query_row([id], |r| r.get(0))?)
-        })
+        self.shared.section_blob(id)
     }
 
     pub(crate) fn chunk(&self, pos: ChunkPos, blobs: Blobs) -> Result<ChunkColumn> {
-        let mut sections = Vec::with_capacity(blobs.len());
+        let mut decoded = Vec::with_capacity(blobs.len());
         for (y, blob) in blobs {
-            let d = codec::decode_section(&zstd::bulk::decompress(&blob, 1 << 16)?)?;
-            let states = d
-                .states
-                .iter()
-                .map(|id| self.states.get(id).cloned())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| anyhow::anyhow!("unknown block state id"))?;
-            let biomes = d
-                .biomes
-                .iter()
-                .map(|id| self.biomes.get(id).cloned())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| anyhow::anyhow!("unknown biome id"))?;
-            sections.push(Section {
-                y,
-                blocks: Paletted::new(states, d.cells),
-                biomes: Paletted::new(biomes, d.biome_cells),
-                block_light: None,
-                sky_light: None,
-            });
+            decoded.push((y, codec::decode_section(&zstd::bulk::decompress(&blob, 1 << 16)?)?));
         }
+
+        let try_map = || -> Result<Option<Vec<Section>>> {
+            let states_guard = self
+                .shared
+                .states
+                .read()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let biomes_guard = self
+                .shared
+                .biomes
+                .read()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut sections = Vec::with_capacity(decoded.len());
+            for (y, d) in &decoded {
+                let mut states = Vec::with_capacity(d.states.len());
+                for id in &d.states {
+                    match states_guard.get(id) {
+                        Some(s) => states.push(s.clone()),
+                        None => return Ok(None),
+                    }
+                }
+                let mut biomes = Vec::with_capacity(d.biomes.len());
+                for id in &d.biomes {
+                    match biomes_guard.get(id) {
+                        Some(b) => biomes.push(b.clone()),
+                        None => return Ok(None),
+                    }
+                }
+                sections.push(Section {
+                    y: *y,
+                    blocks: Paletted::new(states, d.cells.clone()),
+                    biomes: Paletted::new(biomes, d.biome_cells.clone()),
+                    block_light: None,
+                    sky_light: None,
+                });
+            }
+            Ok(Some(sections))
+        };
+
+        let sections = match try_map()? {
+            Some(s) => s,
+            None => {
+                // Live ingest may have added new states/biomes after SharedStore opened.
+                self.shared.reload_dictionaries()?;
+                try_map()?.ok_or_else(|| anyhow::anyhow!("unknown block state or biome id"))?
+            }
+        };
+
         Ok(ChunkColumn {
             data_version: 0,
             status: "minecraft:full".into(),
