@@ -325,6 +325,60 @@ async fn walk_remote_entries(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Format remaining transfer time from byte counters and live throughput.
+pub fn format_sftp_eta(bytes_done: u64, bytes_total: u64, bytes_per_sec: f64) -> Option<String> {
+    if bytes_total == 0 || bytes_done >= bytes_total || !bytes_per_sec.is_finite() || bytes_per_sec < 1024.0 {
+        return None;
+    }
+    let remaining = (bytes_total - bytes_done) as f64;
+    let secs = (remaining / bytes_per_sec).ceil().max(0.0) as u64;
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        Some(format!("ETA {h}h {m:02}m"))
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        Some(format!("ETA {m}m {s:02}s"))
+    } else {
+        Some(format!("ETA {secs}s"))
+    }
+}
+
+fn sftp_job_dir_name(
+    host: &str,
+    port: u16,
+    repo_name: &str,
+    mode: &SftpArchiveMode,
+    remote_paths: &[String],
+) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(host.trim().to_ascii_lowercase().as_bytes());
+    hasher.update([0]);
+    hasher.update(port.to_le_bytes());
+    hasher.update([0]);
+    hasher.update(repo_name.trim().as_bytes());
+    hasher.update([0]);
+    match mode {
+        SftpArchiveMode::SingleSnapshot { label } => {
+            hasher.update(b"single:");
+            hasher.update(label.trim().as_bytes());
+        }
+        SftpArchiveMode::PerItemScan => {
+            hasher.update(b"per_item");
+        }
+    }
+    let mut sorted: Vec<&str> = remote_paths.iter().map(|s| s.trim()).collect();
+    sorted.sort_unstable();
+    for p in sorted {
+        hasher.update([0]);
+        hasher.update(p.as_bytes());
+    }
+    let hex_str = hex::encode(hasher.finalize());
+    format!("sftp_job_{}", &hex_str[..12])
+}
+
 async fn download_single_file(
     client: &SftpClient,
     remote_path: &str,
@@ -333,6 +387,7 @@ async fn download_single_file(
     pause: &AtomicBool,
     cancel: &AtomicBool,
     bytes_done: &AtomicU64,
+    resumed_bytes: &AtomicU64,
     current_file: &AsyncMutex<String>,
     progress_tx: &mpsc::UnboundedSender<SftpProgressEvent>,
 ) -> Result<bool> {
@@ -349,6 +404,21 @@ async fn download_single_file(
         *cur = file_name;
     }
 
+    // Skip already-completed files when resuming a staged job.
+    if expected_size > 0
+        && let Ok(meta) = tokio::fs::metadata(local_path).await
+        && meta.is_file()
+        && meta.len() == expected_size
+    {
+        bytes_done.fetch_add(expected_size, Ordering::Relaxed);
+        resumed_bytes.fetch_add(expected_size, Ordering::Relaxed);
+        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+            "SFTP: skipping completed file '{remote_path}' ({})",
+            fmt_bytes_short(expected_size)
+        )));
+        return Ok(true);
+    }
+
     let part_name = format!(
         "{}.mub_part",
         local_path
@@ -357,14 +427,30 @@ async fn download_single_file(
             .unwrap_or("download")
     );
     let part_path = local_path.with_file_name(part_name);
-    let _ = tokio::fs::remove_file(&part_path).await;
 
     let mut file_bytes_counted: u64 = 0;
+    if let Ok(meta) = tokio::fs::metadata(&part_path).await
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        let existing = meta.len();
+        if expected_size > 0 && existing > expected_size {
+            let _ = tokio::fs::remove_file(&part_path).await;
+        } else {
+            file_bytes_counted = existing;
+            bytes_done.fetch_add(existing, Ordering::Relaxed);
+            resumed_bytes.fetch_add(existing, Ordering::Relaxed);
+            let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                "SFTP: resuming '{remote_path}' from {}",
+                fmt_bytes_short(existing)
+            )));
+        }
+    }
+
     let mut attempt: usize = 0;
 
     loop {
         if check_pause_cancel(pause, cancel).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Ok(false);
         }
 
@@ -386,7 +472,6 @@ async fn download_single_file(
             Ok(pair) => pair,
             Err(e) => {
                 if !is_retryable_mub_error(&e) || attempt >= MAX_FILE_RETRIES {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(e);
                 }
                 attempt += 1;
@@ -396,7 +481,6 @@ async fn download_single_file(
                     fmt_bytes_short(disk_offset)
                 )));
                 if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Ok(false);
                 }
                 match client.reconnect_if_stale(failed_gen).await {
@@ -410,7 +494,6 @@ async fn download_single_file(
                     }
                     Err(re) => {
                         if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
-                            let _ = tokio::fs::remove_file(&part_path).await;
                             return Err(re);
                         }
                         let _ = progress_tx.send(SftpProgressEvent::Log(format!(
@@ -451,7 +534,6 @@ async fn download_single_file(
                     None => e.to_string(),
                 };
                 if !is_retryable_io_error(&e) || attempt >= MAX_FILE_RETRIES {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(MubError::Sftp(format!(
                         "Seek failed for '{remote_path}' at {disk_offset}: {err_detail}"
                     )));
@@ -463,7 +545,6 @@ async fn download_single_file(
                     fmt_bytes_short(disk_offset)
                 )));
                 if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Ok(false);
                 }
                 match client.reconnect_if_stale(failed_gen).await {
@@ -477,7 +558,6 @@ async fn download_single_file(
                     }
                     Err(re) => {
                         if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
-                            let _ = tokio::fs::remove_file(&part_path).await;
                             return Err(re);
                         }
                         let _ = progress_tx.send(SftpProgressEvent::Log(format!(
@@ -507,8 +587,8 @@ async fn download_single_file(
 
         loop {
             if check_pause_cancel(pause, cancel).await {
+                let _ = writer.flush().await;
                 drop(writer);
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Ok(false);
             }
             let n = match remote_file.read(&mut buf).await {
@@ -522,8 +602,8 @@ async fn download_single_file(
                         None => e.to_string(),
                     };
                     if !is_retryable_io_error(&e) || attempt >= MAX_FILE_RETRIES {
+                        let _ = writer.flush().await;
                         drop(writer);
-                        let _ = tokio::fs::remove_file(&part_path).await;
                         let suffix = if attempt > 0 {
                             format!(" after {attempt} reconnect attempt(s)")
                         } else {
@@ -538,8 +618,8 @@ async fn download_single_file(
                 }
             };
             if let Err(e) = writer.write_all(&buf[..n]).await {
+                let _ = writer.flush().await;
                 drop(writer);
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(MubError::Io(e));
             }
             bytes_done.fetch_add(n as u64, Ordering::Relaxed);
@@ -560,7 +640,6 @@ async fn download_single_file(
                 fmt_bytes_short(resume_from)
             )));
             if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Ok(false);
             }
             match client.reconnect_if_stale(failed_gen).await {
@@ -574,7 +653,6 @@ async fn download_single_file(
                 }
                 Err(re) => {
                     if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
-                        let _ = tokio::fs::remove_file(&part_path).await;
                         return Err(re);
                     }
                     let _ = progress_tx.send(SftpProgressEvent::Log(format!(
@@ -667,6 +745,7 @@ pub async fn download_remote_entries(
     let semaphore = Arc::new(Semaphore::new(workers));
     let large_file_sem = Arc::new(Semaphore::new(1));
     let bytes_done = Arc::new(AtomicU64::new(0));
+    let resumed_bytes = Arc::new(AtomicU64::new(0));
     let files_done = Arc::new(AtomicUsize::new(0));
     let current_file = Arc::new(AsyncMutex::new(String::new()));
 
@@ -674,6 +753,7 @@ pub async fn download_remote_entries(
     let reporter_stop = Arc::new(AtomicBool::new(false));
     let rep_stop_c = Arc::clone(&reporter_stop);
     let rep_bytes = Arc::clone(&bytes_done);
+    let rep_resumed = Arc::clone(&resumed_bytes);
     let rep_files = Arc::clone(&files_done);
     let rep_cur = Arc::clone(&current_file);
     let rep_tx = progress_tx.clone();
@@ -685,9 +765,10 @@ pub async fn download_remote_entries(
                 break;
             }
             let done_b = rep_bytes.load(Ordering::Relaxed);
+            let resumed_b = rep_resumed.load(Ordering::Relaxed);
             let done_f = rep_files.load(Ordering::Relaxed);
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let bps = done_b as f64 / elapsed;
+            let bps = done_b.saturating_sub(resumed_b) as f64 / elapsed;
             let cur = rep_cur.lock().await.clone();
             let _ = rep_tx.send(SftpProgressEvent::TransferProgress {
                 files_done: done_f,
@@ -723,6 +804,7 @@ pub async fn download_remote_entries(
         let p_flag = Arc::clone(&pause);
         let c_flag = Arc::clone(&cancel);
         let b_done = Arc::clone(&bytes_done);
+        let r_bytes = Arc::clone(&resumed_bytes);
         let f_done = Arc::clone(&files_done);
         let cur_f = Arc::clone(&current_file);
         let p_tx = progress_tx.clone();
@@ -737,6 +819,7 @@ pub async fn download_remote_entries(
                 &p_flag,
                 &c_flag,
                 &b_done,
+                &r_bytes,
                 &cur_f,
                 &p_tx,
             )
@@ -793,13 +876,14 @@ pub async fn download_remote_entries(
     }
 
     let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let final_resumed = resumed_bytes.load(Ordering::Relaxed);
     let _ = progress_tx.send(SftpProgressEvent::TransferProgress {
         files_done: final_files,
         files_total,
         bytes_done: final_bytes,
         bytes_total,
         current_file: String::new(),
-        bytes_per_sec: final_bytes as f64 / elapsed,
+        bytes_per_sec: final_bytes.saturating_sub(final_resumed) as f64 / elapsed,
     });
     let _ = progress_tx.send(SftpProgressEvent::Completed {
         local_paths: manifest.top_local_paths.clone(),
@@ -935,6 +1019,9 @@ fn spawn_sftp_progress_bridge(
                         0.0
                     };
                     let mb_s = bytes_per_sec / (1024.0 * 1024.0);
+                    let eta_part = format_sftp_eta(bytes_done, bytes_total, bytes_per_sec)
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default();
                     let cur_part = if current_file.is_empty() {
                         String::new()
                     } else {
@@ -945,7 +1032,7 @@ fn spawn_sftp_progress_bridge(
                         phase: "SFTP DL".into(),
                         percent: pct,
                         detail: format!(
-                            "{files_done}/{files_total} · {} / {} · {mb_s:.1} MB/s{cur_part}",
+                            "{files_done}/{files_total} · {} / {} · {mb_s:.1} MB/s{eta_part}{cur_part}",
                             fmt_bytes_short(bytes_done),
                             fmt_bytes_short(bytes_total)
                         ),
@@ -978,8 +1065,13 @@ pub async fn download_and_archive_from_sftp(
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
     let base_staging = cfg.effective_staging_dir(&default_staging);
-    let batch_id = &Uuid::new_v4().to_string()[..8];
-    let batch_dir = base_staging.join(format!("sftp_{batch_id}"));
+    let batch_dir = base_staging.join(sftp_job_dir_name(
+        client.host(),
+        client.port(),
+        &cfg.name,
+        &mode,
+        &remote_paths,
+    ));
 
     if matches!(mode, SftpArchiveMode::PerItemScan) && remote_paths.len() > 1 {
         let total_remote = remote_paths.len();
@@ -1020,13 +1112,18 @@ pub async fn download_and_archive_from_sftp(
 
             match dl_res {
                 Err(MubError::ArchiveCancelled) => {
-                    let _ = remove_dir_all_with_retry_async(&item_dir).await;
+                    let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                        "SFTP: partial download kept in {} for resume.",
+                        item_dir.display()
+                    )));
                     was_cancelled = true;
                     break;
                 }
                 Err(e) => {
-                    let _ = remove_dir_all_with_retry_async(&item_dir).await;
-                    let _ = remove_dir_all_with_retry_async(&batch_dir).await;
+                    let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                        "SFTP: partial download kept in {} for resume.",
+                        item_dir.display()
+                    )));
                     if total_processed > 0 {
                         let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
                             "SFTP: {total_processed} earlier item(s) were already archived before failure."
@@ -1211,11 +1308,13 @@ pub async fn download_and_archive_from_sftp(
             }
         }
 
-        if let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
-            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                "Warning: failed to clean SFTP staging {}: {e}",
-                batch_dir.display()
-            )));
+        if !was_cancelled {
+            if let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                    "Warning: failed to clean SFTP staging {}: {e}",
+                    batch_dir.display()
+                )));
+            }
         }
 
         let _ = progress_tx.send(ArchiveProgressEvent::Completed {
@@ -1269,7 +1368,10 @@ pub async fn download_and_archive_from_sftp(
 
     match dl_res {
         Err(MubError::ArchiveCancelled) => {
-            let _ = remove_dir_all_with_retry_async(&batch_dir).await;
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "SFTP: partial download kept in {} for resume — re-run the same download & archive to continue.",
+                batch_dir.display()
+            )));
             let _ = progress_tx.send(ArchiveProgressEvent::Completed {
                 processed: 0,
                 total_raw: 0,
@@ -1279,7 +1381,10 @@ pub async fn download_and_archive_from_sftp(
             return;
         }
         Err(e) => {
-            let _ = remove_dir_all_with_retry_async(&batch_dir).await;
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "SFTP: partial download kept in {} for resume — re-run the same download & archive to continue.",
+                batch_dir.display()
+            )));
             let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
                 "SFTP download failed: {e}"
             )));

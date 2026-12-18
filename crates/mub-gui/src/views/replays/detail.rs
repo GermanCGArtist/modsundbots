@@ -86,7 +86,10 @@ impl ReplaysViewState {
         // A. Session Header Card
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 24.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
                 ui.label(
                     RichText::new(format!(
                         "{} · {} raw",
@@ -133,7 +136,8 @@ impl ReplaysViewState {
                         });
                     });
                 });
-            });
+            },
+            );
             ui.add_space(2.0);
             let gap_summary = if session.gaps.is_empty() {
                 "0 gaps".to_string()

@@ -272,6 +272,8 @@ impl MubApp {
                             .color(palette.ink_muted),
                         );
                     });
+                    ui.add_space(10.0);
+                    self.render_mcp_config_card(ui, palette);
                 });
 
                 // Right: Java & Swarm Engine
@@ -365,69 +367,93 @@ impl MubApp {
                         ui.add_space(6.0);
 
                         if !self.detected_javas.is_empty() {
+                            let mut seen = std::collections::HashSet::new();
+                            let unique_javas: Vec<_> = self
+                                .detected_javas
+                                .iter()
+                                .filter(|j| {
+                                    let key = (
+                                        j.major,
+                                        j.vendor.to_ascii_lowercase(),
+                                        j.version.to_ascii_lowercase(),
+                                    );
+                                    seen.insert(key)
+                                })
+                                .collect();
                             ui.label(
                                 RichText::new(format!(
                                     "DETECTED RUNTIMES ({}) — CLICK TO APPLY AS DEFAULT",
-                                    self.detected_javas.len()
+                                    unique_javas.len()
                                 ))
                                 .monospace()
                                 .size(10.5)
                                 .color(palette.ink_muted),
                             );
                             let mut picked_java: Option<(String, u32, String)> = None;
-                            for j in &self.detected_javas {
-                                let j_path = j.path.to_string_lossy().into_owned();
-                                let is_cur = self.settings.default_java_path == j_path;
-                                theme::term_row(ui, palette, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let lbl_w = (ui.available_width() - 90.0).max(100.0);
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(lbl_w, 20.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "JAVA {} · {} {}",
-                                                            j.major, j.vendor, j.version
-                                                        ))
-                                                        .monospace()
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(palette.ink),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            },
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if theme::term_button(
-                                                    ui,
-                                                    palette,
-                                                    if is_cur { "ACTIVE" } else { "USE" },
-                                                    if is_cur {
-                                                        ButtonTone::Focus
-                                                    } else {
-                                                        ButtonTone::Secondary
+                            egui::ScrollArea::vertical()
+                                .id_salt("config_detected_javas")
+                                .max_height(152.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for j in unique_javas {
+                                        let j_path = j.path.to_string_lossy().into_owned();
+                                        let is_cur = self.settings.default_java_path == j_path;
+                                        theme::term_row(ui, palette, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let lbl_w =
+                                                    (ui.available_width() - 90.0).max(100.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(lbl_w, 20.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "JAVA {} · {} {}",
+                                                                    j.major, j.vendor, j.version
+                                                                ))
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(palette.ink),
+                                                            )
+                                                            .truncate(),
+                                                        );
                                                     },
-                                                )
-                                                .clicked()
-                                                {
-                                                    picked_java = Some((
-                                                        j_path.clone(),
-                                                        j.major,
-                                                        j.version.clone(),
-                                                    ));
-                                                }
-                                            },
-                                        );
-                                    });
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if theme::term_button(
+                                                            ui,
+                                                            palette,
+                                                            if is_cur { "ACTIVE" } else { "USE" },
+                                                            if is_cur {
+                                                                ButtonTone::Focus
+                                                            } else {
+                                                                ButtonTone::Secondary
+                                                            },
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            picked_java = Some((
+                                                                j_path.clone(),
+                                                                j.major,
+                                                                j.version.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(2.0);
+                                    }
                                 });
-                                ui.add_space(2.0);
-                            }
                             if let Some((path, major, ver)) = picked_java {
                                 self.settings.default_java_path = path;
                                 self.push_toast(
@@ -530,12 +556,11 @@ impl MubApp {
                 });
             });
 
-            ui.add_space(12.0);
-            self.render_mcp_config_card(ui, palette);
-
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             self.render_app_updates_card(ui, ctx, palette);
         });
+
+        self.render_restart_confirm_modal(ctx, palette);
     }
 
     fn render_mcp_config_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -665,11 +690,15 @@ impl MubApp {
                 if let Some(installed) = &self.app_update_installed
                     && theme::term_button(ui, palette, "RESTART NOW", ButtonTone::Focus).clicked()
                 {
-                    match spawn_updated_relaunch_at(&installed.relaunch_path) {
-                        Ok(()) => std::process::exit(0),
-                        Err(e) => {
-                            self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}"));
+                    if self.active_action_descriptions().is_empty() {
+                        match spawn_updated_relaunch_at(&installed.relaunch_path) {
+                            Ok(()) => std::process::exit(0),
+                            Err(e) => {
+                                self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}"));
+                            }
                         }
+                    } else {
+                        self.show_restart_confirm = true;
                     }
                 }
             });
@@ -708,5 +737,104 @@ impl MubApp {
                 }
             }
         });
+    }
+
+    fn render_restart_confirm_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        if !self.show_restart_confirm {
+            return;
+        }
+        let Some(installed) = self.app_update_installed.clone() else {
+            self.show_restart_confirm = false;
+            return;
+        };
+        let active = self.active_action_descriptions();
+        let mut close_modal = false;
+        let mut do_restart = false;
+
+        egui::Window::new("Confirm Restart")
+            .id(egui::Id::new("mub_restart_confirm_modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(egui::Stroke::new(1.5_f32, palette.warn))
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                theme::section_header(
+                    ui,
+                    palette,
+                    "ACTIVE ACTIONS MAY BE CANCELLED",
+                    palette.warn,
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Restarting now to apply v{} will interrupt or cancel the following running action(s):",
+                        installed.new_version
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.ink),
+                );
+                ui.add_space(8.0);
+                theme::term_raised(ui, palette, |ui| {
+                    ui.set_width(ui.available_width());
+                    if active.is_empty() {
+                        ui.label(
+                            RichText::new("No active actions remain.")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.ink_muted),
+                        );
+                    } else {
+                        for item in &active {
+                            ui.label(
+                                RichText::new(format!("• {item}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.warn),
+                            );
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Note: SFTP downloads keep partial .mub_part files and resume when restarted with the same target.",
+                    )
+                    .monospace()
+                    .size(10.5)
+                    .color(palette.ink_muted),
+                );
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::term_button(ui, palette, "RESTART ANYWAY", ButtonTone::Danger)
+                        .clicked()
+                    {
+                        do_restart = true;
+                    }
+                    if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary).clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal {
+            self.show_restart_confirm = false;
+        }
+        if do_restart {
+            self.show_restart_confirm = false;
+            match spawn_updated_relaunch_at(&installed.relaunch_path) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}"));
+                }
+            }
+        }
     }
 }

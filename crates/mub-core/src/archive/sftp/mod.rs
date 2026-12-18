@@ -7,7 +7,7 @@ pub use client::{
 };
 pub use download::{
     SftpArchiveMode, SftpProgressEvent, detect_archive_mode, download_and_archive_from_sftp,
-    download_remote_entries, suggest_next_snapshot_label,
+    download_remote_entries, format_sftp_eta, suggest_next_snapshot_label,
 };
 pub use store::{
     KnownHostEntry, SftpAuthKind, SftpKnownHostsStore, SftpServerConfig, SftpServerStore,

@@ -141,7 +141,8 @@ impl ReplaysViewState {
                             };
                             let resp = theme::term_box(ui, bg, border, Margin::same(8), |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.with_layout(
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 20.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let (lbl, fg, bbg) = status_badge_style(s.status, palette);
@@ -169,7 +170,8 @@ impl ReplaysViewState {
                                     },
                                 );
                                 ui.add_space(2.0);
-                                ui.with_layout(
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 16.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(

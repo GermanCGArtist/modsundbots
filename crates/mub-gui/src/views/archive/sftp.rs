@@ -959,13 +959,20 @@ impl ArchiveViewState {
                 };
                 self.job_progress = pct;
                 let mb_s = bytes_per_sec / (1024.0 * 1024.0);
+                let eta_part = mub_core::archive::sftp::format_sftp_eta(
+                    bytes_done,
+                    bytes_total,
+                    bytes_per_sec,
+                )
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
                 let cur = if current_file.is_empty() {
                     String::new()
                 } else {
                     format!(" · {current_file}")
                 };
                 let detail = format!(
-                    "{files_done}/{files_total} · {} / {} · {mb_s:.1} MB/s{cur}",
+                    "{files_done}/{files_total} · {} / {} · {mb_s:.1} MB/s{eta_part}{cur}",
                     format_bytes(bytes_done),
                     format_bytes(bytes_total)
                 );

@@ -274,6 +274,7 @@ pub struct MubApp {
     pub checking_app_update: bool,
     pub installing_app_update: bool,
     pub app_update_installed: Option<InstalledUpdateResult>,
+    pub show_restart_confirm: bool,
     pub detected_javas: Vec<JavaInstallation>,
     pub detecting_javas: bool,
 
@@ -518,6 +519,7 @@ impl MubApp {
             checking_app_update: false,
             installing_app_update: false,
             app_update_installed: None,
+            show_restart_confirm: false,
             detected_javas: Vec::new(),
             detecting_javas: true,
             tx,
@@ -614,6 +616,53 @@ impl MubApp {
             self.instance_detail.profile_id = profile_id.to_string();
         }
         self.active_view = ActiveView::InstanceDetail;
+    }
+
+    pub fn active_action_descriptions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.archive.job_running {
+            let label = self.archive.job_label.trim();
+            if label.is_empty() {
+                out.push("Archive / SFTP transfer job".to_string());
+            } else {
+                out.push(format!("{label}"));
+            }
+        }
+        if self.importing_pack {
+            out.push("Modpack import".to_string());
+        }
+        if self.fleet_updating {
+            out.push("Fleet mod update".to_string());
+        }
+        if self.checking_all_updates {
+            out.push("Profile update check".to_string());
+        }
+        if self.replays.splicing {
+            out.push("Replay splicing".to_string());
+        }
+        if self.replays.scanning {
+            out.push("Replay scan".to_string());
+        }
+        if let Some((_, msg)) = &self.task_progress
+            && out.is_empty()
+        {
+            out.push(msg.clone());
+        }
+        let active_mc = self
+            .statuses
+            .values()
+            .filter(|s| s.state.is_active())
+            .count();
+        if active_mc > 0 {
+            out.push(format!(
+                "{active_mc} running Minecraft / bot instance(s)"
+            ));
+        }
+        let rust_bots = self.manhattan_mgr.running_count();
+        if rust_bots > 0 {
+            out.push(format!("{rust_bots} running Manhattan bot(s)"));
+        }
+        out
     }
 
     pub fn has_active_background_work(&self) -> bool {
