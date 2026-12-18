@@ -7,8 +7,8 @@ use chrono::Utc;
 use russh::Disconnect;
 use russh::client::{self, AuthResult, DisconnectReason};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
-use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use russh_sftp::client::fs::{File, Metadata};
+use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::error::{MubError, Result};
@@ -503,10 +503,7 @@ impl SftpClient {
             .try_read()
             .map(|g| {
                 g.ssh_handle.as_ref().is_none_or(|h| h.is_closed())
-                    || g.disconnect_reason
-                        .lock()
-                        .ok()
-                        .is_some_and(|r| r.is_some())
+                    || g.disconnect_reason.lock().ok().is_some_and(|r| r.is_some())
             })
             .unwrap_or(false)
     }

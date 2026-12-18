@@ -30,12 +30,14 @@ A fast, low-overhead Minecraft launcher written in Rust for orchestrating player
 
 ## Workspace Architecture
 
-ModsUndBots is organized as four Rust crates in one workspace:
+ModsUndBots is organized as 12 Rust crates in one workspace:
 
 | Crate | Purpose |
 |---|---|
 | `crates/soho` | Chunk-aware Minecraft world deduplication engine (`zstd` / `chunk` / `whole` storage modes, snapshot index, restore, verify, repair). |
-| `crates/mub-core` | Core domain logic: accounts & MSA auth, profiles & settings, Mojang/loader installers, Modrinth/CurseForge/GitHub catalog & fleet updater, instance launcher/restarts, Bot Wall telemetry, diagnostics bundles, Flashback replay codec/splicer, and Soho/Restic world archives. |
+| `crates/claudius-*` | Top-down world map pipeline (7 crates: `core`, `world`, `assets`, `extract`, `render`, `store`, `view`) powering the local Claudius web maps. |
+| `crates/manhattan-engine` | Headless Rust bot engine and fleet manager for Manhattan protocol/world work. |
+| `crates/mub-core` | Core domain logic: accounts & MSA auth, profiles & settings, Mojang/loader installers, Modrinth/CurseForge/GitHub catalog & fleet updater, instance launcher/restarts, Bot Wall telemetry, diagnostics bundles, Flashback replay codec/splicer, and Soho/Restic/SFTP world archives. |
 | `crates/mub-cli` | The `mub` CLI binary and stdio JSON-RPC 2.0 MCP server (`mub mcp`). |
 | `crates/mub-gui` | The `modsundbots` `eframe`/`egui` desktop application, structured into `app/`, `widgets/`, and 9 focused `views/`. |
 

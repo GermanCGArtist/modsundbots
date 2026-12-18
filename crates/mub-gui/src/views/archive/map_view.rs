@@ -2302,10 +2302,8 @@ impl ArchiveViewState {
         );
 
         if is_loading {
-            let track_rect = Rect::from_min_max(
-                rect.min,
-                Pos2::new(rect.right(), rect.top() + 3.0),
-            );
+            let track_rect =
+                Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 3.0));
             painter.rect_filled(track_rect, CornerRadius::ZERO, palette.border);
             if total_tiles > 0 && ready_tiles > 0 && !debouncing {
                 let frac = (ready_tiles as f32 / total_tiles as f32).clamp(0.05, 1.0);
@@ -2343,7 +2341,10 @@ impl ArchiveViewState {
             let mut status_msg = if debouncing {
                 format!("{} SELECTING {cur_lbl}...", SPINNER[spin_idx])
             } else if self.map_view.dims_loading && total_tiles == 0 {
-                format!("{} LOADING {cur_lbl} DIMENSIONS · {elapsed:.1}s", SPINNER[spin_idx])
+                format!(
+                    "{} LOADING {cur_lbl} DIMENSIONS · {elapsed:.1}s",
+                    SPINNER[spin_idx]
+                )
             } else {
                 format!(
                     "{} LOADING {cur_lbl} · {ready_tiles}/{total_tiles} TILES · {elapsed:.1}s",
@@ -2380,9 +2381,13 @@ impl ArchiveViewState {
                 galley.size().x + btn_w + pad.x * 3.0,
                 galley.size().y.max(btn_galley.size().y) + pad.y * 2.0,
             );
-            let pill_rect =
-                Align2::CENTER_TOP.anchor_size(Pos2::new(rect.center().x, rect.top() + 10.0), total_size);
-            painter.rect_filled(pill_rect, CornerRadius::same(3), Color32::from_black_alpha(215));
+            let pill_rect = Align2::CENTER_TOP
+                .anchor_size(Pos2::new(rect.center().x, rect.top() + 10.0), total_size);
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                Color32::from_black_alpha(215),
+            );
             painter.rect_stroke(
                 pill_rect,
                 CornerRadius::same(3),

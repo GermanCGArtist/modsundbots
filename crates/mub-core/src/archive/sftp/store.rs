@@ -70,7 +70,10 @@ pub fn normalize_sftp_host_and_port(raw_host: &str, port: u16) -> (String, u16) 
         r
     } else if let Some(idx) = trimmed.find("://") {
         let scheme = &trimmed[..idx];
-        if scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+        if scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+        {
             had_scheme = true;
             &trimmed[idx + 3..]
         } else {

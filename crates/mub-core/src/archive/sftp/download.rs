@@ -205,11 +205,7 @@ fn is_retryable_mub_error(err: &MubError) -> bool {
     }
 }
 
-async fn sleep_with_cancel(
-    total: Duration,
-    pause: &AtomicBool,
-    cancel: &AtomicBool,
-) -> bool {
+async fn sleep_with_cancel(total: Duration, pause: &AtomicBool, cancel: &AtomicBool) -> bool {
     let step = Duration::from_millis(200);
     let mut elapsed = Duration::ZERO;
     while elapsed < total {
@@ -1175,18 +1171,24 @@ pub async fn download_and_archive_from_sftp(
                     )
                     .await;
 
-                    let (sub_processed, sub_raw, sub_packed, sub_cancelled, sub_err, finished_labels) =
-                        match fwd_task.await {
-                            Ok(res) => res,
-                            Err(e) => (
-                                0,
-                                0,
-                                0,
-                                false,
-                                Some(format!("Archive progress task panicked: {e}")),
-                                Vec::new(),
-                            ),
-                        };
+                    let (
+                        sub_processed,
+                        sub_raw,
+                        sub_packed,
+                        sub_cancelled,
+                        sub_err,
+                        finished_labels,
+                    ) = match fwd_task.await {
+                        Ok(res) => res,
+                        Err(e) => (
+                            0,
+                            0,
+                            0,
+                            false,
+                            Some(format!("Archive progress task panicked: {e}")),
+                            Vec::new(),
+                        ),
+                    };
 
                     let _ = remove_dir_all_with_retry_async(&item_dir).await;
 

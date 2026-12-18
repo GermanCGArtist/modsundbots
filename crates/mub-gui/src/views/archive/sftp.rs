@@ -350,20 +350,29 @@ impl SftpViewState {
                     .to_ascii_lowercase()
                     .cmp(&b.name.to_ascii_lowercase())
                     .then_with(|| a.name.cmp(&b.name)),
-                SftpSortCol::Kind => a
-                    .kind_badge
-                    .cmp(b.kind_badge)
-                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                SftpSortCol::Kind => a.kind_badge.cmp(b.kind_badge).then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
                 SftpSortCol::Size => a
                     .is_dir
                     .cmp(&b.is_dir)
                     .then_with(|| a.size.cmp(&b.size))
-                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    }),
                 SftpSortCol::Modified => a
                     .modified
                     .unwrap_or(0)
                     .cmp(&b.modified.unwrap_or(0))
-                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    }),
             };
             if asc { ord } else { ord.reverse() }
         });
@@ -499,7 +508,11 @@ fn normalize_remote_path(path: &str) -> String {
 
 fn next_ancestor_segment<'a>(parent: &str, target: &'a str) -> Option<&'a str> {
     if parent == "/" {
-        return target.trim_start_matches('/').split('/').next().filter(|s| !s.is_empty());
+        return target
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty());
     }
     let rest = target.strip_prefix(parent)?.strip_prefix('/')?;
     rest.split('/').next().filter(|s| !s.is_empty())
@@ -521,12 +534,14 @@ fn classify_entry(entry: &SftpEntry) -> (&'static str, KindTone) {
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("zip" | "tar" | "gz" | "zst" | "7z" | "rar" | "xz" | "bz2") => ("ZIP", KindTone::Archive),
+        Some("zip" | "tar" | "gz" | "zst" | "7z" | "rar" | "xz" | "bz2") => {
+            ("ZIP", KindTone::Archive)
+        }
         Some("jar") => ("JAR", KindTone::Archive),
         Some("mca" | "mcr" | "dat" | "nbt" | "schem" | "litematic") => ("WORLD", KindTone::World),
-        Some("json" | "json5" | "toml" | "yml" | "yaml" | "properties" | "cfg" | "conf" | "ini") => {
-            ("CFG", KindTone::Config)
-        }
+        Some(
+            "json" | "json5" | "toml" | "yml" | "yaml" | "properties" | "cfg" | "conf" | "ini",
+        ) => ("CFG", KindTone::Config),
         Some("log" | "txt" | "md") => ("LOG", KindTone::Log),
         _ => ("FILE", KindTone::Plain),
     }
@@ -609,7 +624,8 @@ impl ArchiveViewState {
         ));
 
         rt.spawn(async move {
-            match SftpClient::connect(&norm_host, norm_port, &server.username, creds, policy).await {
+            match SftpClient::connect(&norm_host, norm_port, &server.username, creds, policy).await
+            {
                 Ok(client) => {
                     let client = Arc::new(client);
                     let resolved_path = match client.canonicalize(&start_path).await {
@@ -1328,7 +1344,10 @@ impl ArchiveViewState {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("/").monospace().size(11.5).color(root_col),
+                                                    RichText::new("/")
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(root_col),
                                                 )
                                                 .frame(false),
                                             )
@@ -1529,7 +1548,10 @@ impl ArchiveViewState {
                                                                 p.rect_filled(
                                                                     Rect::from_min_size(
                                                                         rect.min,
-                                                                        Vec2::new(2.0, rect.height()),
+                                                                        Vec2::new(
+                                                                            2.0,
+                                                                            rect.height(),
+                                                                        ),
                                                                     ),
                                                                     CornerRadius::ZERO,
                                                                     palette.focus,
@@ -1542,8 +1564,8 @@ impl ArchiveViewState {
                                                                 );
                                                             }
 
-                                                            let indent =
-                                                                (node.depth as f32 * 13.0).min(110.0);
+                                                            let indent = (node.depth as f32 * 13.0)
+                                                                .min(110.0);
                                                             let chev_x = rect.left() + 4.0 + indent;
                                                             let chev = if node.loading {
                                                                 "…"
@@ -1568,11 +1590,7 @@ impl ArchiveViewState {
                                                                 Vec2::new(14.0, rect.height()),
                                                             );
                                                             paint_truncated_text(
-                                                                p,
-                                                                chev_rect,
-                                                                chev,
-                                                                11.0,
-                                                                chev_col,
+                                                                p, chev_rect, chev, 11.0, chev_col,
                                                                 false,
                                                             );
 
@@ -1597,12 +1615,8 @@ impl ArchiveViewState {
                                                                 node.name.as_str()
                                                             };
                                                             paint_truncated_text(
-                                                                p,
-                                                                name_rect,
-                                                                display,
-                                                                11.5,
-                                                                name_col,
-                                                                false,
+                                                                p, name_rect, display, 11.5,
+                                                                name_col, false,
                                                             );
                                                         }
 
@@ -1611,8 +1625,8 @@ impl ArchiveViewState {
                                                                 .interact_pointer_pos()
                                                                 .map(|p| p.x)
                                                                 .unwrap_or(rect.right());
-                                                            let indent =
-                                                                (node.depth as f32 * 13.0).min(110.0);
+                                                            let indent = (node.depth as f32 * 13.0)
+                                                                .min(110.0);
                                                             let chev_limit =
                                                                 rect.left() + 4.0 + indent + 18.0;
                                                             if click_x <= chev_limit {
@@ -1642,7 +1656,10 @@ impl ArchiveViewState {
                             ui.allocate_exact_size(Vec2::new(gap_w, body_h), Sense::hover());
                         let mid_x = sep_rect.center().x;
                         ui.painter().line_segment(
-                            [Pos2::new(mid_x, sep_rect.top()), Pos2::new(mid_x, sep_rect.bottom())],
+                            [
+                                Pos2::new(mid_x, sep_rect.top()),
+                                Pos2::new(mid_x, sep_rect.bottom()),
+                            ],
                             Stroke::new(1.0_f32, palette.border),
                         );
                     }
@@ -1702,35 +1719,36 @@ impl ArchiveViewState {
                             let x_mtime = x_size + size_w + col_gap;
                             let x_act = x_mtime + mtime_w + col_gap;
 
-                            let mut paint_hdr_btn = |x: f32,
-                                                     w: f32,
-                                                     label: String,
-                                                     col: Option<SftpSortCol>,
-                                                     right: bool| {
-                                let r = Rect::from_min_size(
-                                    Pos2::new(x, hdr_rect.top()),
-                                    Vec2::new(w, hdr_h),
-                                );
-                                let resp = ui.interact(
-                                    r,
-                                    ui.id().with(("sftp_hdr", label.as_str())),
-                                    Sense::click(),
-                                );
-                                let active = col.is_some_and(|c| c == self.sftp.sort_col);
-                                let fg = if active {
-                                    palette.focus
-                                } else if resp.hovered() && col.is_some() {
-                                    palette.ink
-                                } else {
-                                    palette.ink_muted
+                            let mut paint_hdr_btn =
+                                |x: f32,
+                                 w: f32,
+                                 label: String,
+                                 col: Option<SftpSortCol>,
+                                 right: bool| {
+                                    let r = Rect::from_min_size(
+                                        Pos2::new(x, hdr_rect.top()),
+                                        Vec2::new(w, hdr_h),
+                                    );
+                                    let resp = ui.interact(
+                                        r,
+                                        ui.id().with(("sftp_hdr", label.as_str())),
+                                        Sense::click(),
+                                    );
+                                    let active = col.is_some_and(|c| c == self.sftp.sort_col);
+                                    let fg = if active {
+                                        palette.focus
+                                    } else if resp.hovered() && col.is_some() {
+                                        palette.ink
+                                    } else {
+                                        palette.ink_muted
+                                    };
+                                    paint_truncated_text(ui.painter(), r, &label, 10.5, fg, right);
+                                    if resp.clicked()
+                                        && let Some(c) = col
+                                    {
+                                        click_sort = Some(c);
+                                    }
                                 };
-                                paint_truncated_text(ui.painter(), r, &label, 10.5, fg, right);
-                                if resp.clicked()
-                                    && let Some(c) = col
-                                {
-                                    click_sort = Some(c);
-                                }
-                            };
 
                             paint_hdr_btn(x_sel, sel_w, "SEL".into(), None, false);
                             paint_hdr_btn(
@@ -1915,12 +1933,7 @@ impl ArchiveViewState {
                                                     palette.ink_dim
                                                 };
                                                 paint_truncated_text(
-                                                    p,
-                                                    name_rect,
-                                                    &row.name,
-                                                    12.0,
-                                                    name_col,
-                                                    false,
+                                                    p, name_rect, &row.name, 12.0, name_col, false,
                                                 );
 
                                                 // Right-aligned size & modified
@@ -2001,8 +2014,7 @@ impl ArchiveViewState {
                                             if open_resp.as_ref().is_some_and(|r| r.clicked())
                                                 || (row.is_dir && resp.double_clicked())
                                             {
-                                                nav_target =
-                                                    Some((row.path.clone(), true, false));
+                                                nav_target = Some((row.path.clone(), true, false));
                                             } else if resp.clicked() {
                                                 if shift_down
                                                     && let Some(anchor) = self.sftp.last_clicked_row
@@ -2029,26 +2041,23 @@ impl ArchiveViewState {
                                             let row_path = row.path.clone();
                                             let row_is_dir = row.is_dir;
                                             resp.context_menu(|ui| {
-                                                if row_is_dir
-                                                    && ui.button("Open Folder").clicked()
+                                                if row_is_dir && ui.button("Open Folder").clicked()
                                                 {
                                                     nav_target =
                                                         Some((row_path.clone(), true, false));
                                                     ui.close_menu();
                                                 }
-                                                let targets: Vec<String> = if self
-                                                    .sftp
-                                                    .selected_paths
-                                                    .contains(&row_path)
-                                                {
-                                                    self.sftp
-                                                        .selected_paths
-                                                        .iter()
-                                                        .cloned()
-                                                        .collect()
-                                                } else {
-                                                    vec![row_path.clone()]
-                                                };
+                                                let targets: Vec<String> =
+                                                    if self.sftp.selected_paths.contains(&row_path)
+                                                    {
+                                                        self.sftp
+                                                            .selected_paths
+                                                            .iter()
+                                                            .cloned()
+                                                            .collect()
+                                                    } else {
+                                                        vec![row_path.clone()]
+                                                    };
                                                 if self.active_repo().is_some()
                                                     && !self.job_running
                                                     && ui
@@ -2121,12 +2130,7 @@ impl ArchiveViewState {
             if let Some(targets) = ctx_download_paths {
                 self.sftp.selected_paths = targets.into_iter().collect();
                 let default_dir = paths.root.display().to_string();
-                self.spawn_pick_folder(
-                    rt,
-                    ctx,
-                    FolderPickTarget::SftpDownloadDest,
-                    &default_dir,
-                );
+                self.spawn_pick_folder(rt, ctx, FolderPickTarget::SftpDownloadDest, &default_dir);
             }
 
             ui.add_space(6.0);
@@ -2254,12 +2258,7 @@ impl ArchiveViewState {
                             && (self.sftp.form_host.contains("://")
                                 || self.sftp.form_host.contains('@'))
                         {
-                            let cur_port = self
-                                .sftp
-                                .form_port
-                                .trim()
-                                .parse::<u16>()
-                                .unwrap_or(22);
+                            let cur_port = self.sftp.form_port.trim().parse::<u16>().unwrap_or(22);
                             let (nh, np) =
                                 normalize_sftp_host_and_port(&self.sftp.form_host, cur_port);
                             if !nh.is_empty() {

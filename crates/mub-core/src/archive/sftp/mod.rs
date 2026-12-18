@@ -411,12 +411,7 @@ mod tests {
             if self.conn_id == 2
                 && let Some(slot) = &self.second_conn_first_offset
             {
-                let _ = slot.compare_exchange(
-                    u64::MAX,
-                    offset,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                let _ = slot.compare_exchange(u64::MAX, offset, Ordering::SeqCst, Ordering::SeqCst);
             }
             if self.conn_id == 1
                 && let Some(limit) = self.fail_after_bytes
@@ -822,7 +817,9 @@ mod tests {
         let dest = dir.join("downloads");
         fs::create_dir_all(&remote_root).unwrap();
 
-        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
         fs::write(remote_root.join("big.zip"), &payload).unwrap();
 
         let host_key = russh::keys::PrivateKey::random(
@@ -901,7 +898,8 @@ mod tests {
         assert_eq!(fs::read(dest.join("big.zip")).unwrap(), payload);
         assert!(!dest.join("big.zip.mub_part").exists());
         assert!(
-            logs.iter().any(|l| l.contains("reconnecting") && l.contains("resuming from")),
+            logs.iter()
+                .any(|l| l.contains("reconnecting") && l.contains("resuming from")),
             "expected reconnect/resume log line, got {logs:?}"
         );
 

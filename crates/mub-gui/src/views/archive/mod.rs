@@ -1109,7 +1109,8 @@ impl ArchiveViewState {
                         format!("{}@{}:{}", client.username(), client.host(), client.port());
                     match entries {
                         Ok(list) => {
-                            self.sftp.on_connected(server_id, client, path.clone(), Some(list));
+                            self.sftp
+                                .on_connected(server_id, client, path.clone(), Some(list));
                             self.push_log(format!("SFTP connected to {host_desc} at {path}"));
                             actions.push(ArchiveAction::Toast(
                                 ToastTone::Mr,

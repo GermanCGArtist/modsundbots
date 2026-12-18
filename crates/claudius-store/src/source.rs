@@ -74,14 +74,8 @@ impl SharedStore {
 
     pub fn reload_dictionaries(&self) -> Result<()> {
         let (states, biomes) = self.query(Self::load_dicts)?;
-        *self
-            .states
-            .write()
-            .map_err(|e| anyhow::anyhow!("{e}"))? = states;
-        *self
-            .biomes
-            .write()
-            .map_err(|e| anyhow::anyhow!("{e}"))? = biomes;
+        *self.states.write().map_err(|e| anyhow::anyhow!("{e}"))? = states;
+        *self.biomes.write().map_err(|e| anyhow::anyhow!("{e}"))? = biomes;
         Ok(())
     }
 
@@ -407,7 +401,10 @@ impl StoreSource {
     pub(crate) fn chunk(&self, pos: ChunkPos, blobs: Blobs) -> Result<ChunkColumn> {
         let mut decoded = Vec::with_capacity(blobs.len());
         for (y, blob) in blobs {
-            decoded.push((y, codec::decode_section(&zstd::bulk::decompress(&blob, 1 << 16)?)?));
+            decoded.push((
+                y,
+                codec::decode_section(&zstd::bulk::decompress(&blob, 1 << 16)?)?,
+            ));
         }
 
         let try_map = || -> Result<Option<Vec<Section>>> {
