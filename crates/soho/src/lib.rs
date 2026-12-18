@@ -402,22 +402,22 @@ fn lock_repo(
 /// List snapshots and total disk usage in a Soho repository.
 pub fn list(root: &Path) -> Result<RepoStats> {
     let _lock = lock_repo(root, false, Duration::from_secs(5), None)?;
-    let mut st = open(root)?;
-    st.snaps.sort_by(|a, b| a.id.cmp(&b.id));
-    let total_bytes = usage(root)?;
-    let generation_count = st.paths.len();
-    let snapshots = st
-        .snaps
-        .into_iter()
-        .map(|s| {
+    let dirs = generations(root)?;
+    let generation_count = dirs.len();
+    let mut snapshots: Vec<SnapSummary> = dirs
+        .par_iter()
+        .map(|dir| {
+            let (s, _) = meta(dir)?;
             let total_bytes = s.files.iter().map(|e| e.size).sum();
-            SnapSummary {
+            Ok(SnapSummary {
                 id: s.id,
                 file_count: s.files.len(),
                 total_bytes,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
+    snapshots.sort_by(|a, b| a.id.cmp(&b.id));
+    let total_bytes = usage(root)?;
     Ok(RepoStats {
         snapshots,
         total_bytes,

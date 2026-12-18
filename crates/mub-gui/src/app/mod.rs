@@ -411,7 +411,8 @@ impl MubApp {
             ctx_rep.request_repaint();
         });
 
-        let archive = ArchiveViewState::new(&paths);
+        let mut archive = ArchiveViewState::new(&paths);
+        archive.warm_default_repo(&rt, &cc.egui_ctx, &paths);
         let wall = WallState::new(&cc.egui_ctx, paths.clone());
         let manhattan_mgr = ManhattanManager::new();
         let manhattan_view = ManhattanViewState::load(&paths);
@@ -443,6 +444,7 @@ impl MubApp {
                 Ok("wall") => ActiveView::Wall,
                 Ok("console") => ActiveView::Console,
                 Ok("replays") => ActiveView::Replays,
+                Ok("archives") => ActiveView::Archives,
                 Ok("manhattan") => ActiveView::Manhattan,
                 _ => ActiveView::Instances,
             },

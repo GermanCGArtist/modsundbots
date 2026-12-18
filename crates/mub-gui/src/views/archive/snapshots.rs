@@ -122,7 +122,7 @@ impl ArchiveViewState {
                     palette.ink,
                 );
                 ui.add_space(4.0);
-                if self.loading_snapshots {
+                if self.loading_snapshots && self.snapshots.is_empty() {
                     ui.label(
                         RichText::new("Loading snapshots from repository...")
                             .monospace()
@@ -137,6 +137,14 @@ impl ArchiveViewState {
                             .color(palette.ink_muted),
                     );
                 } else {
+                    if self.loading_snapshots {
+                        ui.label(
+                            RichText::new("Refreshing snapshots in background...")
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.focus),
+                        );
+                    }
                     let q = self.snap_search.trim().to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("snapshots_list_scroll")

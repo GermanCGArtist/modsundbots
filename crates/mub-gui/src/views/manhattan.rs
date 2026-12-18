@@ -297,6 +297,12 @@ impl MubApp {
 
         ui.add_space(6.0);
 
+        let snapshots: Vec<BotStatusSnapshot> = self.manhattan_mgr.snapshots();
+        let snap_by_id: std::collections::HashMap<&str, &BotStatusSnapshot> = snapshots
+            .iter()
+            .map(|s| (s.account_id.as_str(), s))
+            .collect();
+
         if self.accounts.accounts.is_empty() {
             theme::term_surface(ui, palette, |ui| {
                 ui.set_width(ui.available_width());
@@ -318,8 +324,7 @@ impl MubApp {
                 });
             });
         } else {
-            let snapshots: Vec<BotStatusSnapshot> = self.manhattan_mgr.snapshots();
-            let filtered: Vec<Account> = self
+            let filtered: Vec<&Account> = self
                 .accounts
                 .accounts
                 .iter()
@@ -329,7 +334,6 @@ impl MubApp {
                     ManhattanAccountFilter::Msa => a.is_msa(),
                     ManhattanAccountFilter::Offline => !a.is_msa(),
                 })
-                .cloned()
                 .collect();
 
             let list_h = (ui.available_height() * 0.56).max(170.0);
@@ -338,7 +342,7 @@ impl MubApp {
                 .max_height(list_h)
                 .show(ui, |ui| {
                     for acc in filtered {
-                        let snap = snapshots.iter().find(|s| s.account_id == acc.id);
+                        let snap = snap_by_id.get(acc.id.as_str()).copied();
                         let is_active = snap.is_some_and(|s| s.state.is_active());
                         let mut checked = self.manhattan_view.selected_accounts.contains(&acc.id);
 
@@ -508,12 +512,11 @@ impl MubApp {
         // Live Log Panel
         theme::term_surface(ui, palette, |ui| {
             ui.set_width(ui.available_width());
-            let snapshots = self.manhattan_mgr.snapshots();
             let focus_snap = self
                 .manhattan_view
                 .log_account_id
                 .as_deref()
-                .and_then(|id| snapshots.iter().find(|s| s.account_id == id));
+                .and_then(|id| snap_by_id.get(id).copied());
             ui.horizontal(|ui| {
                 let title = match focus_snap {
                     Some(s) => format!("ENGINE LOGS · {}", s.username),

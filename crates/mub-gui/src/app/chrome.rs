@@ -22,7 +22,12 @@ impl eframe::App for MubApp {
 
         // Adaptive idle wake-up for external store mtime sync without burning 100% idle CPU.
         if self.manhattan_mgr.running_count() > 0 {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            let interval = if matches!(self.active_view, ActiveView::Manhattan | ActiveView::Wall) {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(1000)
+            };
+            ctx.request_repaint_after(interval);
         } else if !self.has_active_background_work() {
             ctx.request_repaint_after(Duration::from_millis(2500));
         }

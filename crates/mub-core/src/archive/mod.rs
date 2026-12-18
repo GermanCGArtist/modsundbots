@@ -44,7 +44,7 @@ pub use staging::{clean_staging_dir, unwrap_single_dir};
 pub use store::{ArchiveEngine, ArchiveRepoConfig, ArchiveRepoStore};
 pub use tools::{check_tool_health, install_rclone_tool, install_restic_tool, resolve_tool_binary};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RepoSource {
     Local,
     GoogleDrive,
@@ -94,7 +94,7 @@ pub struct ArchiveQueueItem {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ArchiveSnapshot {
     pub id: String,
     pub short_id: String,

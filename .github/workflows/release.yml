@@ -31,13 +31,30 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked --workspace --target x86_64-pc-windows-msvc
 
-      - name: Package Windows archive
+      - name: Package Windows archive (with bundled restic & rclone)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, deps | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/modsundbots.exe dist/
           Copy-Item target/x86_64-pc-windows-msvc/release/mub.exe dist/
-          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
+
+          # Bundle restic
+          $resticRel = Invoke-RestMethod -Uri "https://api.github.com/repos/restic/restic/releases/latest" -Headers @{ "User-Agent" = "ModsUndBots-Release" }
+          $resticAsset = $resticRel.assets | Where-Object { $_.name -like "*windows_amd64.zip" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $resticAsset.browser_download_url -OutFile deps/restic.zip
+          Expand-Archive -Path deps/restic.zip -DestinationPath deps/restic -Force
+          $resticExe = Get-ChildItem -Path deps/restic -Filter "*.exe" -Recurse | Select-Object -First 1
+          Copy-Item $resticExe.FullName dist/restic.exe -Force
+
+          # Bundle rclone
+          $rcloneRel = Invoke-RestMethod -Uri "https://api.github.com/repos/rclone/rclone/releases/latest" -Headers @{ "User-Agent" = "ModsUndBots-Release" }
+          $rcloneAsset = $rcloneRel.assets | Where-Object { $_.name -like "*windows-amd64.zip" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $rcloneAsset.browser_download_url -OutFile deps/rclone.zip
+          Expand-Archive -Path deps/rclone.zip -DestinationPath deps/rclone -Force
+          $rcloneExe = Get-ChildItem -Path deps/rclone -Filter "rclone.exe" -Recurse | Select-Object -First 1
+          Copy-Item $rcloneExe.FullName dist/rclone.exe -Force
+
+          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe, dist/restic.exe, dist/rclone.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -110,7 +127,30 @@ jobs:
           </plist>
           PLIST
           codesign --force --deep --sign - dist/ModsUndBots.app
-          tar -czf modsundbots-macos-${{ matrix.arch }}.tar.gz -C dist ModsUndBots.app mub
+
+          # Bundle restic & rclone next to mub and inside ModsUndBots.app/Contents/MacOS
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            RESTIC_SUFFIX="darwin_arm64.bz2"
+            RCLONE_SUFFIX="osx-arm64.zip"
+          else
+            RESTIC_SUFFIX="darwin_amd64.bz2"
+            RCLONE_SUFFIX="osx-amd64.zip"
+          fi
+          mkdir -p deps
+          RESTIC_URL=$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest | jq -r ".assets[] | select(.name | endswith(\"${RESTIC_SUFFIX}\")) | .browser_download_url" | head -n1)
+          curl -fsSL "$RESTIC_URL" -o deps/restic.bz2
+          bunzip2 -f deps/restic.bz2
+          chmod +x deps/restic
+          cp deps/restic dist/restic
+
+          RCLONE_URL=$(curl -fsSL https://api.github.com/repos/rclone/rclone/releases/latest | jq -r ".assets[] | select(.name | endswith(\"${RCLONE_SUFFIX}\")) | .browser_download_url" | head -n1)
+          curl -fsSL "$RCLONE_URL" -o deps/rclone.zip
+          unzip -q -o deps/rclone.zip -d deps/rclone
+          RCLONE_BIN=$(find deps/rclone -name rclone -type f | head -n1)
+          chmod +x "$RCLONE_BIN"
+          cp "$RCLONE_BIN" dist/rclone
+
+          tar -czf modsundbots-macos-${{ matrix.arch }}.tar.gz -C dist ModsUndBots.app mub restic rclone
 
       - uses: actions/upload-artifact@v4
         with:
@@ -149,13 +189,27 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked --workspace --target x86_64-unknown-linux-gnu
 
-      - name: Package Linux archive
+      - name: Package Linux archive (with bundled restic & rclone)
         run: |
-          mkdir -p dist
+          mkdir -p dist deps
           cp target/x86_64-unknown-linux-gnu/release/modsundbots dist/
           cp target/x86_64-unknown-linux-gnu/release/mub dist/
           chmod +x dist/modsundbots dist/mub
-          tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub
+
+          RESTIC_URL=$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest | jq -r '.assets[] | select(.name | endswith("linux_amd64.bz2")) | .browser_download_url' | head -n1)
+          curl -fsSL "$RESTIC_URL" -o deps/restic.bz2
+          bunzip2 -f deps/restic.bz2
+          chmod +x deps/restic
+          cp deps/restic dist/restic
+
+          RCLONE_URL=$(curl -fsSL https://api.github.com/repos/rclone/rclone/releases/latest | jq -r '.assets[] | select(.name | endswith("linux-amd64.zip")) | .browser_download_url' | head -n1)
+          curl -fsSL "$RCLONE_URL" -o deps/rclone.zip
+          unzip -q -o deps/rclone.zip -d deps/rclone
+          RCLONE_BIN=$(find deps/rclone -name rclone -type f | head -n1)
+          chmod +x "$RCLONE_BIN"
+          cp "$RCLONE_BIN" dist/rclone
+
+          tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub restic rclone
 
       - uses: actions/upload-artifact@v4
         with:

@@ -22,10 +22,18 @@ pub fn resolve_tool_binary(name: &str, tools_dir: &Path) -> PathBuf {
     };
     let managed = tools_dir.join(&bin_name);
     if managed.is_file() {
-        managed
-    } else {
-        PathBuf::from(bin_name)
+        return managed;
     }
+    // Check sibling bundled binary next to the running executable (e.g. from release archive).
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let bundled = exe_dir.join(&bin_name);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    PathBuf::from(bin_name)
 }
 
 pub(crate) fn restic_command(tools_dir: &Path, repo_target: &str, password: &str) -> Command {

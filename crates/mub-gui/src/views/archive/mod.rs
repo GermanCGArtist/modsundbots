@@ -5,7 +5,7 @@ pub mod modals;
 pub mod sftp;
 pub mod snapshots;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +85,11 @@ enum ArchiveBgEvent {
         snapshots: Vec<ArchiveSnapshot>,
         local_bytes: Option<(u64, usize)>,
     },
+    LocalRepoBytesLoaded {
+        repo_id: String,
+        source: RepoSource,
+        local_bytes: (u64, usize),
+    },
     SnapshotsError {
         repo_id: String,
         error: String,
@@ -154,6 +159,31 @@ enum ArchiveBgEvent {
     OpError(String),
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct CachedRepoIndex {
+    snapshots: Vec<ArchiveSnapshot>,
+    local_bytes: Option<(u64, usize)>,
+}
+
+fn cache_key(repo_id: &str, source: RepoSource) -> String {
+    let s = match source {
+        RepoSource::Local => "local",
+        RepoSource::GoogleDrive => "gdrive",
+    };
+    format!("{repo_id}:{s}")
+}
+
+fn cache_file_path(paths: &AppPaths) -> PathBuf {
+    paths.root.join("archives-index-cache.json")
+}
+
+fn load_snapshot_cache(paths: &AppPaths) -> HashMap<String, CachedRepoIndex> {
+    std::fs::read_to_string(cache_file_path(paths))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 pub struct ArchiveViewState {
     pub store: ArchiveRepoStore,
     pub selected_repo_id: Option<String>,
@@ -169,6 +199,7 @@ pub struct ArchiveViewState {
     pub loading_snapshots: bool,
     pub local_repo_stats: Option<(u64, usize)>,
     loaded_repo_key: Option<(String, RepoSource)>,
+    snapshot_cache: HashMap<String, CachedRepoIndex>,
 
     // Import & Dedup queue
     pub manual_scan_path: String,
@@ -261,6 +292,23 @@ impl ArchiveViewState {
     pub fn new(paths: &AppPaths) -> Self {
         let store = ArchiveRepoStore::load(&paths.archives_file()).unwrap_or_default();
         let selected_repo_id = store.repos.first().map(|r| r.id.clone());
+        let snapshot_cache = load_snapshot_cache(paths);
+        let initial_source = store
+            .repos
+            .first()
+            .map(|r| {
+                if r.has_local() {
+                    RepoSource::Local
+                } else {
+                    RepoSource::GoogleDrive
+                }
+            })
+            .unwrap_or(RepoSource::Local);
+        let (initial_snapshots, initial_local_stats) = selected_repo_id
+            .as_deref()
+            .and_then(|id| snapshot_cache.get(&cache_key(id, initial_source)))
+            .map(|c| (c.snapshots.clone(), c.local_bytes))
+            .unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
 
         Self {
@@ -270,11 +318,12 @@ impl ArchiveViewState {
             tool_health: ToolHealth::default(),
             tool_health_requested: false,
             installing_tool: None,
-            snapshot_source: RepoSource::Local,
-            snapshots: Vec::new(),
+            snapshot_source: initial_source,
+            snapshots: initial_snapshots,
             loading_snapshots: false,
-            local_repo_stats: None,
+            local_repo_stats: initial_local_stats,
             loaded_repo_key: None,
+            snapshot_cache,
             manual_scan_path: String::new(),
             scanning: false,
             queue: Vec::new(),
@@ -526,6 +575,46 @@ impl ArchiveViewState {
         });
     }
 
+    pub fn warm_default_repo(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+    ) {
+        if !self.tool_health_requested {
+            self.tool_health_requested = true;
+            self.spawn_refresh_tool_health(rt, ctx, paths);
+        }
+        if let Some(repo) = self.active_repo().cloned() {
+            let source = if repo.has_local() {
+                RepoSource::Local
+            } else {
+                RepoSource::GoogleDrive
+            };
+            self.snapshot_source = source;
+            if !self.loading_snapshots {
+                self.spawn_refresh_snapshots(rt, ctx, paths, repo, source);
+            }
+        }
+    }
+
+    fn save_snapshot_cache(&self, paths: &AppPaths) {
+        let path = cache_file_path(paths);
+        if let Ok(json) = serde_json::to_string(&self.snapshot_cache) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(tmp, path);
+            }
+        }
+    }
+
+    fn apply_cached_index(&mut self, repo_id: &str, source: RepoSource) {
+        if let Some(entry) = self.snapshot_cache.get(&cache_key(repo_id, source)) {
+            self.snapshots = entry.snapshots.clone();
+            self.local_repo_stats = entry.local_bytes;
+        }
+    }
+
     fn spawn_refresh_snapshots(
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
@@ -534,27 +623,41 @@ impl ArchiveViewState {
         repo: ArchiveRepoConfig,
         source: RepoSource,
     ) {
+        self.apply_cached_index(&repo.id, source);
         self.loading_snapshots = true;
         self.loaded_repo_key = Some((repo.id.clone(), source));
         let tools_dir = paths.tools_dir();
         let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let ctx_list = ctx.clone();
+
+        // Measure local disk usage concurrently so it never delays snapshot listing.
+        if let Some(ref lp) = repo.local_repo_path {
+            let p = lp.clone();
+            let tx_sz = self.tx.clone();
+            let ctx_sz = ctx.clone();
+            let repo_id_sz = repo.id.clone();
+            rt.spawn(async move {
+                if let Ok(lb) =
+                    tokio::task::spawn_blocking(move || measure_local_repo_bytes(&p)).await
+                {
+                    let _ = tx_sz.send(ArchiveBgEvent::LocalRepoBytesLoaded {
+                        repo_id: repo_id_sz,
+                        source,
+                        local_bytes: lb,
+                    });
+                    ctx_sz.request_repaint();
+                }
+            });
+        }
+
         rt.spawn(async move {
-            let local_bytes = if let Some(ref lp) = repo.local_repo_path {
-                let p = lp.clone();
-                tokio::task::spawn_blocking(move || measure_local_repo_bytes(&p))
-                    .await
-                    .ok()
-            } else {
-                None
-            };
             match list_snapshots(&tools_dir, &repo, source).await {
                 Ok(snaps) => {
                     let _ = tx.send(ArchiveBgEvent::SnapshotsLoaded {
                         repo_id: repo.id,
                         source,
                         snapshots: snaps,
-                        local_bytes,
+                        local_bytes: None,
                     });
                 }
                 Err(e) => {
@@ -564,7 +667,7 @@ impl ArchiveViewState {
                     });
                 }
             }
-            ctx.request_repaint();
+            ctx_list.request_repaint();
         });
     }
 
@@ -675,6 +778,15 @@ impl ArchiveViewState {
                     snapshots,
                     local_bytes,
                 } => {
+                    let entry = self
+                        .snapshot_cache
+                        .entry(cache_key(&repo_id, source))
+                        .or_default();
+                    entry.snapshots = snapshots.clone();
+                    if let Some(lb) = local_bytes {
+                        entry.local_bytes = Some(lb);
+                    }
+                    self.save_snapshot_cache(paths);
                     if self.selected_repo_id.as_deref() == Some(&repo_id) {
                         self.loading_snapshots = false;
                         self.snapshots = snapshots;
@@ -683,6 +795,23 @@ impl ArchiveViewState {
                             self.local_repo_stats = Some(lb);
                         }
                         self.refresh_existing_flags_in_queue();
+                    }
+                }
+                ArchiveBgEvent::LocalRepoBytesLoaded {
+                    repo_id,
+                    source,
+                    local_bytes,
+                } => {
+                    let entry = self
+                        .snapshot_cache
+                        .entry(cache_key(&repo_id, source))
+                        .or_default();
+                    entry.local_bytes = Some(local_bytes);
+                    self.save_snapshot_cache(paths);
+                    if self.selected_repo_id.as_deref() == Some(&repo_id)
+                        && self.snapshot_source == source
+                    {
+                        self.local_repo_stats = Some(local_bytes);
                     }
                 }
                 ArchiveBgEvent::SnapshotsError { repo_id, error } => {
