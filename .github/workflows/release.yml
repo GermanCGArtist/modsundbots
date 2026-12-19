@@ -41,7 +41,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/modsundbots.exe dist/
           Copy-Item target/x86_64-pc-windows-msvc/release/mub.exe dist/
-          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
+          Copy-Item target/x86_64-pc-windows-msvc/release/manhattan-viewer.exe dist/
+          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe, dist/manhattan-viewer.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -55,7 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          $assets = @("dist/modsundbots-windows-x86_64.zip", "dist/modsundbots.exe", "dist/mub.exe")
+          $assets = @("dist/modsundbots-windows-x86_64.zip", "dist/modsundbots.exe", "dist/mub.exe", "dist/manhattan-viewer.exe")
           gh release view $env:TAG_NAME --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG_NAME $assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest --generate-notes --title "ModsUndBots $($env:TAG_NAME)"
@@ -104,7 +105,8 @@ jobs:
           cp crates/mub-gui/assets/AppIcon.icns dist/ModsUndBots.app/Contents/Resources/AppIcon.icns
           cp target/${{ matrix.target }}/release/modsundbots dist/ModsUndBots.app/Contents/MacOS/modsundbots
           cp target/${{ matrix.target }}/release/mub dist/mub
-          chmod +x dist/ModsUndBots.app/Contents/MacOS/modsundbots dist/mub
+          cp target/${{ matrix.target }}/release/manhattan-viewer dist/ModsUndBots.app/Contents/MacOS/
+          chmod +x dist/ModsUndBots.app/Contents/MacOS/manhattan-viewer dist/ModsUndBots.app/Contents/MacOS/modsundbots dist/mub
           printf 'APPL????' > dist/ModsUndBots.app/Contents/PkgInfo
           cat > dist/ModsUndBots.app/Contents/Info.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -199,8 +201,9 @@ jobs:
           mkdir -p dist
           cp target/x86_64-unknown-linux-gnu/release/modsundbots dist/
           cp target/x86_64-unknown-linux-gnu/release/mub dist/
-          chmod +x dist/modsundbots dist/mub
-          tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub
+          cp target/x86_64-unknown-linux-gnu/release/manhattan-viewer dist/
+          chmod +x dist/manhattan-viewer dist/modsundbots dist/mub
+          tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub manhattan-viewer
 
       - uses: actions/upload-artifact@v4
         with:

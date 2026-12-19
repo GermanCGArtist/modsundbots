@@ -9,6 +9,20 @@ use super::{ActiveView, AppCtx, MubApp};
 
 impl eframe::App for MubApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.viewers.poll(&self.manhattan_mgr) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        if let Some(message) = self.viewers.errors.last() {
+            let mut open = true;
+            egui::Window::new("Manhattan viewer")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(message);
+                });
+            if !open {
+                self.viewers.errors.pop();
+            }
+        }
         self.drain_events(ctx);
         self.sync_external_stores_if_changed(ctx);
         if (self.active_view == ActiveView::Replays || self.settings.replay_auto_splice)

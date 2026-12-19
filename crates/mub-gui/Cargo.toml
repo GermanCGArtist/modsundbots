@@ -9,6 +9,7 @@ name = "modsundbots"
 path = "src/main.rs"
 
 [dependencies]
+viewer-protocol = { path = "../viewer-protocol" }
 mub-core = { path = "../mub-core" }
 anyhow.workspace = true
 eframe.workspace = true

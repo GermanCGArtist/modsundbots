@@ -1,0 +1,16 @@
+[package]
+name="manhattan-viewer"
+edition.workspace=true
+version.workspace=true
+[dependencies]
+viewer-protocol={path="../viewer-protocol"}
+claudius-assets={path="../claudius-assets"}
+wgpu="24"
+winit="0.30"
+egui.workspace=true
+egui-wgpu="0.31"
+pollster="0.4"
+glam="0.29"
+bytemuck={version="1",features=["derive"]}
+anyhow.workspace=true
+rayon.workspace=true

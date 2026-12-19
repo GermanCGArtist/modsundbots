@@ -710,6 +710,18 @@ impl MubApp {
 
         ui.add_space(6.0);
 
+        ui.collapsing("Viewer settings · new windows", |ui| {
+            let s = &mut self.manhattan_view.settings;
+            settings_dirty |= ui
+                .add(egui::Slider::new(&mut s.view_radius, 1..=12).text("Chunk radius"))
+                .changed();
+            settings_dirty |= ui
+                .add(egui::Slider::new(&mut s.view_fps, 1..=144).text("Focused FPS"))
+                .changed();
+            settings_dirty |= ui
+                .add(egui::Slider::new(&mut s.view_background, 1..=60).text("Background FPS"))
+                .changed();
+        });
         let snapshots: Vec<BotStatusSnapshot> = self.manhattan_mgr.snapshots();
         let snap_by_id: std::collections::HashMap<&str, &BotStatusSnapshot> = snapshots
             .iter()
@@ -808,6 +820,14 @@ impl MubApp {
                                         .color(palette.ink),
                                 );
 
+                                if is_active && ui.button("Show instance").clicked(){
+                                    self.viewers.show(&acc.id,&acc.username,false,&self.manhattan_view.settings,&self.paths);
+                                }
+                                if let Some(enabled)=self.viewers.supports(&acc.username){
+                                    if ui.add_enabled(enabled,egui::Button::new(if is_active{"Show external"}else{"Show instance"})).on_disabled_hover_text("This worker needs an updated Manhattan viewer interface.").clicked(){
+                                        self.viewers.show(&acc.id,&acc.username,true,&self.manhattan_view.settings,&self.paths);
+                                    }
+                                }
                                 if let Some(s) = snap {
                                     let st_col = match s.state {
                                         BotRunState::Working => palette.mr,
@@ -1051,6 +1071,7 @@ impl MubApp {
             self.manhattan_view.save(&self.paths);
         }
         if stop_all_clicked {
+            self.viewers.stop_external();
             let n = self.manhattan_mgr.stop_all();
             let mut ext_stopped = false;
             if let Some(kill_tx) = self.manhattan_view.ext_kill_tx.take() {
@@ -1100,6 +1121,7 @@ impl MubApp {
                 let _ = prev.send(true);
             }
             let names: Vec<String> = accounts.iter().map(|a| a.username.clone()).collect();
+            let (viewer_cap, mut view_commands) = self.viewers.external(names.clone());
             let (kill_tx, mut kill_rx) = tokio::sync::watch::channel(false);
             self.manhattan_view.ext_kill_tx = Some(kill_tx);
             self.manhattan_view.ext_running = true;
@@ -1116,6 +1138,8 @@ impl MubApp {
                 cmd.arg("worker")
                     .arg(port.to_string())
                     .args(&names)
+                    .env("MUB_VIEW_CONTROL", "1")
+                    .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
                 #[cfg(windows)]
@@ -1130,12 +1154,24 @@ impl MubApp {
                         return;
                     }
                 };
+                let mut control = child.stdin.take().unwrap();
+                let control_task = tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    while let Some(line) = view_commands.recv().await {
+                        if control.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
                 if let Some(out) = child.stdout.take() {
                     let tx_o = tx.clone();
                     let ctx_o = ctx_ref.clone();
                     tokio::spawn(async move {
                         let mut lines = BufReader::new(out).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
+                            if line == viewer_protocol::CAP {
+                                viewer_cap.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             let _ = tx_o.send(ManhattanSourceEvent::ExtLog(line));
                             ctx_o.request_repaint();
                         }
@@ -1162,6 +1198,7 @@ impl MubApp {
                         "External Manhattan stopped.".to_string()
                     }
                 };
+                control_task.abort();
                 let _ = tx.send(ManhattanSourceEvent::ExtExited(msg));
                 ctx_ref.request_repaint();
             });

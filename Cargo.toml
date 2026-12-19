@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/viewer-protocol", "crates/manhattan-viewer",
     "crates/soho",
     "crates/claudius-core",
     "crates/claudius-world",
@@ -16,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.7"
+version = "0.10.8"
 edition = "2024"
 license = "MIT"
 

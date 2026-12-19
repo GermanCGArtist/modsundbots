@@ -13,6 +13,9 @@ use crate::fs_util::atomic_write_json;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ManhattanSettings {
+    pub view_radius: u8,
+    pub view_fps: u16,
+    pub view_background: u16,
     pub server_addr: String,
     pub mode: EngineMode,
     pub tags: String,
@@ -30,6 +33,9 @@ pub struct ManhattanSettings {
 impl Default for ManhattanSettings {
     fn default() -> Self {
         Self {
+            view_radius: 4,
+            view_fps: 30,
+            view_background: 10,
             server_addr: "127.0.0.1:25565".to_string(),
             mode: EngineMode::Worker,
             tags: "mub".to_string(),

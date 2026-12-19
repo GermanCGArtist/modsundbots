@@ -376,7 +376,10 @@ struct PendingBreak {
     retries: u8,
 }
 
+#[path = "spectator.rs"]
+mod spectator;
 struct WorkerState {
+    viewer: spectator::Spectator,
     name: String,
     server_label: String,
     mode: EngineMode,
@@ -422,10 +425,11 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn new(cfg: &BotRunConfig, events: mpsc::UnboundedSender<BotEvent>) -> Self {
+    fn new(viewer_id: &str, cfg: &BotRunConfig, events: mpsc::UnboundedSender<BotEvent>) -> Self {
         let now = Instant::now();
         let server_label = format!("{}:{}", cfg.host, cfg.port);
         Self {
+            viewer: spectator::Spectator::new(viewer_id),
             name: cfg.identity.username().to_owned(),
             server_label: server_label.clone(),
             mode: cfg.mode,
@@ -912,6 +916,7 @@ impl WorkerState {
     }
 
     async fn on_tick(&mut self, tx_wire: &mut WireWriter) -> Result<()> {
+        self.view_tick();
         if !self.loaded {
             return Ok(());
         }
@@ -1457,6 +1462,16 @@ impl WireWriter {
 
 pub async fn run_bot(
     cfg: BotRunConfig,
+    cancel: watch::Receiver<bool>,
+    events: mpsc::UnboundedSender<BotEvent>,
+) -> Result<()> {
+    let name = cfg.identity.username().to_owned();
+    run_bot_for(&name, cfg, cancel, events).await
+}
+
+pub(crate) async fn run_bot_for(
+    viewer_id: &str,
+    cfg: BotRunConfig,
     mut cancel: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<BotEvent>,
 ) -> Result<()> {
@@ -1490,7 +1505,7 @@ pub async fn run_bot(
         }
     });
 
-    let mut state = WorkerState::new(&cfg, events.clone());
+    let mut state = WorkerState::new(viewer_id, &cfg, events.clone());
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

@@ -246,6 +246,7 @@ pub struct MubApp {
     pub replays: ReplaysViewState,
     pub archive: ArchiveViewState,
     pub manhattan_mgr: ManhattanManager,
+    pub viewers: mub_core::viewer::Viewers,
     pub manhattan_view: ManhattanViewState,
 
     // Accounts state
@@ -499,6 +500,7 @@ impl MubApp {
             replays: ReplaysViewState::new(),
             archive,
             manhattan_mgr,
+            viewers: Default::default(),
             manhattan_view,
             new_offline_name: String::new(),
             new_offline_role: AccountRole::Bot,

@@ -1,6 +1,6 @@
 //! Thread-safe manager tracking live Manhattan Rust bot workers for GUI and CLI.
 
-use crate::worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode, run_bot};
+use crate::worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode, run_bot_for};
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -222,7 +222,7 @@ impl ManhattanManager {
         let id_for_task = account_id;
         let ev_tx_err = ev_tx.clone();
         rt.spawn(async move {
-            let res = run_bot(cfg, cancel_rx, ev_tx).await;
+            let res = run_bot_for(&id_for_task, cfg, cancel_rx, ev_tx).await;
             let mut guard = state_map.lock().unwrap();
             if let Some(entry) = guard.get_mut(&id_for_task) {
                 entry.cancel_tx = None;

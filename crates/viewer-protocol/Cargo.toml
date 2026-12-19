@@ -1,0 +1,8 @@
+[package]
+name="viewer-protocol"
+edition="2021"
+version="0.1.0"
+[dependencies]
+serde={version="1",features=["derive"]}
+postcard={version="1",default-features=false,features=["alloc"]}
+uuid={version="1",features=["v4"]}

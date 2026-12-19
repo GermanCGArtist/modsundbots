@@ -318,6 +318,16 @@ fn install_extracted_binaries(
     for (bin_name, bin_bytes) in extracted {
         let entry_role = classify_binary_role(&bin_name);
         let canonical_path = exe_dir.join(&bin_name);
+        if matches!(
+            bin_name.as_str(),
+            "manhattan-viewer" | "manhattan-viewer.exe"
+        ) {
+            if running_role == BinaryRole::Gui || canonical_path.exists() {
+                replace_binary_atomically(&canonical_path, &bin_bytes)?;
+                updated_binaries.push(canonical_path);
+            }
+            continue;
+        }
         if entry_role == running_role {
             replace_binary_atomically(current_exe, &bin_bytes)?;
             updated_binaries.push(current_exe.to_path_buf());
@@ -346,7 +356,15 @@ fn install_extracted_binaries(
 }
 
 fn is_expected_binary(name: &str) -> bool {
-    matches!(name, "modsundbots" | "modsundbots.exe" | "mub" | "mub.exe")
+    matches!(
+        name,
+        "modsundbots"
+            | "modsundbots.exe"
+            | "mub"
+            | "mub.exe"
+            | "manhattan-viewer"
+            | "manhattan-viewer.exe"
+    )
 }
 
 fn extract_binaries_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {

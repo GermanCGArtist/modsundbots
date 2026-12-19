@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+viewer-protocol = { path = "../viewer-protocol" }
 manhattan-engine = { path = "../manhattan-engine" }
 soho = { path = "../soho" }
 claudius-assets = { path = "../claudius-assets" }

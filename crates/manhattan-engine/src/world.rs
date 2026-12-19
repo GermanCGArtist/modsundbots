@@ -76,6 +76,7 @@ impl ChunkColumn {
 
 #[derive(Default, Debug)]
 pub struct World {
+    pub view_dirty: Option<std::collections::HashSet<(i32, i32, i32)>>,
     pub chunks: crate::fasthash::FxHashMap<(i32, i32), ChunkColumn>,
 }
 
@@ -107,6 +108,9 @@ impl World {
         let Some(col) = self.chunks.get_mut(&(cx, cz)) else {
             return false;
         };
+        if let Some(q) = &mut self.view_dirty {
+            q.insert((cx, y >> 4, cz));
+        }
         col.set(lx, y, lz, state)
     }
 
@@ -223,6 +227,11 @@ impl World {
 
     pub fn apply_chunk_packet(&mut self, data: &[u8]) -> Result<(i32, i32)> {
         let (cx, cz, col) = decode_chunk_packet(data)?;
+        if let Some(q) = &mut self.view_dirty {
+            for i in 0..col.sections.len() {
+                q.insert((cx, (col.min_y >> 4) + i as i32, cz));
+            }
+        }
         self.chunks.insert((cx, cz), col);
         Ok((cx, cz))
     }
