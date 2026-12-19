@@ -1,30 +1,50 @@
 //! 20 Hz physics stepper, collision guard, and 3D A* pathfinder.
 
+use crate::fasthash::FxHashMap;
 use crate::protocol::Pose;
 use crate::world::World;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 
-const PLAYER_HALF_W: f64 = 0.28;
+/// Half the player box width (0.6), less a hair so a box exactly touching a block face does not collide. A
+/// narrower box lets the bot step where the server finds it inside a block and snaps it back.
+const PLAYER_HALF_W: f64 = 0.3 - 1e-6;
 const PLAYER_H: f64 = 1.78;
 const WALK_SPEED: f64 = 0.21;
+/// Sprinting on the ground: vanilla's 1.3 times walking (0.2806 blocks a tick).
+const SPRINT_SPEED: f64 = 0.27;
+const WATER_SPEED: f64 = 0.11;
 const JUMP_VY: f64 = 0.42;
 
+#[inline]
+pub fn is_open_for_body(world: &World, x: i32, y: i32, z: i32) -> bool {
+    world
+        .info(x, y, z)
+        .is_some_and(|b| !b.is_solid() && !b.is_lava())
+}
+
 pub fn is_standable(world: &World, x: i32, y: i32, z: i32) -> bool {
-    world.is_solid(x, y - 1, z) && world.is_air(x, y, z) && world.is_air(x, y + 1, z)
+    is_open_for_body(world, x, y, z)
+        && is_open_for_body(world, x, y + 1, z)
+        && (world.is_solid(x, y - 1, z) || world.is_water(x, y, z) || world.is_water(x, y - 1, z))
+}
+
+#[allow(dead_code)]
+pub fn is_standable_dry(world: &World, x: i32, y: i32, z: i32) -> bool {
+    world.is_solid(x, y - 1, z) && world.is_passable(x, y, z) && world.is_passable(x, y + 1, z)
 }
 
 pub fn aabb_clear(world: &World, x: f64, y: f64, z: f64) -> bool {
     let min_x = (x - PLAYER_HALF_W).floor() as i32;
     let max_x = (x + PLAYER_HALF_W).floor() as i32;
-    let min_y = (y + 0.01).floor() as i32;
+    let min_y = (y + 0.0005).floor() as i32;
     let max_y = (y + PLAYER_H).floor() as i32;
     let min_z = (z - PLAYER_HALF_W).floor() as i32;
     let max_z = (z + PLAYER_HALF_W).floor() as i32;
     for by in min_y..=max_y {
         for bz in min_z..=max_z {
             for bx in min_x..=max_x {
-                if !world.is_air(bx, by, bz) {
+                if !is_open_for_body(world, bx, by, bz) {
                     return false;
                 }
             }
@@ -77,16 +97,18 @@ where
     G: Fn(i32, i32, i32) -> bool,
     H: Fn(i32, i32, i32) -> i32,
 {
+    let _t = crate::prof::PATH.time();
     if goal_fn(start.0, start.1, start.2) {
         return Some(Vec::new());
     }
 
     let mut open = BinaryHeap::new();
-    let mut g_score: HashMap<(i32, i32, i32), i32> = HashMap::new();
-    let mut came_from: HashMap<(i32, i32, i32), (i32, i32, i32)> = HashMap::new();
+    // per cell: the best cost so far and the cell it came from (one map, one hash per node)
+    let mut nodes: FxHashMap<(i32, i32, i32), (i32, (i32, i32, i32))> =
+        FxHashMap::with_capacity_and_hasher(4096, Default::default());
 
     let start_h = heuristic(start.0, start.1, start.2);
-    g_score.insert(start, 0);
+    nodes.insert(start, (0, start));
     open.push(Node {
         f: start_h,
         g: 0,
@@ -98,11 +120,11 @@ where
     let mut expanded = 0usize;
 
     while let Some(Node { g, pos: cur, .. }) = open.pop() {
-        if g > *g_score.get(&cur).unwrap_or(&i32::MAX) {
+        if g > nodes.get(&cur).map_or(i32::MAX, |n| n.0) {
             continue;
         }
         if goal_fn(cur.0, cur.1, cur.2) {
-            return Some(reconstruct(&came_from, cur, start));
+            return Some(reconstruct(&nodes, cur, start));
         }
         expanded += 1;
         if expanded >= max_nodes {
@@ -116,69 +138,126 @@ where
             best_partial = cur;
         }
 
+        // Cardinal steps: same Y, step up +1, drop -1..-3 (or deeper into water)
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let nx = x + dx;
             let nz = z + dz;
+            // swimming is about half walking speed (0.11 vs 0.21 blocks a tick): a water step costs twice a dry
+            // one, not more, or a long search spends its whole budget on land before it tries a river
+            let step_water_cost = if world.is_water(nx, y, nz) || world.is_water(nx, y - 1, nz) {
+                10
+            } else {
+                0
+            };
+            // Same Y
             if is_standable(world, nx, y, nz) {
                 push_neighbor(
                     cur,
                     (nx, y, nz),
-                    g + 10,
+                    g + 10 + step_water_cost,
                     &heuristic,
-                    &mut g_score,
-                    &mut came_from,
+                    &mut nodes,
                     &mut open,
                 );
             }
-            if world.is_air(x, y + 2, z) && is_standable(world, nx, y + 1, nz) {
+            // Step up +1
+            if is_open_for_body(world, x, y + 2, z) && is_standable(world, nx, y + 1, nz) {
+                let up_water = if world.is_water(nx, y + 1, nz) { 10 } else { 0 };
                 push_neighbor(
                     cur,
                     (nx, y + 1, nz),
-                    g + 18,
+                    g + 18 + up_water,
                     &heuristic,
-                    &mut g_score,
-                    &mut came_from,
+                    &mut nodes,
                     &mut open,
                 );
             }
-            if world.is_air(nx, y, nz) && world.is_air(nx, y + 1, nz) {
-                for drop in 1..=3 {
+            // Drop down 1..=3 onto solid ground, or up to 35 into water!
+            if is_open_for_body(world, nx, y, nz) && is_open_for_body(world, nx, y + 1, nz) {
+                for drop in 1..=35 {
                     let ny = y - drop;
-                    if is_standable(world, nx, ny, nz) {
+                    let Some(info) = world.info(nx, ny, nz) else {
+                        break;
+                    };
+                    if info.is_lava() || world.is_lava(nx, ny - 1, nz) {
+                        break;
+                    }
+                    if info.is_water() {
+                        if is_standable(world, nx, ny, nz) {
+                            push_neighbor(
+                                cur,
+                                (nx, ny, nz),
+                                g + 25 + drop * 2,
+                                &heuristic,
+                                &mut nodes,
+                                &mut open,
+                            );
+                        }
+                        break;
+                    }
+                    if drop <= 3 && is_standable(world, nx, ny, nz) {
                         push_neighbor(
                             cur,
                             (nx, ny, nz),
                             g + 12 + drop * 2,
                             &heuristic,
-                            &mut g_score,
-                            &mut came_from,
+                            &mut nodes,
                             &mut open,
                         );
                         break;
                     }
-                    if !world.is_air(nx, ny, nz) {
+                    if !info.is_passable() {
                         break;
                     }
                 }
             }
         }
 
+        // Swim straight up or down inside water columns
+        if world.is_water(x, y, z) {
+            if is_standable(world, x, y + 1, z) {
+                push_neighbor(
+                    cur,
+                    (x, y + 1, z),
+                    g + 20,
+                    &heuristic,
+                    &mut nodes,
+                    &mut open,
+                );
+            }
+            if world.is_water(x, y - 1, z) && is_standable(world, x, y - 1, z) {
+                push_neighbor(
+                    cur,
+                    (x, y - 1, z),
+                    g + 22,
+                    &heuristic,
+                    &mut nodes,
+                    &mut open,
+                );
+            }
+        }
+
+        // Diagonal steps on same Y (both adjacent cardinal columns clear and dry)
         for (dx, dz) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
             let nx = x + dx;
             let nz = z + dz;
             if is_standable(world, nx, y, nz)
-                && world.is_air(x + dx, y, z)
-                && world.is_air(x + dx, y + 1, z)
-                && world.is_air(x, y, z + dz)
-                && world.is_air(x, y + 1, z + dz)
+                && is_open_for_body(world, x + dx, y, z)
+                && is_open_for_body(world, x + dx, y + 1, z)
+                && is_open_for_body(world, x, y, z + dz)
+                && is_open_for_body(world, x, y + 1, z + dz)
             {
+                let d_water = if world.is_water(nx, y, nz) || world.is_water(nx, y - 1, nz) {
+                    14
+                } else {
+                    0
+                };
                 push_neighbor(
                     cur,
                     (nx, y, nz),
-                    g + 14,
+                    g + 14 + d_water,
                     &heuristic,
-                    &mut g_score,
-                    &mut came_from,
+                    &mut nodes,
                     &mut open,
                 );
             }
@@ -186,7 +265,7 @@ where
     }
 
     if best_partial != start {
-        Some(reconstruct(&came_from, best_partial, start))
+        Some(reconstruct(&nodes, best_partial, start))
     } else {
         None
     }
@@ -197,13 +276,12 @@ fn push_neighbor<H: Fn(i32, i32, i32) -> i32>(
     next: (i32, i32, i32),
     cand_g: i32,
     heuristic: &H,
-    g_score: &mut HashMap<(i32, i32, i32), i32>,
-    came_from: &mut HashMap<(i32, i32, i32), (i32, i32, i32)>,
+    nodes: &mut FxHashMap<(i32, i32, i32), (i32, (i32, i32, i32))>,
     open: &mut BinaryHeap<Node>,
 ) {
-    if cand_g < *g_score.get(&next).unwrap_or(&i32::MAX) {
-        g_score.insert(next, cand_g);
-        came_from.insert(next, cur);
+    let slot = nodes.entry(next).or_insert((i32::MAX, cur));
+    if cand_g < slot.0 {
+        *slot = (cand_g, cur);
         let f = cand_g + heuristic(next.0, next.1, next.2);
         open.push(Node {
             f,
@@ -214,15 +292,15 @@ fn push_neighbor<H: Fn(i32, i32, i32) -> i32>(
 }
 
 fn reconstruct(
-    came_from: &HashMap<(i32, i32, i32), (i32, i32, i32)>,
+    nodes: &FxHashMap<(i32, i32, i32), (i32, (i32, i32, i32))>,
     mut cur: (i32, i32, i32),
     start: (i32, i32, i32),
 ) -> Vec<(i32, i32, i32)> {
     let mut path = Vec::new();
     while cur != start {
         path.push(cur);
-        match came_from.get(&cur) {
-            Some(&prev) => cur = prev,
+        match nodes.get(&cur).map(|n| n.1) {
+            Some(prev) => cur = prev,
             None => break,
         }
     }
@@ -235,7 +313,15 @@ pub struct Stepper {
     pub waypoints: VecDeque<(i32, i32, i32)>,
     pub vy: f64,
     pub on_ground: bool,
+    pub in_water: bool,
+    pub swim_up: bool,
     pub stuck_ticks: u32,
+    /// The waypoint reached last: the cell the player stands in while it heads for the next one.
+    pub last_wp: Option<(i32, i32, i32)>,
+    /// Ticks spent on the current waypoint.
+    pub wp_ticks: u32,
+    /// Sprinting (the worker told the server so): walks at SPRINT_SPEED.
+    pub sprint: bool,
 }
 
 impl Stepper {
@@ -243,21 +329,33 @@ impl Stepper {
         self.waypoints.clear();
         self.vy = 0.0;
         self.on_ground = true;
+        self.in_water = false;
+        self.swim_up = false;
         self.stuck_ticks = 0;
     }
 
     pub fn clear_path(&mut self) {
         self.waypoints.clear();
         self.stuck_ticks = 0;
+        self.wp_ticks = 0;
     }
 
     pub fn set_path(&mut self, path: Vec<(i32, i32, i32)>) {
         self.waypoints = path.into_iter().collect();
         self.stuck_ticks = 0;
+        self.wp_ticks = 0;
+        self.last_wp = None;
     }
 
     pub fn has_path(&self) -> bool {
         !self.waypoints.is_empty()
+    }
+
+    pub fn trigger_jump(&mut self) {
+        if self.on_ground {
+            self.vy = JUMP_VY;
+            self.on_ground = false;
+        }
     }
 
     /// Steps physics & movement by one 50 ms tick. Returns `(on_ground, horizontal_collision)`.
@@ -266,12 +364,18 @@ impl Stepper {
         let by = pose.xyz[1].floor() as i32;
         let bz = pose.xyz[2].floor() as i32;
 
+        // Do not simulate falling if the column below is not loaded yet.
         if world.get_block(bx, by - 1, bz).is_none() {
             self.vy = 0.0;
             self.on_ground = true;
+            self.in_water = false;
             return (true, false);
         }
 
+        self.in_water = world.is_water(bx, by, bz)
+            || world.is_water(bx, (pose.xyz[1] + 0.4).floor() as i32, bz);
+
+        // Check ground support under the player's horizontal AABB footprint.
         let grounded_now =
             self.vy <= 0.0 && has_floor_support(world, pose.xyz[0], pose.xyz[1], pose.xyz[2]);
         if grounded_now {
@@ -289,43 +393,121 @@ impl Stepper {
         let prev_xz = (pose.xyz[0], pose.xyz[2]);
 
         if let Some(&(wx, wy, wz)) = self.waypoints.front() {
-            let tx = f64::from(wx) + 0.5;
-            let tz = f64::from(wz) + 0.5;
+            let mut tx = f64::from(wx) + 0.5;
+            let mut tz = f64::from(wz) + 0.5;
+            let need_jump = wy > pose.xyz[1].floor() as i32;
+            // Before a step up, stand in the middle of the cell the path left from: off-centre, the jump's
+            // box clips a block over the neighbouring column and the player bounces in place.
+            let mut centering = false;
+            if need_jump && self.on_ground && !self.in_water {
+                if let Some((lx, ly, lz)) = self.last_wp {
+                    let (cx, cz) = (f64::from(lx) + 0.5, f64::from(lz) + 0.5);
+                    if ly == pose.xyz[1].floor() as i32
+                        && ((cx - pose.xyz[0]).powi(2) + (cz - pose.xyz[2]).powi(2)).sqrt() > 0.2
+                    {
+                        tx = cx;
+                        tz = cz;
+                        centering = true;
+                    }
+                }
+            }
             let dx = tx - pose.xyz[0];
             let dz = tz - pose.xyz[2];
             let dist = (dx * dx + dz * dz).sqrt();
             let (yaw, _) = look_at(pose.xyz[0], pose.xyz[1], pose.xyz[2], tx, pose.xyz[1], tz);
             pose.angles[0] = yaw;
 
-            let need_jump = wy > pose.xyz[1].floor() as i32;
-            if need_jump && self.on_ground && dist <= 1.25 {
+            if need_jump && !centering && self.on_ground && dist <= 1.25 {
                 self.vy = JUMP_VY;
                 self.on_ground = false;
             }
 
             if dist > 1e-4 {
-                let step = dist.min(WALK_SPEED);
+                let speed = if self.in_water {
+                    WATER_SPEED
+                } else if self.sprint {
+                    SPRINT_SPEED
+                } else {
+                    WALK_SPEED
+                };
+                let step = dist.min(speed);
                 let nx = pose.xyz[0] + dx / dist * step;
                 let nz = pose.xyz[2] + dz / dist * step;
-                if aabb_clear(world, nx, pose.xyz[1], nz) {
-                    pose.xyz[0] = nx;
-                    pose.xyz[2] = nz;
-                } else if aabb_clear(world, nx, pose.xyz[1], pose.xyz[2]) {
-                    pose.xyz[0] = nx;
-                    h_coll = true;
-                } else if aabb_clear(world, pose.xyz[0], pose.xyz[1], nz) {
-                    pose.xyz[2] = nz;
-                    h_coll = true;
+                // one axis at a time, the longer first, as the server collides the move it is sent: checking
+                // only the end box let a diagonal step pass a block corner the server's first axis hits, and
+                // the server answered every tick with 'moved wrongly' (seen sprinting along a pit wall)
+                let y = pose.xyz[1];
+                let x_first = (nx - pose.xyz[0]).abs() >= (nz - pose.xyz[2]).abs();
+                let (mut cx, mut cz) = (pose.xyz[0], pose.xyz[2]);
+                for axis_x in if x_first {
+                    [true, false]
                 } else {
-                    h_coll = true;
+                    [false, true]
+                } {
+                    if axis_x {
+                        if aabb_clear(world, nx, y, cz) {
+                            cx = nx;
+                        } else {
+                            h_coll = true;
+                        }
+                    } else if aabb_clear(world, cx, y, nz) {
+                        cz = nz;
+                    } else {
+                        h_coll = true;
+                    }
                 }
+                pose.xyz[0] = cx;
+                pose.xyz[2] = cz;
             }
         }
 
-        if !self.on_ground {
+        if self.in_water {
+            let has_waypoint = !self.waypoints.is_empty();
+            let target_y = self
+                .waypoints
+                .front()
+                .map(|w| f64::from(w.1))
+                .unwrap_or_else(|| f64::from(by));
+            let want_up = self.swim_up
+                || if has_waypoint {
+                    target_y >= pose.xyz[1] - 0.15
+                } else {
+                    world.is_water(bx, (pose.xyz[1] + 1.62).floor() as i32, bz)
+                        || !world.is_solid(bx, by - 1, bz)
+                };
+            if want_up {
+                self.on_ground = false;
+                self.vy = if h_coll || target_y > pose.xyz[1] + 0.3 {
+                    0.22
+                } else if self.swim_up {
+                    0.16
+                } else {
+                    0.06
+                };
+            } else {
+                self.vy = (self.vy - 0.02).max(-0.12);
+            }
+            let next_y = pose.xyz[1] + self.vy;
+            if aabb_clear(world, pose.xyz[0], next_y, pose.xyz[2]) {
+                pose.xyz[1] = next_y;
+            } else if self.vy < 0.0
+                // land on the top of the block the box would enter: next_y.ceil(). floor() put a bot sinking
+                // from -60.0 to -60.02 at -61, inside the block, and the server set it back every tick (a
+                // dig there restarted each time: clear_wet timed out)
+                && pose.xyz[1] >= next_y.ceil() - 0.01
+                && has_floor_support(world, pose.xyz[0], next_y.ceil(), pose.xyz[2])
+            {
+                pose.xyz[1] = next_y.ceil();
+                self.vy = 0.0;
+                self.on_ground = true;
+            } else {
+                self.vy = 0.0;
+            }
+        } else if !self.on_ground {
             let next_y = pose.xyz[1] + self.vy;
             if self.vy <= 0.0 {
-                let test_floor = next_y.floor();
+                // the top of the block the feet would enter (floor() was one block too low)
+                let test_floor = next_y.ceil();
                 if has_floor_support(world, pose.xyz[0], test_floor, pose.xyz[2])
                     && pose.xyz[1] >= test_floor - 0.01
                 {
@@ -348,14 +530,25 @@ impl Stepper {
             let tx = f64::from(wx) + 0.5;
             let tz = f64::from(wz) + 0.5;
             let dist = ((tx - pose.xyz[0]).powi(2) + (tz - pose.xyz[2]).powi(2)).sqrt();
-            if dist <= 0.16 && (pose.xyz[1] - f64::from(wy)).abs() <= 0.15 && self.on_ground {
-                pose.xyz[1] = f64::from(wy);
-                self.waypoints.pop_front();
+            let y_ok =
+                (pose.xyz[1] - f64::from(wy)).abs() <= if self.in_water { 0.45 } else { 0.15 };
+            if dist <= 0.22 && y_ok && (self.on_ground || self.in_water) {
+                if self.on_ground {
+                    pose.xyz[1] = f64::from(wy);
+                }
+                self.last_wp = self.waypoints.pop_front();
                 self.stuck_ticks = 0;
+                self.wp_ticks = 0;
             } else {
+                // moving but never arriving (bouncing, sliding along a wall): drop the path, the caller plans again
+                self.wp_ticks += 1;
+                if self.wp_ticks >= 100 {
+                    self.clear_path();
+                    return (self.on_ground, h_coll);
+                }
                 let moved =
                     ((pose.xyz[0] - prev_xz.0).powi(2) + (pose.xyz[2] - prev_xz.1).powi(2)).sqrt();
-                if moved < 0.01 && self.on_ground {
+                if moved < 0.01 && (self.on_ground || self.in_water) {
                     self.stuck_ticks += 1;
                     if self.stuck_ticks >= 20 {
                         self.clear_path();
@@ -396,6 +589,7 @@ mod tests {
         for cx in -1..=1 {
             for cz in -1..=1 {
                 let mut sections = vec![SectionStorage::Uniform(0); 24];
+                // section 0 covers y = -64..-49; set y=-61 (ly=3) solid
                 let mut arr = Box::new([0u32; 4096]);
                 for lz in 0..16 {
                     for lx in 0..16 {
@@ -415,13 +609,63 @@ mod tests {
         world
     }
 
+    /// cargo test --release bench_find_path -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_find_path() {
+        let mut world = World::default();
+        for cx in -2..=10 {
+            for cz in -4..=4 {
+                let mut sections = vec![SectionStorage::Uniform(0); 24];
+                let mut arr = Box::new([0u32; 4096]);
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        arr[(3 << 8) | (lz << 4) | lx] = 9;
+                    }
+                }
+                sections[0] = SectionStorage::Blocks(arr);
+                world.chunks.insert(
+                    (cx, cz),
+                    ChunkColumn {
+                        min_y: -64,
+                        sections,
+                    },
+                );
+            }
+        }
+        // a wall across the way with a gap at the far end
+        for z in -60..=50 {
+            for y in -60..=-57 {
+                world.set_block(60, y, z, 9);
+            }
+        }
+        let t = std::time::Instant::now();
+        let mut len = 0;
+        for _ in 0..50 {
+            let p = find_path(
+                &world,
+                (0, -60, 0),
+                |x, y, z| (x, y, z) == (120, -60, 0),
+                |x, y, z| ((120 - x).abs() + (-60 - y).abs() + z.abs()) * 10,
+                20_000,
+            );
+            len = p.map_or(0, |p| p.len());
+        }
+        println!(
+            "find_path: {:.2} ms per search, path {len}",
+            t.elapsed().as_secs_f64() * 1000.0 / 50.0
+        );
+    }
+
     #[test]
     fn path_around_wall_and_step_up() {
         let mut world = flat_test_world();
+        // Wall at x=3, z=-2..=2, y=-60..-59
         for z in -2..=2 {
             world.set_block(3, -60, z, 9);
             world.set_block(3, -59, z, 9);
         }
+        // 1-high step at (5, -60, 0)
         world.set_block(5, -60, 0, 9);
 
         let path = find_path(
@@ -463,5 +707,312 @@ mod tests {
         world.set_block(1, -60, 0, 9);
         assert!(!aabb_clear(&world, 0.85, -60.0, 0.5));
         assert!(aabb_clear(&world, 0.5, -60.0, 0.5));
+    }
+
+    #[test]
+    fn avoids_lava_and_walks_through_torch() {
+        let mut world = flat_test_world();
+        let lava = crate::registry::find_block_by_name("lava")
+            .unwrap()
+            .start_id;
+        let torch = crate::registry::find_block_by_name("wall_torch")
+            .unwrap()
+            .start_id;
+        world.set_block(1, -60, 0, lava);
+        world.set_block(2, -60, 1, torch);
+
+        let path = find_path(
+            &world,
+            (0, -60, 0),
+            |x, y, z| (x, y, z) == (3, -60, 0),
+            |x, y, z| ((3 - x).abs() + (-60 - y).abs() + z.abs()) * 10,
+            2000,
+        )
+        .unwrap();
+        assert_eq!(path.last().copied(), Some((3, -60, 0)));
+        assert!(!path.contains(&(1, -60, 0)));
+    }
+
+    #[test]
+    fn crosses_two_consecutive_one_high_walls() {
+        let mut world = flat_test_world();
+        // Two 1-high walls separated by a 1-wide trench (nav_walls geometry)
+        for z in -10..=10 {
+            world.set_block(3, -60, z, 9);
+            world.set_block(5, -60, z, 9);
+        }
+        let path = find_path(
+            &world,
+            (0, -60, 0),
+            |x, y, z| (x, y, z) == (10, -60, 0),
+            |x, y, z| ((10 - x).abs() + (-60 - y).abs() + z.abs()) * 10,
+            2000,
+        )
+        .unwrap();
+        assert_eq!(path.last().copied(), Some((10, -60, 0)));
+
+        let mut pose = Pose {
+            xyz: [0.5, -60.0, 0.5],
+            angles: [0.0, 0.0],
+        };
+        let mut stepper = Stepper::default();
+        stepper.set_path(path);
+        for _ in 0..200 {
+            stepper.tick(&mut pose, &world);
+            if !stepper.has_path() {
+                break;
+            }
+        }
+        assert!(!stepper.has_path(), "stuck at {:?}", pose.xyz);
+        assert!((pose.xyz[0] - 10.5).abs() < 0.3, "x={}", pose.xyz[0]);
+        assert!((pose.xyz[1] - -60.0).abs() < 0.05);
+    }
+
+    /// Solid cells around (3412, 64, 1103) of the trench world, where Engine bots bounced in place.
+    fn trench_hill_world() -> World {
+        let mut world = World::default();
+        for cx in (3404 >> 4)..=(3420 >> 4) {
+            for cz in (1096 >> 4)..=(1112 >> 4) {
+                world.chunks.insert(
+                    (cx, cz),
+                    ChunkColumn {
+                        min_y: -64,
+                        sections: (0..24).map(|_| SectionStorage::Uniform(0)).collect(),
+                    },
+                );
+            }
+        }
+        for cell in include_str!("../testdata/trench_hill_3412.txt").split("),(") {
+            let v: Vec<i32> = cell
+                .trim_matches(|c| c == '(' || c == ')')
+                .split(',')
+                .map(|n| n.trim().parse().unwrap())
+                .collect();
+            world.set_block(v[0], v[1], v[2], 9);
+        }
+        world
+    }
+
+    #[test]
+    fn climbs_the_trench_hill_steps() {
+        let world = trench_hill_world();
+        let path = vec![
+            (3412, 64, 1103),
+            (3411, 65, 1103),
+            (3410, 66, 1103),
+            (3409, 67, 1103),
+        ];
+        for start in [
+            [3412.7, 64.0, 1103.8],
+            [3412.5, 64.0, 1103.5],
+            [3412.2, 64.0, 1103.6],
+        ] {
+            let mut pose = Pose {
+                xyz: start,
+                angles: [0.0, 0.0],
+            };
+            let mut stepper = Stepper::default();
+            stepper.on_ground = true;
+            stepper.set_path(path.clone());
+            for _ in 0..200 {
+                stepper.tick(&mut pose, &world);
+                if !stepper.has_path() {
+                    break;
+                }
+            }
+            assert!(
+                (
+                    pose.xyz[0].floor() as i32,
+                    pose.xyz[1].floor() as i32,
+                    pose.xyz[2].floor() as i32
+                ) == (3409, 67, 1103),
+                "from {:?} stuck at {:?}, next {:?}",
+                start,
+                pose.xyz,
+                stepper.waypoints.front()
+            );
+        }
+    }
+
+    #[test]
+    fn steps_from_off_centre_into_a_pool() {
+        let mut world = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        for x in -10..=20 {
+            for z in -10..=20 {
+                world.set_block(x, -61, z, 9);
+            }
+        }
+        for x in 5..=7 {
+            for z in 2..=8 {
+                world.set_block(x, -64, z, 9);
+                for y in -63..=-61 {
+                    world.set_block(x, y, z, water);
+                }
+            }
+        }
+        let mut pose = Pose {
+            xyz: [4.5, -60.0, 4.879],
+            angles: [0.0, 0.0],
+        };
+        let mut stepper = Stepper::default();
+        stepper.on_ground = true;
+        stepper.set_path(vec![(4, -60, 4), (5, -61, 4)]);
+        let mut trail = Vec::new();
+        for _ in 0..60 {
+            stepper.tick(&mut pose, &world);
+            trail.push((pose.xyz, stepper.waypoints.len()));
+            if !stepper.has_path() {
+                break;
+            }
+        }
+        assert!(
+            !stepper.has_path(),
+            "stuck: {:?}",
+            &trail[trail.len().saturating_sub(5)..]
+        );
+    }
+
+    #[test]
+    fn steps_from_a_pillar_onto_a_column_top() {
+        for &(px, pz) in &[(0.5, 1.5), (0.7, 1.5), (0.5, 1.9), (0.3, 1.1), (0.69, 1.69)] {
+            let mut world = flat_test_world();
+            for x in -10..=20 {
+                for z in -10..=20 {
+                    world.set_block(x, -61, z, 9);
+                }
+            }
+            for x in 1..=3 {
+                for z in 0..=2 {
+                    for y in -60..=-58 {
+                        world.set_block(x, y, z, 9);
+                    }
+                }
+            }
+            world.set_block(0, -60, 1, 9);
+            world.set_block(0, -59, 1, 9);
+            let mut pose = Pose {
+                xyz: [px, -58.0, pz],
+                angles: [0.0, 0.0],
+            };
+            let mut stepper = Stepper::default();
+            stepper.on_ground = true;
+            stepper.set_path(vec![(1, -57, 1)]);
+            let mut trail = Vec::new();
+            for _ in 0..80 {
+                stepper.tick(&mut pose, &world);
+                trail.push(pose.xyz);
+                if !stepper.has_path() {
+                    break;
+                }
+            }
+            assert!(
+                pose.xyz[1] >= -57.0 && (pose.xyz[0] - 1.5).abs() < 0.3,
+                "from ({px},{pz}) stuck at {:?}; trail {:?}",
+                pose.xyz,
+                &trail[..trail.len().min(12)]
+            );
+        }
+    }
+
+    #[test]
+    fn steps_out_of_a_hole_onto_a_corner() {
+        let mut world = flat_test_world();
+        for x in 0..=15 {
+            for z in 0..=15 {
+                world.set_block(x, 62, z, 9);
+            }
+        }
+        for &(x, y, z) in &[(6, 63, 7), (6, 63, 8), (7, 63, 8), (6, 64, 7), (6, 64, 8)] {
+            world.set_block(x, y, z, 9);
+        }
+        let mut pose = Pose {
+            xyz: [7.5, 63.0, 7.61],
+            angles: [0.0, 0.0],
+        };
+        let mut stepper = Stepper::default();
+        stepper.on_ground = true;
+        stepper.set_path(vec![(7, 64, 8), (6, 65, 8), (5, 65, 9)]);
+        let mut trail = Vec::new();
+        for _ in 0..120 {
+            stepper.tick(&mut pose, &world);
+            trail.push([
+                (pose.xyz[0] * 100.0).round() / 100.0,
+                (pose.xyz[1] * 100.0).round() / 100.0,
+                (pose.xyz[2] * 100.0).round() / 100.0,
+            ]);
+            if !stepper.has_path() {
+                break;
+            }
+        }
+        assert!(
+            !stepper.has_path(),
+            "stuck at {:?}; trail {:?}",
+            pose.xyz,
+            &trail[..trail.len().min(30)]
+        );
+    }
+
+    #[test]
+    fn walks_along_a_pool_to_reach_its_far_end() {
+        let mut world = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        // floor top at y=-61 everywhere; a pool x 5..=7, z 2..=8, water y -63..=-61 on a floor at -64
+        for x in 5..=7 {
+            for z in 2..=8 {
+                world.set_block(x, -64, z, 9);
+                for y in -63..=-61 {
+                    world.set_block(x, y, z, water);
+                }
+            }
+        }
+        for x in -10..=20 {
+            for z in -10..=20 {
+                if !(5..=7).contains(&x) || !(2..=8).contains(&z) {
+                    world.set_block(x, -61, z, 9);
+                }
+            }
+        }
+        let target = (6, -61, 2);
+        let (tx, ty, tz) = (6.5, -60.5, 2.5);
+        let path = find_path(
+            &world,
+            (4, -60, 8),
+            |x, y, z| {
+                let dx = f64::from(x) + 0.5 - tx;
+                let dy = f64::from(y) + 1.62 - ty;
+                let dz = f64::from(z) + 0.5 - tz;
+                dx * dx + dy * dy + dz * dz <= 3.7 * 3.7 && (x, z) != (target.0, target.2)
+            },
+            |x, y, z| ((x - target.0).abs() + (y - target.1).abs() + (z - target.2).abs()) * 10,
+            20_000,
+        )
+        .expect("a path");
+        let mut pose = Pose {
+            xyz: [4.5, -60.0, 8.5],
+            angles: [0.0, 0.0],
+        };
+        let mut stepper = Stepper::default();
+        stepper.on_ground = true;
+        stepper.set_path(path.clone());
+        for _ in 0..400 {
+            stepper.tick(&mut pose, &world);
+            if !stepper.has_path() {
+                break;
+            }
+        }
+        let end = *path.last().unwrap();
+        assert!(
+            (pose.xyz[0] - (f64::from(end.0) + 0.5)).abs() < 0.3
+                && (pose.xyz[2] - (f64::from(end.2) + 0.5)).abs() < 0.3,
+            "path {:?} ended at {:?}, next {:?}",
+            path,
+            pose.xyz,
+            stepper.waypoints.front()
+        );
     }
 }

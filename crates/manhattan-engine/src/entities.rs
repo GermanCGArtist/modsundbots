@@ -5,7 +5,7 @@ use crate::wire::{
     num, read_bytes, read_f64, read_i16, read_i32, read_u8, read_varint_i32, read_varlong_u64,
 };
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct TrackedEntity {
@@ -45,7 +45,8 @@ impl EntityTracker {
             ),
             None => ("unknown", false, false),
         };
-        if is_item || is_hostile {
+        // falling blocks too: a clear step must not end while sand it loosened is still in the air
+        if is_item || is_hostile || name == "falling_block" {
             self.by_id.insert(
                 id,
                 TrackedEntity {
@@ -154,6 +155,7 @@ impl EntityTracker {
         self_id: i32,
         mut b: &[u8],
         air_supply: &mut i32,
+        living_flags: &mut u8,
     ) -> Result<()> {
         let id = read_varint_i32(&mut b)?;
         if id != self_id {
@@ -167,7 +169,11 @@ impl EntityTracker {
             let ser = num(&mut b)?;
             match ser {
                 0 => {
-                    let _ = read_u8(&mut b)?;
+                    let v = read_u8(&mut b)?;
+                    if key == 8 {
+                        // LivingEntity flags: 0x01 using an item (eating)
+                        *living_flags = v;
+                    }
                 }
                 1 => {
                     let v = read_varint_i32(&mut b)?;
@@ -190,22 +196,12 @@ impl EntityTracker {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn nearest_item(&self, xyz: [f64; 3], max_dist: f64) -> Option<TrackedEntity> {
-        let empty = HashSet::new();
-        self.nearest_item_excluding(xyz, max_dist, &empty)
-    }
-
-    pub fn nearest_item_excluding(
-        &self,
-        xyz: [f64; 3],
-        max_dist: f64,
-        excluded: &HashSet<i32>,
-    ) -> Option<TrackedEntity> {
         let max_d2 = max_dist * max_dist;
         self.by_id
             .values()
-            .filter(|e| e.is_item && !excluded.contains(&e.id))
+            .filter(|e| e.is_item)
             .filter_map(|e| {
                 let d2 = (e.xyz[0] - xyz[0]).powi(2)
                     + (e.xyz[1] - xyz[1]).powi(2)
@@ -214,6 +210,18 @@ impl EntityTracker {
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(_, e)| e.clone())
+    }
+
+    /// A falling block (sand, gravel in the air) within `max_dist`.
+    pub fn falling_block_near(&self, xyz: [f64; 3], max_dist: f64) -> bool {
+        let max_d2 = max_dist * max_dist;
+        self.by_id.values().any(|e| {
+            e.name == "falling_block"
+                && (e.xyz[0] - xyz[0]).powi(2)
+                    + (e.xyz[1] - xyz[1]).powi(2)
+                    + (e.xyz[2] - xyz[2]).powi(2)
+                    <= max_d2
+        })
     }
 
     pub fn nearest_hostile(&self, xyz: [f64; 3], max_dist: f64) -> Option<TrackedEntity> {
@@ -292,7 +300,9 @@ mod tests {
         meta.extend(var(1)); // serializer INT
         meta.extend(var(120));
         meta.push(255);
-        tracker.apply_set_entity_data(9, &meta, &mut air).unwrap();
+        tracker
+            .apply_set_entity_data(9, &meta, &mut air, &mut 0)
+            .unwrap();
         assert_eq!(air, 120);
 
         let mut rm = Vec::new();

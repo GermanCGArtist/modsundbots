@@ -391,6 +391,7 @@ struct WorkerState {
     health: f32,
     food: i32,
     air_supply: i32,
+    living_flags: u8,
     self_entity_id: i32,
     entities: EntityTracker,
     last_attack_tick: u64,
@@ -440,6 +441,7 @@ impl WorkerState {
             health: 20.0,
             food: 20,
             air_supply: 300,
+            living_flags: 0,
             self_entity_id: -1,
             entities: EntityTracker::default(),
             last_attack_tick: 0,
@@ -744,6 +746,7 @@ impl WorkerState {
                         self.self_entity_id,
                         b,
                         &mut self.air_supply,
+                        &mut self.living_flags,
                     );
                 }
             }

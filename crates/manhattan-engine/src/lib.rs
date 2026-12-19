@@ -1,8 +1,10 @@
 pub mod crypto;
 pub mod entities;
+pub mod fasthash;
 pub mod fleet;
 pub mod manager;
 pub mod movement;
+pub mod prof;
 pub mod project;
 pub mod protection;
 pub mod protocol;

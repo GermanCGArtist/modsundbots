@@ -1,12 +1,13 @@
 //! Protocol 777 chunk decoding and local voxel world cache.
 
+use crate::protocol::Direction;
+use crate::registry::{self, BlockInfo};
 use crate::wire::{
     num, read_bytes, read_i16, read_i32, read_u8, read_u64, read_varlong_u64, unpack_block_pos,
     unpack_chunk_pos, unpack_section_pos,
 };
 use crate::work::Box3;
 use anyhow::{Result, ensure};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub enum SectionStorage {
@@ -75,13 +76,19 @@ impl ChunkColumn {
 
 #[derive(Default, Debug)]
 pub struct World {
-    pub chunks: HashMap<(i32, i32), ChunkColumn>,
+    pub chunks: crate::fasthash::FxHashMap<(i32, i32), ChunkColumn>,
 }
 
 impl World {
+    #[allow(dead_code)]
     #[inline]
     pub fn is_air_state(state: u32) -> bool {
-        state == 0
+        registry::block_info(state).is_air()
+    }
+
+    #[inline]
+    pub fn info(&self, x: i32, y: i32, z: i32) -> Option<&'static BlockInfo> {
+        self.get_block(x, y, z).map(registry::block_info)
     }
 
     pub fn get_block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
@@ -104,12 +111,103 @@ impl World {
     }
 
     pub fn is_air(&self, x: i32, y: i32, z: i32) -> bool {
-        self.get_block(x, y, z).is_some_and(Self::is_air_state)
+        self.info(x, y, z).is_some_and(BlockInfo::is_air)
+    }
+
+    pub fn is_passable(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z)
+            .is_some_and(|b| b.is_air() || b.is_passable())
     }
 
     pub fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(BlockInfo::is_solid)
+    }
+
+    pub fn is_water(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(BlockInfo::is_water)
+    }
+
+    pub fn is_lava(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(BlockInfo::is_lava)
+    }
+
+    pub fn is_fluid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(BlockInfo::is_fluid)
+    }
+
+    pub fn is_fluid_source(&self, x: i32, y: i32, z: i32) -> bool {
         self.get_block(x, y, z)
-            .is_some_and(|s| !Self::is_air_state(s))
+            .is_some_and(|s| registry::block_info(s).is_fluid_source(s))
+    }
+
+    pub fn is_falling(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(BlockInfo::is_falling)
+    }
+
+    pub fn is_unbreakable(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(BlockInfo::is_unbreakable)
+    }
+
+    pub fn block_name(&self, x: i32, y: i32, z: i32) -> Option<&'static str> {
+        self.info(x, y, z).map(|b| b.name)
+    }
+
+    pub fn touches_fluid(&self, x: i32, y: i32, z: i32) -> bool {
+        [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ]
+        .into_iter()
+        .any(|(dx, dy, dz)| self.is_fluid(x + dx, y + dy, z + dz))
+    }
+
+    pub fn touches_fluid_side_or_top(&self, x: i32, y: i32, z: i32) -> bool {
+        [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)]
+            .into_iter()
+            .any(|(dx, dy, dz)| self.is_fluid(x + dx, y + dy, z + dz))
+    }
+
+    pub fn adjacent_fluid_cells(&self, x: i32, y: i32, z: i32) -> Vec<(i32, i32, i32)> {
+        [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ]
+        .into_iter()
+        .map(|(dx, dy, dz)| (x + dx, y + dy, z + dz))
+        .filter(|&(nx, ny, nz)| self.is_fluid(nx, ny, nz))
+        .collect()
+    }
+
+    pub fn has_falling_above(&self, x: i32, y: i32, z: i32) -> bool {
+        self.is_falling(x, y + 1, z)
+    }
+
+    /// Returns a solid neighbor position and click face to place a block AT `(tx, ty, tz)`.
+    pub fn find_place_support(
+        &self,
+        tx: i32,
+        ty: i32,
+        tz: i32,
+    ) -> Option<((i32, i32, i32), Direction)> {
+        let candidates = [
+            ((tx, ty - 1, tz), Direction::Up),
+            ((tx - 1, ty, tz), Direction::East),
+            ((tx + 1, ty, tz), Direction::West),
+            ((tx, ty, tz - 1), Direction::South),
+            ((tx, ty, tz + 1), Direction::North),
+            ((tx, ty + 1, tz), Direction::Down),
+        ];
+        candidates
+            .into_iter()
+            .find(|&((sx, sy, sz), _)| self.is_solid(sx, sy, sz))
     }
 
     pub fn is_box_loaded(&self, b: &Box3) -> bool {
@@ -134,6 +232,7 @@ impl World {
         let raw_pos = i64::from_be_bytes(read_bytes(&mut data, 8)?.try_into()?);
         let state = num(&mut data)? as u32;
         let (x, y, z) = unpack_block_pos(raw_pos);
+        watch_log("block", x, y, z, state);
         self.set_block(x, y, z, state);
         Ok(((x, y, z), state))
     }
@@ -153,6 +252,7 @@ impl World {
             let lx = i32::from((local >> 8) & 15);
             let lz = i32::from((local >> 4) & 15);
             let ly = i32::from(local & 15);
+            watch_log("section", base_x + lx, base_y + ly, base_z + lz, state);
             self.set_block(base_x + lx, base_y + ly, base_z + lz, state);
         }
         Ok(count)
@@ -275,14 +375,16 @@ mod tests {
     #[test]
     fn decode_sections_palettes_and_updates() {
         let mut sec_bytes = Vec::new();
-        sec_bytes.extend(1i16.to_be_bytes());
-        sec_bytes.extend(0i16.to_be_bytes());
-        sec_bytes.push(4);
-        sec_bytes.extend(var(2));
-        sec_bytes.extend(var(0));
-        sec_bytes.extend(var(9));
+        // 24 sections: section 0 (y=-64..-49) uses 4-bit linear palette with dirt=9 at (x=3,y=-60,z=5 -> ly=4)
+        // remaining 23 sections uniform air (0)
+        sec_bytes.extend(1i16.to_be_bytes()); // non_empty
+        sec_bytes.extend(0i16.to_be_bytes()); // fluid_count
+        sec_bytes.push(4); // bits
+        sec_bytes.extend(var(2)); // palette len
+        sec_bytes.extend(var(0)); // palette[0] = air
+        sec_bytes.extend(var(9)); // palette[1] = dirt
         let target_idx = (4usize << 8) | (5usize << 4) | 3usize;
-        let vpl = 16usize;
+        let vpl = 16usize; // 64 / 4
         let longs = 4096usize / vpl;
         for li in 0..longs {
             let mut word = 0u64;
@@ -293,6 +395,7 @@ mod tests {
             }
             sec_bytes.extend(word.to_be_bytes());
         }
+        // biome uniform
         sec_bytes.push(0);
         sec_bytes.extend(var(1));
 
@@ -300,10 +403,11 @@ mod tests {
             sec_bytes.extend(0i16.to_be_bytes());
             sec_bytes.extend(0i16.to_be_bytes());
             if s == 1 {
+                // test 9-bit global palette on section 1 (y=-48..-33)
                 sec_bytes.push(9);
-                let vpl9 = 64 / 9;
+                let vpl9 = 64 / 9; // 7
                 let longs9 = 4096usize.div_ceil(vpl9);
-                let g_idx = (1usize << 8) | (2usize << 4) | 7usize;
+                let g_idx = (1usize << 8) | (2usize << 4) | 7usize; // ly=1, lz=2, lx=7 -> y=-47
                 for li in 0..longs9 {
                     let mut word = 0u64;
                     for slot in 0..vpl9 {
@@ -322,16 +426,16 @@ mod tests {
         }
 
         let mut pkt = Vec::new();
-        pkt.extend(1i32.to_be_bytes());
-        pkt.extend((-1i32).to_be_bytes());
-        pkt.extend(var(1));
-        pkt.extend(var(4));
-        pkt.extend(var(2));
+        pkt.extend(1i32.to_be_bytes()); // cx = 1
+        pkt.extend((-1i32).to_be_bytes()); // cz = -1
+        pkt.extend(var(1)); // 1 heightmap
+        pkt.extend(var(4)); // MOTION_BLOCKING
+        pkt.extend(var(2)); // 2 longs
         pkt.extend(0u64.to_be_bytes());
         pkt.extend(0u64.to_be_bytes());
         pkt.extend(var(sec_bytes.len()));
         pkt.extend(&sec_bytes);
-        pkt.extend(var(0));
+        pkt.extend(var(0)); // 0 block entities
 
         let mut world = World::default();
         let (cx, cz) = world.apply_chunk_packet(&pkt).unwrap();
@@ -340,19 +444,56 @@ mod tests {
         assert_eq!(world.get_block(18, -60, -11), Some(0));
         assert_eq!(world.get_block(23, -47, -14), Some(42));
 
+        // BlockUpdate clears (19, -60, -11)
         let mut bu = Vec::new();
         bu.extend(pack_block_pos(19, -60, -11).to_be_bytes());
         bu.extend(var(0));
         world.apply_block_update(&bu).unwrap();
         assert_eq!(world.get_block(19, -60, -11), Some(0));
 
-        let sec_pos = (1i64 << 42) | (0x3F_FFFF << 20) | ((-4i64) & 0xF_FFFF);
+        // SectionBlocksUpdate sets (20, -59, -10) in section (1, -4, -1)
+        let sec_pos =
+            ((1i64 & 0x3F_FFFF) << 42) | (((-1i64) & 0x3F_FFFF) << 20) | ((-4i64) & 0xF_FFFF);
         let mut sbu = Vec::new();
         sbu.extend(sec_pos.to_be_bytes());
         sbu.extend(var(1));
-        let local = (4u64 << 8) | (6u64 << 4) | 5u64;
+        let local = (4u64 << 8) | (6u64 << 4) | 5u64; // lx=4, lz=6, ly=5 -> (20, -59, -10)
         push_varlong(&mut sbu, (9u64 << 12) | local);
         world.apply_section_blocks_update(&sbu).unwrap();
         assert_eq!(world.get_block(20, -59, -10), Some(9));
+
+        let water_id = registry::find_block_by_name("water").unwrap().start_id;
+        let sand_id = registry::find_block_by_name("sand").unwrap().start_id;
+        let torch_id = registry::find_block_by_name("wall_torch").unwrap().start_id;
+        world.set_block(21, -59, -10, water_id);
+        world.set_block(20, -58, -10, sand_id);
+        world.set_block(22, -59, -10, torch_id);
+        assert!(world.touches_fluid(20, -59, -10));
+        assert!(world.has_falling_above(20, -59, -10));
+        assert!(world.is_passable(22, -59, -10));
+        assert!(!world.is_solid(22, -59, -10));
+        assert_eq!(
+            world.find_place_support(20, -58, -10),
+            Some(((20, -59, -10), Direction::Up))
+        );
+    }
+}
+
+/// Debug: MANHATTAN_WATCH="x,z" logs every block update the engine applies in that column.
+fn watch_log(kind: &str, x: i32, y: i32, z: i32, state: u32) {
+    static WATCH: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+    let w = WATCH.get_or_init(|| {
+        let v = std::env::var("MANHATTAN_WATCH").ok()?;
+        let mut it = v.split(',').map(|p| p.trim().parse::<i32>().ok());
+        Some((it.next()??, it.next()??))
+    });
+    if *w == Some((x, z)) {
+        println!(
+            "{{\"event\":\"watch\",\"kind\":\"{kind}\",\"pos\":[{x},{y},{z}],\"block\":\"{}\",\"ms\":{}}}",
+            crate::registry::block_info(state).name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+        );
     }
 }
