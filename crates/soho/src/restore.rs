@@ -7,6 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
+use crate::backup::STREAM_THRESHOLD;
 use crate::{Entry, H, Snap, Store, hash, safe, shard};
 
 type PackCell = std::sync::OnceLock<std::io::Result<memmap2::Mmap>>;
@@ -91,6 +92,35 @@ pub(crate) fn assemble(e: &Entry, parts: &[Part<'_>]) -> Result<Vec<u8>> {
     );
     Ok(b)
 }
+fn write_parts(
+    entry: &Entry,
+    parts: &[Part<'_>],
+    mut output: impl Write,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut remaining = entry.size;
+    let mut digest = blake3::Hasher::new();
+    for part in parts {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            bail!("restore cancelled");
+        }
+        remaining = remaining
+            .checked_sub(part.size as u64)
+            .context("oversized part")?;
+        buffer.resize(part.size, 0);
+        part.write(&mut buffer)?;
+        output.write_all(&buffer)?;
+        digest.update(&buffer);
+    }
+    ensure!(
+        remaining == 0 && digest.finalize().as_bytes() == &entry.digest,
+        "failed hash {}",
+        entry.name
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<()> {
     restore_with_hooks(st, s, dst, zipout, None, &mut |_, _| {})
@@ -123,7 +153,7 @@ pub(crate) fn restore_with_hooks(
                     .iter()
                     .map(|h| {
                         let part = reader.part(h)?;
-                        if depth != 0 {
+                        if depth != 0 && e.size < STREAM_THRESHOLD {
                             for page in part.data.chunks(4096) {
                                 std::hint::black_box(page[0]);
                             }
@@ -137,10 +167,26 @@ pub(crate) fn restore_with_hooks(
     let mut consume = |batch: &[Entry], plans: Vec<Vec<Part<'_>>>| -> Result<()> {
         let outputs = batch
             .par_iter()
-            .zip(plans)
+            .zip(&plans)
             .map(|(e, parts)| -> Result<Vec<u8>> {
                 safe(&e.name)?;
-                let b = assemble(e, &parts)?;
+                if e.size >= STREAM_THRESHOLD {
+                    if !zipout {
+                        let out = dst.join(&e.name);
+                        if let Some(parent) = out.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        write_parts(
+                            e,
+                            parts,
+                            File::create_new(&out)
+                                .with_context(|| format!("creating {}", out.display()))?,
+                            cancel,
+                        )?;
+                    }
+                    return Ok(vec![]);
+                }
+                let b = assemble(e, parts)?;
                 if zipout {
                     return Ok(b);
                 }
@@ -161,12 +207,16 @@ pub(crate) fn restore_with_hooks(
         if let Some(z) = zip.as_mut() {
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
-            for (e, b) in batch.iter().zip(outputs) {
+            for ((e, b), parts) in batch.iter().zip(outputs).zip(plans) {
                 if e.name.ends_with('/') {
                     z.add_directory(&e.name, opts)?
                 } else {
-                    z.start_file(&e.name, opts)?;
-                    z.write_all(&b)?
+                    z.start_file(&e.name, opts.large_file(e.size >= u32::MAX as u64))?;
+                    if e.size >= STREAM_THRESHOLD {
+                        write_parts(e, &parts, &mut *z, cancel)?;
+                    } else {
+                        z.write_all(&b)?;
+                    }
                 }
             }
         }

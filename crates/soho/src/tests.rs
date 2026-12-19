@@ -33,6 +33,70 @@ fn layout() {
 }
 
 #[test]
+fn oversized_deflated_zip_entry_round_trips() -> Result<()> {
+    use crate::backup::{STREAM_PART, STREAM_THRESHOLD};
+    use std::io::Read;
+    use zip::write::SimpleFileOptions;
+
+    let root = std::env::temp_dir().join(format!(
+        "soho-large-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&root)?;
+    let result = (|| -> Result<()> {
+        let repo = root.join("repo");
+        fs::create_dir(&repo)?;
+        let input = root.join("input.zip");
+        let mut zip = zip::ZipWriter::new(File::create_new(&input)?);
+        zip.start_file(
+            "nested/archive.zip",
+            SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1))
+                .large_file(true),
+        )?;
+        let block = vec![37; STREAM_PART];
+        for _ in 0..STREAM_THRESHOLD / STREAM_PART as u64 {
+            zip.write_all(&block)?;
+        }
+        zip.write_all(b"tail")?;
+        zip.finish()?;
+
+        let mut st = Store::default();
+        backup(&repo, &input, "large".into(), "zstd", &mut st)?;
+        let st = open(&repo)?;
+        let entry = &st.snaps[0].files[0];
+        assert_eq!(entry.size, STREAM_THRESHOLD + 4);
+        assert_eq!(
+            entry.parts.len() as u64,
+            STREAM_THRESHOLD / STREAM_PART as u64 + 1
+        );
+        assert_eq!(st.index.len(), 2);
+
+        let output = root.join("output.zip");
+        restore(&st, &st.snaps[0], &output, true)?;
+        let mut zip = ZipArchive::new(File::open(output)?)?;
+        let mut restored = zip.by_name("nested/archive.zip")?;
+        let mut buffer = vec![0; STREAM_PART];
+        for _ in 0..STREAM_THRESHOLD / STREAM_PART as u64 {
+            restored.read_exact(&mut buffer)?;
+            assert_eq!(buffer, block);
+        }
+        let mut tail = Vec::new();
+        restored.read_to_end(&mut tail)?;
+        assert_eq!(tail, b"tail");
+        Ok(())
+    })();
+    let cleanup = fs::remove_dir_all(&root);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[test]
 fn end_to_end() -> Result<()> {
     let root = std::env::temp_dir().join(format!(
         "soho-test-{}-{}",

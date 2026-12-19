@@ -231,9 +231,15 @@ impl Snapshot<'_> {
         if e.size == 0 {
             return Ok(out);
         }
-        if e.parts.len() == 1 {
-            // Unknown layout, stored as one object: cut the records out here.
-            let b = read_object(&self.reader, &e.parts[0])?;
+        let first = self.reader.part(&e.parts[0])?;
+        if e.parts.len() == 1 || first.size == crate::backup::STREAM_PART {
+            // Opaque regions may span multiple objects. Parse their original bytes.
+            let parts = e
+                .parts
+                .iter()
+                .map(|h| self.reader.part(h))
+                .collect::<Result<Vec<_>>>()?;
+            let b = assemble(e, &parts)?;
             for slot in 0..1024u16 {
                 let Some(r) = record(&b, usize::from(slot) * 4) else {
                     continue;
@@ -284,7 +290,12 @@ impl Snapshot<'_> {
         };
         let mcc = if r.len() >= 5 && r[4] & 128 != 0 {
             let e = self.external(region, chunk.slot)?;
-            Some(read_object(&self.reader, &e.parts[0])?)
+            let parts = e
+                .parts
+                .iter()
+                .map(|h| self.reader.part(h))
+                .collect::<Result<Vec<_>>>()?;
+            Some(assemble(e, &parts)?)
         } else {
             None
         };

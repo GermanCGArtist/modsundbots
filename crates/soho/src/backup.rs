@@ -63,12 +63,132 @@ struct Work {
     objects: Vec<(H, u32, Vec<u8>)>,
     chunks: usize,
 }
+pub(crate) const STREAM_THRESHOLD: u64 = 1 << 30;
+pub(crate) const STREAM_PART: usize = 8 << 20;
+
+struct Packs {
+    writers: Vec<BufWriter<File>>,
+    lens: [u64; 9],
+    sums: Vec<blake3::Hasher>,
+}
+
+impl Packs {
+    fn put(
+        &mut self,
+        st: &Store,
+        pending: &mut HashMap<H, Loc>,
+        shard: usize,
+        h: H,
+        orig: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        if st.index.contains_key(&h) || pending.contains_key(&h) {
+            return Ok(());
+        }
+        let loc = Loc {
+            shard: shard as u8,
+            off: self.lens[shard],
+            len: data.len().try_into()?,
+            orig,
+        };
+        self.writers[shard].write_all(data)?;
+        self.sums[shard].update(data);
+        self.lens[shard] += data.len() as u64;
+        pending.insert(h, loc);
+        Ok(())
+    }
+
+    fn put_stream_part(
+        &mut self,
+        st: &Store,
+        pending: &mut HashMap<H, Loc>,
+        mode: &str,
+        h: H,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if st.index.contains_key(&h) || pending.contains_key(&h) {
+            return Ok(());
+        }
+        let compressed = compress_part(bytes, mode)?;
+        self.put(
+            st,
+            pending,
+            self.shortest_shard(),
+            h,
+            bytes.len().try_into()?,
+            compressed.as_deref().unwrap_or(bytes),
+        )
+    }
+
+    fn shortest_shard(&self) -> usize {
+        (0..8).min_by_key(|&i| self.lens[i]).unwrap()
+    }
+}
+
+fn compress_part(bytes: &[u8], mode: &str) -> Result<Option<Vec<u8>>> {
+    if mode == "chunk" || bytes.len() <= 32 {
+        return Ok(None);
+    }
+    let compressed = zstd::bulk::compress(bytes, 1)?;
+    Ok((!compressed.is_empty() && compressed.len() < bytes.len()).then_some(compressed))
+}
+
+fn stream_entry(
+    name: String,
+    size: u64,
+    crc: Option<u32>,
+    mut input: impl Read,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut store: impl FnMut(H, &[u8]) -> Result<()>,
+) -> Result<Entry> {
+    let mut entry = Entry {
+        name,
+        size,
+        crc: crc.unwrap_or(0),
+        digest: [0; 32],
+        raw: None,
+        parts: Vec::new(),
+    };
+    let mut digest = blake3::Hasher::new();
+    let mut checksum = crc32fast::Hasher::new();
+    let mut buffer = vec![0; STREAM_PART];
+    let mut remaining = size;
+    while remaining != 0 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            bail!("backup cancelled");
+        }
+        let len = remaining.min(STREAM_PART as u64) as usize;
+        let bytes = &mut buffer[..len];
+        input.read_exact(bytes)?;
+        digest.update(bytes);
+        if crc.is_some() {
+            checksum.update(bytes);
+        }
+        let h = hash(bytes);
+        entry.parts.push(h);
+        store(h, bytes)?;
+        remaining -= len as u64;
+    }
+    ensure!(
+        input.read(&mut [0])? == 0 && crc.is_none_or(|crc| checksum.finalize() == crc),
+        "invalid size or CRC for {}",
+        entry.name
+    );
+    if size == 0 {
+        let h = hash(&[]);
+        store(h, &[])?;
+        entry.parts.push(h);
+    }
+    entry.digest = *digest.finalize().as_bytes();
+    Ok(entry)
+}
+
 fn prepare(
     name: String,
     mut b: Vec<u8>,
     zip: Option<(zip::CompressionMethod, u64, u32)>,
     old: Option<&Entry>,
-    idx: &HashMap<H, (usize, Loc)>,
+    contains: impl Fn(&H) -> bool,
     mode: &str,
 ) -> Result<Work> {
     let mut raw = None;
@@ -152,16 +272,10 @@ fn prepare(
         let bytes = &b[a..z];
         let h = hash(bytes);
         e.parts.push(h);
-        if idx.contains_key(&h) {
+        if contains(&h) {
             continue;
         }
-        let mut data = vec![];
-        if mode != "chunk" && bytes.len() > 32 {
-            data = zstd::bulk::compress(bytes, 1)?
-        }
-        if data.is_empty() || data.len() >= bytes.len() {
-            data = bytes.to_vec()
-        }
+        let data = compress_part(bytes, mode)?.unwrap_or_else(|| bytes.to_vec());
         ranks.push(if a == 0 {
             0
         } else {
@@ -279,26 +393,28 @@ pub(crate) fn backup_with_hooks(
             old.insert(e.name.clone(), e);
         }
     }
-    let mut writers = (0..8)
-        .map(|i| File::create_new(shard(&dir, i)).map(|f| BufWriter::with_capacity(BLOCK, f)))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut lens = [0u64; 9];
-    let mut sums = vec![blake3::Hasher::new(); 8];
+    let mut packs = Packs {
+        writers: (0..8)
+            .map(|i| File::create_new(shard(&dir, i)).map(|f| BufWriter::with_capacity(BLOCK, f)))
+            .collect::<std::io::Result<Vec<_>>>()?,
+        lens: [0; 9],
+        sums: vec![blake3::Hasher::new(); 8],
+    };
+    let mut pending_objects = HashMap::new();
     let mut names = HashSet::new();
     let mut chunks = 0;
     let mut reused = 0;
-    for first in (0..count).step_by(32) {
+    let mut next = 0;
+    while next < count {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             bail!("backup cancelled");
         }
         let mut batch = vec![];
-        for i in first..count.min(first + 32) {
+        let mut batch_bytes = 0;
+        while next < count && batch.len() < 32 {
+            let i = next;
             let (name, b, codec) = if let Some(ar) = archive.as_mut() {
                 let mut f = ar.by_index_raw(i)?;
-                ensure!(
-                    f.size() < 1 << 30 && f.compressed_size() < 1 << 30,
-                    "entry too large"
-                );
                 ensure!(
                     f.name_raw() == f.name().as_bytes()
                         && !f.encrypted()
@@ -311,7 +427,43 @@ pub(crate) fn backup_with_hooks(
                 // dummy CRC despite writing no bytes for the directory.
                 if f.is_dir() && f.compressed_size() == 0 {
                     (f.name().to_owned(), Vec::new(), None)
+                } else if f.size() >= STREAM_THRESHOLD || f.compressed_size() >= STREAM_THRESHOLD {
+                    if !batch.is_empty() {
+                        break;
+                    }
+                    let name = f.name().to_owned();
+                    let size = f.size();
+                    let crc = f.crc32();
+                    ensure!(
+                        matches!(
+                            f.compression(),
+                            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+                        ),
+                        "unsupported ZIP codec for {name}"
+                    );
+                    safe(&name)?;
+                    ensure!(names.insert(name.clone()), "duplicate name");
+                    drop(f);
+                    let before = pending_objects.len();
+                    let entry = stream_entry(
+                        name.clone(),
+                        size,
+                        Some(crc),
+                        ar.by_index(i)?,
+                        cancel,
+                        |h, bytes| packs.put_stream_part(st, &mut pending_objects, mode, h, bytes),
+                    )
+                    .with_context(|| format!("backing up ZIP entry {name}"))?;
+                    reused += usize::from(before == pending_objects.len());
+                    s.files.push(entry);
+                    next += 1;
+                    break;
                 } else {
+                    let bytes = f.size() + f.compressed_size();
+                    if !batch.is_empty() && batch_bytes + bytes > 128 << 20 {
+                        break;
+                    }
+                    batch_bytes += bytes;
                     let mut v = Vec::with_capacity(f.compressed_size() as usize);
                     f.read_to_end(&mut v)?;
                     (
@@ -325,20 +477,56 @@ pub(crate) fn backup_with_hooks(
                 let b = if n.ends_with('/') {
                     vec![]
                 } else {
-                    ensure!(src.join(&n).metadata()?.len() < 1 << 30, "file too large");
-                    fs::read(src.join(&n))?
+                    let path = src.join(&n);
+                    let size = path.metadata()?.len();
+                    if size >= STREAM_THRESHOLD {
+                        if !batch.is_empty() {
+                            break;
+                        }
+                        safe(&n)?;
+                        ensure!(names.insert(n.clone()), "duplicate name");
+                        let before = pending_objects.len();
+                        let entry = stream_entry(
+                            n.clone(),
+                            size,
+                            None,
+                            File::open(path)?,
+                            cancel,
+                            |h, bytes| {
+                                packs.put_stream_part(st, &mut pending_objects, mode, h, bytes)
+                            },
+                        )
+                        .with_context(|| format!("backing up file {n}"))?;
+                        reused += usize::from(before == pending_objects.len());
+                        s.files.push(entry);
+                        next += 1;
+                        break;
+                    }
+                    if !batch.is_empty() && batch_bytes + size > 128 << 20 {
+                        break;
+                    }
+                    batch_bytes += size;
+                    fs::read(path)?
                 };
                 (n, b, None)
             };
             safe(&name)?;
             ensure!(names.insert(name.clone()), "duplicate name");
-            batch.push((name, b, codec))
+            batch.push((name, b, codec));
+            next += 1;
         }
         let results = batch
             .into_par_iter()
             .map(|(name, b, codec)| {
                 let prev = old.get(&name).copied();
-                prepare(name, b, codec, prev, &st.index, mode)
+                prepare(
+                    name,
+                    b,
+                    codec,
+                    prev,
+                    |h| st.index.contains_key(h) || pending_objects.contains_key(h),
+                    mode,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         for w in results {
@@ -346,31 +534,23 @@ pub(crate) fn backup_with_hooks(
             if w.objects.is_empty() {
                 reused += 1
             }
-            let i = (0..8)
-                .min_by_key(|&j| lens[j])
-                .context("missing shard writer")?;
+            let i = packs.shortest_shard();
             for (h, orig, data) in w.objects {
-                if st.index.contains_key(&h) {
-                    continue;
-                }
-                let l = Loc {
-                    shard: i as u8,
-                    off: lens[i],
-                    len: data.len().try_into()?,
-                    orig,
-                };
-                lens[i] += data.len() as u64;
-                writers[i].write_all(&data)?;
-                sums[i].update(&data);
-                st.index.insert(h, (st.paths.len(), l));
-                s.new.push((h, l));
+                packs.put(st, &mut pending_objects, i, h, orig, &data)?;
             }
             s.files.push(w.entry);
         }
-        let max_len = lens.iter().copied().max().unwrap_or(0);
+        let max_len = packs.lens.iter().copied().max().unwrap_or(0);
         space(root, max_len)?;
-        on_progress((first + 32).min(count), count);
+        on_progress(next, count);
     }
+    let Packs {
+        writers,
+        mut lens,
+        sums,
+    } = packs;
+    s.new = pending_objects.into_iter().collect();
+    s.new.sort_unstable_by_key(|(_, loc)| (loc.shard, loc.off));
     for (mut w, h) in writers.into_iter().zip(sums) {
         w.flush()?;
         w.get_ref().sync_all()?;
@@ -414,7 +594,9 @@ pub(crate) fn backup_with_hooks(
         reused_files: reused,
         scanned_chunks: chunks,
     };
-    s.new = vec![];
+    for (hash, loc) in s.new.drain(..) {
+        st.index.insert(hash, (st.paths.len(), loc));
+    }
     st.paths.push(path);
     st.snaps.push(s);
     Ok(report)
