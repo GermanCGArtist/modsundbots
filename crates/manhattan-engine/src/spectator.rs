@@ -218,6 +218,7 @@ mod tests {
                 mode: Default::default(),
                 tags: vec![],
             },
+            None,
             tokio::sync::mpsc::unbounded_channel().0,
         )
     }

@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod entities;
 pub mod fasthash;
 pub mod fleet;
+pub mod inventory;
 pub mod manager;
 pub mod movement;
 pub mod prof;

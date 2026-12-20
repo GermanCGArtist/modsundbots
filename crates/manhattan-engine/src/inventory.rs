@@ -1,0 +1,934 @@
+//! Live player inventory, enchantment/mob-effect tracking, tool selection, and block supply lookup.
+
+use crate::protocol::{MOB_EFFECT_HASTE, MOB_EFFECT_MINING_FATIGUE};
+use crate::registry::{break_ticks, item_info, ToolKind};
+use crate::wire::{num, read_i16, read_u8};
+use anyhow::{ensure, Result};
+
+const COMP_MAX_STACK_SIZE: usize = 1;
+const COMP_MAX_DAMAGE: usize = 2;
+const COMP_DAMAGE: usize = 3;
+const COMP_UNBREAKABLE: usize = 4;
+const COMP_ENCHANTMENTS: usize = 13;
+const COMP_REPAIR_COST: usize = 19;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotItem {
+    pub item_id: u32,
+    pub count: u32,
+    pub efficiency: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotChoice {
+    Hotbar(u8),
+    SwapFromInv { inv_slot: u8, hotbar_slot: u8 },
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenContainer {
+    pub id: usize,
+    pub state_id: i32,
+    pub slot_count: usize,
+    pub slots: Vec<Option<SlotItem>>,
+    /// its contents arrived (they come in a packet after the screen opens; read before, the chest
+    /// looked empty and the bot left it)
+    pub loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Inventory {
+    /// Player container slots `0..=45` (`36..=44` are hotbar `0..=8`, `9..=35` main, `45` offhand).
+    pub slots: [Option<SlotItem>; 46],
+    pub state_id: i32,
+    pub held_hotbar: u8,
+    pub haste_amp: Option<u8>,
+    pub fatigue_amp: Option<u8>,
+    pub efficiency_ench_id: Option<usize>,
+    pub open_container: Option<OpenContainer>,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            slots: [None; 46],
+            state_id: 0,
+            held_hotbar: 0,
+            haste_amp: None,
+            fatigue_amp: None,
+            efficiency_ench_id: None,
+            open_container: None,
+        }
+    }
+}
+
+impl Inventory {
+    pub fn hotbar_item(&self, hotbar: u8) -> Option<&SlotItem> {
+        let idx = 36 + usize::from(hotbar.min(8));
+        self.slots.get(idx).and_then(|s| s.as_ref())
+    }
+
+    #[allow(dead_code)]
+    pub fn held_item(&self) -> Option<&SlotItem> {
+        self.hotbar_item(self.held_hotbar)
+    }
+
+    pub fn apply_set_held_slot(&mut self, mut data: &[u8]) -> Result<()> {
+        let slot = num(&mut data)?;
+        self.held_hotbar = (slot.min(8)) as u8;
+        Ok(())
+    }
+
+    pub fn apply_open_screen(&mut self, mut data: &[u8]) -> Result<()> {
+        let cid = num(&mut data)?;
+        let menu_id = num(&mut data)?;
+        let slot_count = match menu_id {
+            0..=5 => (menu_id + 1) * 9,
+            6 | 7 => 9,
+            16 => 5,
+            20 => 27,
+            _ => 27,
+        };
+        self.open_container = Some(OpenContainer {
+            id: cid,
+            state_id: 0,
+            slot_count,
+            slots: vec![None; slot_count + 36],
+            loaded: false,
+        });
+        Ok(())
+    }
+
+    pub fn apply_container_close(&mut self, mut data: &[u8]) -> Result<()> {
+        let cid = num(&mut data)?;
+        if self.open_container.as_ref().is_some_and(|c| c.id == cid || cid == 0) {
+            self.open_container = None;
+        }
+        Ok(())
+    }
+
+    /// An open container whose contents have arrived.
+    pub fn open_container_loaded(&self) -> bool {
+        self.open_container.as_ref().is_some_and(|c| c.loaded)
+    }
+
+    pub fn open_container_id(&self) -> Option<usize> {
+        self.open_container.as_ref().map(|c| c.id)
+    }
+
+    pub fn apply_set_content(&mut self, mut data: &[u8]) -> Result<()> {
+        let cid = num(&mut data)?;
+        let sid = num(&mut data)? as i32;
+        let len = num(&mut data)?;
+        if cid != 0 {
+            if let Some(oc) = self.open_container.as_mut().filter(|c| c.id == cid) {
+                oc.state_id = sid;
+                oc.loaded = true;
+                if len > oc.slots.len() {
+                    oc.slots.resize(len, None);
+                }
+                for i in 0..len {
+                    let (stack, patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+                    if i < oc.slots.len() {
+                        oc.slots[i] = stack;
+                    }
+                    if i >= oc.slot_count {
+                        let pk = i - oc.slot_count;
+                        if pk < 36 {
+                            self.slots[9 + pk] = stack;
+                        }
+                    }
+                    if !patch_ok {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.state_id = sid;
+        let mut parsed_all = true;
+        for i in 0..len {
+            let (stack, patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+            if i < self.slots.len() {
+                self.slots[i] = stack;
+            }
+            if !patch_ok {
+                parsed_all = false;
+                break;
+            }
+        }
+        if !parsed_all {
+            // Remaining stacks had an unknown un-delimited component type; earlier slots stay valid.
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    pub fn apply_set_slot(&mut self, mut data: &[u8]) -> Result<()> {
+        let cid = num(&mut data)?;
+        let sid = num(&mut data)? as i32;
+        let slot = read_i16(&mut data)?;
+        if cid != 0 {
+            if let Some(oc) = self.open_container.as_mut().filter(|c| c.id == cid) {
+                oc.state_id = sid;
+                if slot >= 0 {
+                    let u = slot as usize;
+                    if u < oc.slots.len() {
+                        let (stack, _patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+                        oc.slots[u] = stack;
+                        if u >= oc.slot_count {
+                            let pk = u - oc.slot_count;
+                            if pk < 36 {
+                                self.slots[9 + pk] = stack;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.state_id = sid;
+        if slot >= 0 && (slot as usize) < self.slots.len() {
+            let (stack, _patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+            self.slots[slot as usize] = stack;
+        }
+        Ok(())
+    }
+
+    pub fn apply_set_player_inventory(&mut self, mut data: &[u8]) -> Result<()> {
+        let player_slot = num(&mut data)?;
+        let (stack, _patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+        let container_slot = match player_slot {
+            0..=8 => Some(36 + player_slot),
+            9..=35 => Some(player_slot),
+            40 => Some(45),
+            _ => None,
+        };
+        if let Some(idx) = container_slot {
+            self.slots[idx] = stack;
+        }
+        Ok(())
+    }
+
+    pub fn apply_update_mob_effect(&mut self, entity_id: i32, mut data: &[u8]) -> Result<()> {
+        let eid = num(&mut data)? as i32;
+        if eid != entity_id {
+            return Ok(());
+        }
+        let effect_id = num(&mut data)?;
+        let amp = num(&mut data)?.min(255) as u8;
+        if effect_id == MOB_EFFECT_HASTE {
+            self.haste_amp = Some(amp);
+        } else if effect_id == MOB_EFFECT_MINING_FATIGUE {
+            self.fatigue_amp = Some(amp);
+        }
+        Ok(())
+    }
+
+    pub fn apply_remove_mob_effect(&mut self, entity_id: i32, mut data: &[u8]) -> Result<()> {
+        let eid = num(&mut data)? as i32;
+        if eid != entity_id {
+            return Ok(());
+        }
+        let effect_id = num(&mut data)?;
+        if effect_id == MOB_EFFECT_HASTE {
+            self.haste_amp = None;
+        } else if effect_id == MOB_EFFECT_MINING_FATIGUE {
+            self.fatigue_amp = None;
+        }
+        Ok(())
+    }
+
+    pub fn best_tool_for(
+        &self,
+        block_state: u32,
+        on_ground: bool,
+        in_water: bool,
+    ) -> (Option<SlotChoice>, u64) {
+        let hand_ticks = break_ticks(
+            block_state,
+            None,
+            0,
+            self.haste_amp,
+            self.fatigue_amp,
+            on_ground,
+            in_water,
+        );
+        let mut best_ticks = hand_ticks;
+        let mut best_choice = None;
+
+        // First check held hotbar slot so ties keep the current selection.
+        let held = self.held_hotbar.min(8);
+        if let Some(item) = self.hotbar_item(held) {
+            let t = break_ticks(
+                block_state,
+                Some(item.item_id),
+                item.efficiency,
+                self.haste_amp,
+                self.fatigue_amp,
+                on_ground,
+                in_water,
+            );
+            if t < best_ticks {
+                best_ticks = t;
+                best_choice = Some(SlotChoice::Hotbar(held));
+            }
+        }
+
+        // Check remaining hotbar slots 0..=8.
+        for hb in 0u8..9 {
+            if hb == held {
+                continue;
+            }
+            if let Some(item) = self.hotbar_item(hb) {
+                let t = break_ticks(
+                    block_state,
+                    Some(item.item_id),
+                    item.efficiency,
+                    self.haste_amp,
+                    self.fatigue_amp,
+                    on_ground,
+                    in_water,
+                );
+                if t < best_ticks {
+                    best_ticks = t;
+                    best_choice = Some(SlotChoice::Hotbar(hb));
+                }
+            }
+        }
+
+        // Check main inventory 9..=35 if no hotbar slot beats it.
+        let swap_target = self.pick_swap_hotbar_slot();
+        for inv_idx in 9usize..=35 {
+            if let Some(item) = &self.slots[inv_idx] {
+                let t = break_ticks(
+                    block_state,
+                    Some(item.item_id),
+                    item.efficiency,
+                    self.haste_amp,
+                    self.fatigue_amp,
+                    on_ground,
+                    in_water,
+                );
+                if t < best_ticks {
+                    best_ticks = t;
+                    best_choice = Some(SlotChoice::SwapFromInv {
+                        inv_slot: inv_idx as u8,
+                        hotbar_slot: swap_target,
+                    });
+                }
+            }
+        }
+
+        (best_choice, best_ticks)
+    }
+
+    pub fn find_placeable_block(&self, preferred: Option<&str>) -> Option<SlotChoice> {
+        let pref = preferred.map(|s| s.strip_prefix("minecraft:").unwrap_or(s));
+        if let Some(p) = pref {
+            if let Some(choice) = self.find_matching_slot(|name| name == p) {
+                return Some(choice);
+            }
+        }
+        // Fallback preference order avoids spending rare/structural blocks when dirt/cobble exist.
+        for fallback in ["dirt", "cobblestone", "stone", "netherrack", "deepslate"] {
+            if let Some(choice) = self.find_matching_slot(|name| name == fallback) {
+                return Some(choice);
+            }
+        }
+        self.find_matching_slot(|_| true)
+    }
+
+    pub fn find_item_named(&self, name: &str) -> Option<SlotChoice> {
+        let target = name.strip_prefix("minecraft:").unwrap_or(name);
+        let is_ok = |st: &SlotItem| item_info(st.item_id).is_some_and(|info| info.name == target);
+        let held = self.held_hotbar.min(8);
+        if self.hotbar_item(held).is_some_and(is_ok) {
+            return Some(SlotChoice::Hotbar(held));
+        }
+        for hb in 0u8..9 {
+            if self.hotbar_item(hb).is_some_and(is_ok) {
+                return Some(SlotChoice::Hotbar(hb));
+            }
+        }
+        let swap_target = self.pick_swap_hotbar_slot();
+        for inv_idx in 9usize..=35 {
+            if self.slots[inv_idx].as_ref().is_some_and(is_ok) {
+                return Some(SlotChoice::SwapFromInv {
+                    inv_slot: inv_idx as u8,
+                    hotbar_slot: swap_target,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn find_exact_placeable_block(&self, exact_name: &str) -> Option<SlotChoice> {
+        let target = exact_name.strip_prefix("minecraft:").unwrap_or(exact_name);
+        self.find_matching_slot(|name| name == target)
+            .or_else(|| self.find_item_named(target))
+    }
+
+    pub fn best_weapon(&self) -> Option<SlotChoice> {
+        let score_of = |st: &SlotItem| -> u32 {
+            let Some(info) = item_info(st.item_id) else {
+                return 0;
+            };
+            match info.name {
+                "netherite_sword" => 120,
+                "diamond_sword" => 110,
+                "iron_sword" => 100,
+                "stone_sword" => 90,
+                "golden_sword" => 85,
+                "wooden_sword" => 80,
+                "netherite_axe" => 75,
+                "diamond_axe" => 70,
+                "iron_axe" => 65,
+                "stone_axe" => 60,
+                "golden_axe" => 55,
+                "wooden_axe" => 50,
+                _ => 0,
+            }
+        };
+        let mut best_score = 0u32;
+        let mut best: Option<SlotChoice> = None;
+        for hb in 0u8..9 {
+            if let Some(st) = self.hotbar_item(hb) {
+                let s = score_of(st);
+                if s > best_score {
+                    best_score = s;
+                    best = Some(SlotChoice::Hotbar(hb));
+                }
+            }
+        }
+        let swap_target = self.pick_swap_hotbar_slot();
+        for inv_idx in 9usize..=35 {
+            if let Some(st) = &self.slots[inv_idx] {
+                let s = score_of(st);
+                if s > best_score {
+                    best_score = s;
+                    best = Some(SlotChoice::SwapFromInv {
+                        inv_slot: inv_idx as u8,
+                        hotbar_slot: swap_target,
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    pub fn find_food(&self, health: f32) -> Option<(SlotChoice, bool)> {
+        let rank_food = |st: &SlotItem| -> u8 {
+            let Some(info) = item_info(st.item_id) else {
+                return 0;
+            };
+            if !info.is_food {
+                return 0;
+            }
+            if matches!(
+                info.name,
+                "rotten_flesh" | "spider_eye" | "poisonous_potato" | "pufferfish" | "chorus_fruit"
+            ) {
+                return 0;
+            }
+            if info.name == "golden_apple" || info.name == "enchanted_golden_apple" {
+                return if health <= 10.0 { 3 } else { 1 };
+            }
+            2
+        };
+        if let Some(off) = &self.slots[45] {
+            if rank_food(off) >= 2 {
+                return Some((SlotChoice::Hotbar(self.held_hotbar.min(8)), true));
+            }
+        }
+        let mut best_rank = 0u8;
+        let mut best: Option<SlotChoice> = None;
+        for hb in 0u8..9 {
+            if let Some(st) = self.hotbar_item(hb) {
+                let r = rank_food(st);
+                if r > best_rank {
+                    best_rank = r;
+                    best = Some(SlotChoice::Hotbar(hb));
+                }
+            }
+        }
+        let swap_target = self.pick_swap_hotbar_slot();
+        for inv_idx in 9usize..=35 {
+            if let Some(st) = &self.slots[inv_idx] {
+                let r = rank_food(st);
+                if r > best_rank {
+                    best_rank = r;
+                    best = Some(SlotChoice::SwapFromInv {
+                        inv_slot: inv_idx as u8,
+                        hotbar_slot: swap_target,
+                    });
+                }
+            }
+        }
+        best.map(|c| (c, false))
+    }
+
+    /// How many of a wanted kind the bot carries: a tool name counts its kind at any tier (an iron sword
+    /// for "diamond_sword"), "food" counts any good food, anything else its own name.
+    pub fn count_kind(&self, kind: &str) -> u32 {
+        let kind = kind.strip_prefix("minecraft:").unwrap_or(kind);
+        let cat = tool_category(kind);
+        (9..=45)
+            .filter_map(|i| self.slots.get(i).and_then(|s| s.as_ref()))
+            .filter_map(|st| item_info(st.item_id).map(|i| (st, i)))
+            .filter(|(_, i)| match cat {
+                Some(c) => tool_category(i.name) == Some(c),
+                None if kind == "food" => good_food(i.name, i.is_food),
+                None => i.name == kind,
+            })
+            .map(|(st, _)| st.count)
+            .sum()
+    }
+
+    /// Items in the main inventory, hotbar and offhand.
+    pub fn count_player_items(&self) -> u32 {
+        (9..=45).filter_map(|i| self.slots.get(i).and_then(|s| s.as_ref())).map(|s| s.count).sum()
+    }
+
+    /// Empty slots of the main inventory and hotbar.
+    pub fn free_player_slots(&self) -> u32 {
+        (9..=44).filter(|&i| self.slots.get(i).is_none_or(|s| s.is_none())).count() as u32
+    }
+
+    /// The best item in the open container for one of `kinds` (see count_kind): the highest tier of a tool
+    /// (netherite, diamond, iron, copper, stone, gold, wood), else the biggest stack.
+    pub fn best_container_take(&self, kinds: &[String]) -> Option<(usize, i32, i16, &'static str)> {
+        let oc = self.open_container.as_ref()?;
+        let mut best: Option<(u32, i16, &'static str)> = None;
+        for (idx, slot) in oc.slots.iter().take(oc.slot_count).enumerate() {
+            let Some(st) = slot else { continue };
+            let Some(info) = item_info(st.item_id) else { continue };
+            let cat = tool_category(info.name);
+            let score = kinds.iter().find_map(|k| {
+                let k = k.strip_prefix("minecraft:").unwrap_or(k);
+                match tool_category(k) {
+                    Some(c) if cat == Some(c) => Some(1000 + tool_tier(info.name)),
+                    Some(_) => None,
+                    None if k == "food" && good_food(info.name, info.is_food) => Some(st.count),
+                    None if k == info.name => Some(st.count),
+                    None => None,
+                }
+            });
+            let Some(score) = score else { continue };
+            if best.is_none_or(|b| score > b.0) {
+                best = Some((score, idx as i16, info.name));
+            }
+        }
+        best.map(|(_, slot, name)| (oc.id, oc.state_id, slot, name))
+    }
+
+    /// A player slot (in the open container's numbering) to put away on a dump trip: not a tool, armour,
+    /// food, bucket, bow or arrow, and not one of the `keep` blocks; the container must have room for it.
+    pub fn trip_dump_slot(&self, keep: &[String]) -> Option<(usize, i32, i16, &'static str)> {
+        let oc = self.open_container.as_ref()?;
+        for pk in 0..36usize {
+            let oc_idx = oc.slot_count + pk;
+            let st_opt = oc
+                .slots
+                .get(oc_idx)
+                .and_then(|s| s.as_ref())
+                .or_else(|| self.slots.get(9 + pk).and_then(|s| s.as_ref()));
+            let Some(st) = st_opt else { continue };
+            let Some(info) = item_info(st.item_id) else { continue };
+            if !is_dumpable_item(st)
+                || matches!(info.name, "bow" | "crossbow" | "arrow" | "spectral_arrow")
+                || keep.iter().any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == info.name)
+            {
+                continue;
+            }
+            if self.container_has_space_for(st.item_id) {
+                return Some((oc.id, oc.state_id, oc_idx as i16, info.name));
+            }
+        }
+        None
+    }
+
+    /// Something a dump trip would put away (see trip_dump_slot).
+    pub fn has_trip_dumpable(&self, keep: &[String]) -> bool {
+        (9usize..=44)
+            .filter_map(|idx| self.slots.get(idx).and_then(|s| s.as_ref()))
+            .any(|st| {
+                is_dumpable_item(st)
+                    && item_info(st.item_id).is_some_and(|i| {
+                        !matches!(i.name, "bow" | "crossbow" | "arrow" | "spectral_arrow")
+                            && !keep.iter().any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == i.name)
+                    })
+            })
+    }
+
+    pub fn find_container_item(&self, item_name: &str) -> Option<(usize, i32, i16, u32)> {
+        let oc = self.open_container.as_ref()?;
+        let target = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+        for (idx, slot) in oc.slots.iter().take(oc.slot_count).enumerate() {
+            if let Some(st) = slot {
+                if item_info(st.item_id).is_some_and(|i| i.name == target) {
+                    return Some((oc.id, oc.state_id, idx as i16, st.count));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn container_has_space_for(&self, item_id: u32) -> bool {
+        let Some(oc) = self.open_container.as_ref() else {
+            return false;
+        };
+        oc.slots.iter().take(oc.slot_count).any(|slot| match slot {
+            None => true,
+            Some(st) => st.item_id == item_id && st.count < 64,
+        })
+    }
+
+    pub fn has_dumpable_player_items(&self) -> bool {
+        (9usize..=44)
+            .filter_map(|idx| self.slots.get(idx).and_then(|s| s.as_ref()))
+            .any(|st| is_dumpable_item(st))
+    }
+
+    pub fn find_dumpable_player_slot_in_container(&self) -> Option<(usize, i32, i16)> {
+        let oc = self.open_container.as_ref()?;
+        for pk in 0..36usize {
+            let oc_idx = oc.slot_count + pk;
+            let st_opt = oc
+                .slots
+                .get(oc_idx)
+                .and_then(|s| s.as_ref())
+                .or_else(|| self.slots.get(9 + pk).and_then(|s| s.as_ref()));
+            if let Some(st) = st_opt {
+                if is_dumpable_item(st) && self.container_has_space_for(st.item_id) {
+                    return Some((oc.id, oc.state_id, oc_idx as i16));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_placeable_block(&self, preferred: Option<&str>) -> bool {
+        self.find_placeable_block(preferred).is_some()
+    }
+
+    #[allow(dead_code)]
+    /// Items dump() would put away (everything but tools, armour, food, buckets).
+    pub fn count_dumpable(&self) -> u32 {
+        (9usize..=44)
+            .filter_map(|idx| self.slots.get(idx).and_then(|s| s.as_ref()))
+            .filter(|st| is_dumpable_item(st))
+            .map(|st| st.count)
+            .sum()
+    }
+
+    pub fn count_item_named(&self, name: &str) -> u32 {
+        let target = name.strip_prefix("minecraft:").unwrap_or(name);
+        (9..=45)
+            .filter_map(|idx| self.slots.get(idx).and_then(|s| s.as_ref()))
+            .filter(|st| item_info(st.item_id).is_some_and(|i| i.name == target))
+            .map(|st| st.count)
+            .sum()
+    }
+
+    pub fn consume_one_hotbar(&mut self, hotbar_slot: u8) {
+        let idx = 36 + usize::from(hotbar_slot.min(8));
+        if let Some(st) = &mut self.slots[idx] {
+            if st.count <= 1 {
+                self.slots[idx] = None;
+            } else {
+                st.count -= 1;
+            }
+        }
+    }
+
+    pub fn apply_local_swap(&mut self, inv_slot: u8, hotbar_slot: u8) {
+        let a = usize::from(inv_slot);
+        let b = 36 + usize::from(hotbar_slot.min(8));
+        if a < self.slots.len() && b < self.slots.len() {
+            self.slots.swap(a, b);
+        }
+    }
+
+    fn find_matching_slot(&self, pred: impl Fn(&str) -> bool) -> Option<SlotChoice> {
+        let is_ok = |st: &SlotItem| {
+            item_info(st.item_id)
+                .is_some_and(|info| info.is_solid_placeable && pred(info.name))
+        };
+        let held = self.held_hotbar.min(8);
+        if self.hotbar_item(held).is_some_and(is_ok) {
+            return Some(SlotChoice::Hotbar(held));
+        }
+        for hb in 0u8..9 {
+            if self.hotbar_item(hb).is_some_and(is_ok) {
+                return Some(SlotChoice::Hotbar(hb));
+            }
+        }
+        let swap_target = self.pick_swap_hotbar_slot();
+        for inv_idx in 9usize..=35 {
+            if self.slots[inv_idx].as_ref().is_some_and(is_ok) {
+                return Some(SlotChoice::SwapFromInv {
+                    inv_slot: inv_idx as u8,
+                    hotbar_slot: swap_target,
+                });
+            }
+        }
+        None
+    }
+
+    fn pick_swap_hotbar_slot(&self) -> u8 {
+        for hb in (0u8..9).rev() {
+            if self.hotbar_item(hb).is_none() {
+                return hb;
+            }
+        }
+        for hb in (0u8..9).rev() {
+            let is_tool = self
+                .hotbar_item(hb)
+                .and_then(|s| item_info(s.item_id))
+                .is_some_and(|i| i.tool != crate::registry::ToolKind::None || i.is_food);
+            if !is_tool {
+                return hb;
+            }
+        }
+        8
+    }
+}
+
+fn is_dumpable_item(st: &SlotItem) -> bool {
+    let Some(info) = item_info(st.item_id) else {
+        return false;
+    };
+    if info.tool != ToolKind::None || info.is_food {
+        return false;
+    }
+    if info.name.ends_with("_sword")
+        || info.name.ends_with("_helmet")
+        || info.name.ends_with("_chestplate")
+        || info.name.ends_with("_leggings")
+        || info.name.ends_with("_boots")
+    {
+        return false;
+    }
+    !matches!(
+        info.name,
+        "water_bucket" | "bucket" | "shield" | "totem_of_undying" | "torch"
+    )
+}
+
+fn decode_item_stack(
+    b: &mut &[u8],
+    efficiency_ench_id: Option<usize>,
+) -> Result<(Option<SlotItem>, bool)> {
+    let count = num(b)? as u32;
+    if count == 0 {
+        return Ok((None, true));
+    }
+    let item_id = num(b)? as u32;
+    let added = num(b)?;
+    let removed = num(b)?;
+    let mut efficiency = 0u8;
+    let mut patch_ok = true;
+
+    for _ in 0..added {
+        let comp_id = num(b)?;
+        match comp_id {
+            COMP_MAX_STACK_SIZE | COMP_MAX_DAMAGE | COMP_DAMAGE | COMP_REPAIR_COST => {
+                let _ = num(b)?;
+            }
+            COMP_UNBREAKABLE => {}
+            COMP_ENCHANTMENTS => {
+                let n = num(b)?;
+                for _ in 0..n {
+                    let ench_id = num(b)?;
+                    let lvl = num(b)?;
+                    if efficiency_ench_id.is_some_and(|id| id == ench_id) {
+                        efficiency = lvl.min(255) as u8;
+                    }
+                }
+            }
+            _ => {
+                patch_ok = false;
+                break;
+            }
+        }
+    }
+    if patch_ok {
+        for _ in 0..removed {
+            let _ = num(b)?;
+        }
+    }
+
+    Ok((
+        Some(SlotItem {
+            item_id,
+            count,
+            efficiency,
+        }),
+        patch_ok,
+    ))
+}
+
+pub fn decode_login_entity_id(mut data: &[u8]) -> Result<i32> {
+    ensure!(data.len() >= 4, "truncated login packet");
+    let raw = [data[0], data[1], data[2], data[3]];
+    let _ = read_u8(&mut data)?;
+    Ok(i32::from_be_bytes(raw))
+}
+
+pub fn tool_category(name: &str) -> Option<&'static str> {
+    if name.ends_with("_pickaxe") {
+        Some("pickaxe")
+    } else if name.ends_with("_shovel") {
+        Some("shovel")
+    } else if name.ends_with("_axe") {
+        Some("axe")
+    } else if name.ends_with("_sword") {
+        Some("sword")
+    } else {
+        None
+    }
+}
+
+pub fn tool_tier(name: &str) -> u32 {
+    match name.split('_').next().unwrap_or("") {
+        "netherite" => 60,
+        "diamond" => 50,
+        "iron" => 40,
+        "copper" => 35,
+        "stone" => 30,
+        "golden" => 20,
+        "wooden" => 10,
+        _ => 5,
+    }
+}
+
+fn good_food(name: &str, is_food: bool) -> bool {
+    is_food && !matches!(name, "rotten_flesh" | "spider_eye" | "poisonous_potato" | "pufferfish" | "chorus_fruit")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::find_block_by_name;
+    use crate::registry::find_item_by_name;
+    use crate::wire::var;
+
+    #[test]
+    fn picks_best_tool_and_swaps_from_main_inventory() {
+        let mut inv = Inventory::default();
+        let dirt = find_block_by_name("dirt").unwrap().start_id;
+        let stone = find_block_by_name("stone").unwrap().start_id;
+        let dpick = find_item_by_name("diamond_pickaxe").unwrap().id;
+        let dshovel = find_item_by_name("diamond_shovel").unwrap().id;
+        let bread = find_item_by_name("bread").unwrap().id;
+
+        inv.slots[36] = Some(SlotItem {
+            item_id: dpick,
+            count: 1,
+            efficiency: 5,
+        });
+        inv.slots[37] = Some(SlotItem {
+            item_id: bread,
+            count: 8,
+            efficiency: 0,
+        });
+        inv.slots[12] = Some(SlotItem {
+            item_id: dshovel,
+            count: 1,
+            efficiency: 5,
+        });
+
+        let (choice_stone, t_stone) = inv.best_tool_for(stone, true, false);
+        assert_eq!(choice_stone, Some(SlotChoice::Hotbar(0)));
+        assert_eq!(t_stone, 2);
+
+        let (choice_dirt, t_dirt) = inv.best_tool_for(dirt, true, false);
+        assert!(matches!(
+            choice_dirt,
+            Some(SlotChoice::SwapFromInv { inv_slot: 12, .. })
+        ));
+        assert_eq!(t_dirt, 1);
+    }
+
+    #[test]
+    fn decodes_set_slot_with_unbreakable_and_enchantments() {
+        let mut inv = Inventory {
+            efficiency_ench_id: Some(7),
+            ..Default::default()
+        };
+        let dpick = find_item_by_name("diamond_pickaxe").unwrap().id as usize;
+        // container_id=0, state_id=4, slot=36, count=1, item=dpick, added=2 (UNBREAKABLE=4, ENCHANTMENTS=13), removed=0
+        let mut pkt = Vec::new();
+        pkt.extend(var(0));
+        pkt.extend(var(4));
+        pkt.extend(36i16.to_be_bytes());
+        pkt.extend(var(1));
+        pkt.extend(var(dpick));
+        pkt.extend(var(2));
+        pkt.extend(var(0));
+        pkt.extend(var(COMP_UNBREAKABLE));
+        pkt.extend(var(COMP_ENCHANTMENTS));
+        pkt.extend(var(1));
+        pkt.extend(var(7));
+        pkt.extend(var(5));
+
+        inv.apply_set_slot(&pkt).unwrap();
+        let st = inv.hotbar_item(0).unwrap();
+        assert_eq!(st.item_id, dpick as u32);
+        assert_eq!(st.efficiency, 5);
+    }
+
+    #[test]
+    fn counts_kinds_at_any_tier_and_takes_the_best_tier_there_is() {
+        let mut inv = Inventory::default();
+        let id = |n: &str| find_item_by_name(n).unwrap().id;
+        inv.slots[36] = Some(SlotItem { item_id: id("stone_pickaxe"), count: 1, efficiency: 0 });
+        inv.slots[10] = Some(SlotItem { item_id: id("bread"), count: 5, efficiency: 0 });
+        assert_eq!(inv.count_kind("diamond_pickaxe"), 1);
+        assert_eq!(inv.count_kind("diamond_sword"), 0);
+        assert_eq!(inv.count_kind("food"), 5);
+        assert_eq!(inv.count_kind("minecraft:bread"), 5);
+        assert_eq!(inv.free_player_slots(), 34);
+        assert_eq!(tool_tier("iron_sword"), 40);
+        assert!(tool_tier("diamond_sword") > tool_tier("copper_sword"));
+        assert_eq!(tool_category("diamond_pickaxe"), Some("pickaxe"));
+        assert_eq!(tool_category("golden_axe"), Some("axe"));
+    }
+
+    #[test]
+    fn best_weapon_food_and_open_container_dump_and_take() {
+        let mut inv = Inventory::default();
+        let dpick = find_item_by_name("diamond_pickaxe").unwrap().id;
+        let isword = find_item_by_name("iron_sword").unwrap().id;
+        let bread = find_item_by_name("bread").unwrap().id;
+        let gapple = find_item_by_name("golden_apple").unwrap().id;
+        let tuff = find_item_by_name("tuff").unwrap().id;
+        let sapling = find_item_by_name("oak_sapling").unwrap().id;
+
+        inv.slots[36] = Some(SlotItem { item_id: dpick, count: 1, efficiency: 0 });
+        inv.slots[10] = Some(SlotItem { item_id: isword, count: 1, efficiency: 0 });
+        inv.slots[11] = Some(SlotItem { item_id: gapple, count: 2, efficiency: 0 });
+        inv.slots[37] = Some(SlotItem { item_id: bread, count: 12, efficiency: 0 });
+        inv.slots[12] = Some(SlotItem { item_id: tuff, count: 64, efficiency: 0 });
+
+        assert!(matches!(inv.best_weapon(), Some(SlotChoice::SwapFromInv { inv_slot: 10, .. })));
+        assert_eq!(inv.find_food(20.0), Some((SlotChoice::Hotbar(1), false)));
+
+        // Open generic_9x3 chest (cid=3, menu=2 => 27 slots + 36 player slots)
+        let mut open_pkt = Vec::new();
+        open_pkt.extend(var(3));
+        open_pkt.extend(var(2));
+        inv.apply_open_screen(&open_pkt).unwrap();
+        assert_eq!(inv.open_container_id(), Some(3));
+
+        // Populate chest with 1 sapling in slot 0 and 1 tuff in slot 26; slot 1..=25 empty.
+        let oc = inv.open_container.as_mut().unwrap();
+        oc.slots[0] = Some(SlotItem { item_id: sapling, count: 64, efficiency: 0 });
+        oc.slots[27 + (12 - 9)] = inv.slots[12];
+        assert!(inv.has_dumpable_player_items());
+        let dump_choice = inv.find_dumpable_player_slot_in_container().unwrap();
+        assert_eq!(dump_choice, (3, 0, (27 + 3) as i16));
+        assert_eq!(inv.find_container_item("oak_sapling"), Some((3, 0, 0, 64)));
+    }
+}
