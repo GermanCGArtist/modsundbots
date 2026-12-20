@@ -93,6 +93,20 @@ impl WallState {
         }
     }
 
+    pub fn task_progress(&mut self, status: &mub_core::InstanceStatus) -> Option<(&str, f32)> {
+        self.telemetry_cache.update(
+            status,
+            self.disk_telemetry.get(&status.profile_id),
+            self.disk_telemetry_rev,
+        );
+        let (_, telemetry) = self.telemetry_cache.get(&status.profile_id)?;
+        let telemetry = telemetry?;
+        Some((
+            telemetry.objective.as_deref().unwrap_or("Bot task"),
+            telemetry.progress?,
+        ))
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &AppCtx<'_>) -> Vec<WallAction> {
         let mut actions = Vec::new();
         let palette = ctx.palette;

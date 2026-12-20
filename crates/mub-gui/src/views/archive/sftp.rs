@@ -926,11 +926,7 @@ impl ArchiveViewState {
         });
     }
 
-    pub(super) fn handle_sftp_progress(
-        &mut self,
-        ev: SftpProgressEvent,
-        actions: &mut Vec<ArchiveAction>,
-    ) {
+    pub(super) fn handle_sftp_progress(&mut self, ev: SftpProgressEvent) {
         match ev {
             SftpProgressEvent::Scanning {
                 files_found,
@@ -976,8 +972,7 @@ impl ArchiveViewState {
                     format_bytes(bytes_done),
                     format_bytes(bytes_total)
                 );
-                self.restic_active = Some(("SFTP DOWNLOAD".into(), pct, detail.clone()));
-                actions.push(ArchiveAction::TaskProgress(Some((pct, detail))));
+                self.restic_active = Some(("SFTP DOWNLOAD".into(), pct, detail));
             }
             SftpProgressEvent::Log(msg) => {
                 self.push_log(msg);
@@ -2632,9 +2627,12 @@ impl ArchiveViewState {
                 ui.radio_value(
                     &mut self.sftp.archive_single_mode,
                     false,
-                    "Multiple Snapshots (auto-scan downloaded .zip / Day_* folders)",
+                    "One snapshot per ZIP or Day_* folder",
                 );
 
+                if !self.sftp.archive_single_mode {
+                    ui.label("Dated ZIPs are archived oldest first and continue the repository’s day numbering.");
+                }
                 if self.sftp.archive_single_mode {
                     ui.add_space(6.0);
                     ui.label(

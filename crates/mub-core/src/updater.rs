@@ -173,34 +173,7 @@ fn select_asset<'a>(assets: &'a [GhAsset], running_bin_name: &str) -> Option<&'a
 
 /// Checks GitHub Releases for the latest version of ModsUndBots.
 pub async fn check_for_updates(github_token: Option<&str>) -> Result<UpdateCheckResult> {
-    let client = http::api_client()?;
-    let url = format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
-
-    let mut req = client
-        .get(&url)
-        .header(USER_AGENT, http::USER_AGENT)
-        .header(ACCEPT, "application/vnd.github+json");
-
-    let token = github_token.map(str::trim).filter(|t| !t.is_empty());
-    if let Some(tok) = token {
-        req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-    }
-
-    let resp = req.send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let detail = if matches!(status.as_u16(), 401 | 403 | 404) && token.is_none() {
-            format!(
-                "GitHub returned {status}. Because {GITHUB_OWNER}/{GITHUB_REPO} is private, configure a GitHub Personal Access Token (repo / Contents: Read) in Settings -> App Updates or set MUB_GITHUB_TOKEN."
-            )
-        } else {
-            let body = resp.text().await.unwrap_or_default();
-            format!("GitHub update check failed ({status}): {body}")
-        };
-        return Err(MubError::Update(detail));
-    }
-
-    let release: GhRelease = resp.json().await?;
+    let release = fetch_release("latest", github_token).await?;
     let latest_version = release.tag_name.trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_version(CURRENT_VERSION, &release.tag_name);
 
@@ -226,6 +199,34 @@ pub async fn check_for_updates(github_token: Option<&str>) -> Result<UpdateCheck
     })
 }
 
+async fn fetch_release(release: &str, github_token: Option<&str>) -> Result<GhRelease> {
+    let client = http::api_client()?;
+    let url =
+        format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/{release}");
+    let mut req = client
+        .get(url)
+        .header(USER_AGENT, http::USER_AGENT)
+        .header(ACCEPT, "application/vnd.github+json");
+    let token = github_token.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let detail = if matches!(status.as_u16(), 401 | 403 | 404) && token.is_none() {
+            format!(
+                "GitHub returned {status}. For private releases, configure a GitHub token with Contents read access in Config → App Updates or set MUB_GITHUB_TOKEN."
+            )
+        } else {
+            let body = resp.text().await.unwrap_or_default();
+            format!("GitHub release request failed ({status}): {body}")
+        };
+        return Err(MubError::Update(detail));
+    }
+    Ok(resp.json().await?)
+}
+
 /// Downloads the release asset for the current OS/arch and replaces the running binary
 /// (plus sibling `mub` / `modsundbots` binary if present in the same directory).
 pub async fn download_and_install_update(
@@ -244,40 +245,13 @@ pub async fn download_and_install_update(
         })?
         .to_string();
 
-    let token = github_token.map(str::trim).filter(|t| !t.is_empty());
-    let client = http::download_client()?;
-
-    let bytes = if let (Some(tok), Some(api_url)) = (token, check.asset_api_url.as_deref()) {
-        let resp = client
-            .get(api_url)
-            .header(USER_AGENT, http::USER_AGENT)
-            .header(ACCEPT, "application/octet-stream")
-            .header(AUTHORIZATION, format!("Bearer {tok}"))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(MubError::Update(format!(
-                "Failed to download update asset ({asset_name}): HTTP {}",
-                resp.status()
-            )));
-        }
-        resp.bytes().await?.to_vec()
-    } else if let Some(dl_url) = check.asset_download_url.as_deref() {
-        let resp = client
-            .get(dl_url)
-            .header(USER_AGENT, http::USER_AGENT)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(MubError::Update(format!(
-                "Failed to download update asset ({asset_name}): HTTP {}",
-                resp.status()
-            )));
-        }
-        resp.bytes().await?.to_vec()
-    } else {
-        return Err(MubError::Update("Release asset has no download URL".into()));
-    };
+    let bytes = download_release_asset(
+        &asset_name,
+        check.asset_api_url.as_deref(),
+        check.asset_download_url.as_deref(),
+        github_token,
+    )
+    .await?;
 
     let new_version = check.latest_version.clone();
     tokio::task::spawn_blocking(move || -> Result<InstalledUpdateResult> {
@@ -295,6 +269,93 @@ pub async fn download_and_install_update(
     })
     .await
     .map_err(|e| MubError::Update(format!("Update install task failed: {e}")))?
+}
+
+async fn download_release_asset(
+    asset_name: &str,
+    api_url: Option<&str>,
+    download_url: Option<&str>,
+    github_token: Option<&str>,
+) -> Result<Vec<u8>> {
+    let token = github_token.map(str::trim).filter(|t| !t.is_empty());
+    let client = http::download_client()?;
+
+    let bytes = if let (Some(tok), Some(api_url)) = (token, api_url) {
+        let resp = client
+            .get(api_url)
+            .header(USER_AGENT, http::USER_AGENT)
+            .header(ACCEPT, "application/octet-stream")
+            .header(AUTHORIZATION, format!("Bearer {tok}"))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(MubError::Update(format!(
+                "Failed to download update asset ({asset_name}): HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.bytes().await?.to_vec()
+    } else if let Some(dl_url) = download_url {
+        let resp = client
+            .get(dl_url)
+            .header(USER_AGENT, http::USER_AGENT)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(MubError::Update(format!(
+                "Failed to download update asset ({asset_name}): HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.bytes().await?.to_vec()
+    } else {
+        return Err(MubError::Update("Release asset has no download URL".into()));
+    };
+
+    Ok(bytes)
+}
+
+/// Installs only the viewer from the release matching this launcher.
+pub async fn install_manhattan_viewer(github_token: Option<&str>) -> Result<()> {
+    let path = crate::viewer::executable_path()?;
+    if path.is_file() {
+        return Ok(());
+    }
+
+    let tag = format!("v{CURRENT_VERSION}");
+    let release = fetch_release(&format!("tags/{tag}"), github_token).await?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| cfg!(windows) && asset.name == name)
+        .or_else(|| {
+            select_asset(&release.assets, "modsundbots")
+                .filter(|asset| asset.name.ends_with(".zip") || asset.name.ends_with(".tar.gz"))
+        })
+        .ok_or_else(|| MubError::Update(format!("No compatible viewer package in {tag}")))?;
+    let bytes = download_release_asset(
+        &asset.name,
+        Some(&asset.url),
+        Some(&asset.browser_download_url),
+        github_token,
+    )
+    .await?;
+    let asset_name = asset.name.clone();
+    let name = name.into_owned();
+    tokio::task::spawn_blocking(move || {
+        let binaries = extract_binaries_from_asset(&asset_name, &bytes)?;
+        let (_, viewer) = binaries
+            .into_iter()
+            .find(|(binary, bytes)| binary == &name && !bytes.is_empty())
+            .ok_or_else(|| MubError::Update(format!("{asset_name} did not contain {name}")))?;
+        if !path.is_file() {
+            replace_binary_atomically(&path, &viewer)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| MubError::Update(format!("Viewer install task failed: {e}")))?
 }
 
 fn install_extracted_binaries(

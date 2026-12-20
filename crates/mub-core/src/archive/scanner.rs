@@ -9,13 +9,17 @@ use crate::fs_util::dir_size_bytes;
 
 use super::{ArchiveItemMode, ArchiveQueueItem};
 
-fn parse_day_number(name: &str) -> Option<u64> {
-    let lower = name.to_ascii_lowercase();
-    let rest = lower.strip_prefix("day_")?;
-    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+pub(crate) fn day_digits(name: &str) -> Option<&str> {
+    let (prefix, rest) = name.split_once('_')?;
+    if !prefix.eq_ignore_ascii_case("day") {
         return None;
     }
-    rest.parse::<u64>().ok()
+    let digits = rest.split('_').next()?;
+    (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then_some(digits)
+}
+
+pub fn parse_day_number(name: &str) -> Option<u64> {
+    day_digits(name)?.parse().ok()
 }
 
 pub fn compare_day_labels(a: &str, b: &str) -> std::cmp::Ordering {

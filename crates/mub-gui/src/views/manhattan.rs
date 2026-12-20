@@ -280,6 +280,7 @@ impl MubApp {
 
     fn ui_manhattan_bots(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
         let mut settings_dirty = false;
+        let bot_snapshots = self.manhattan_mgr.snapshots();
         let mut launch_list: Vec<Account> = Vec::new();
         let mut stop_ids: Vec<String> = Vec::new();
         let mut stop_all_clicked = false;
@@ -639,45 +640,50 @@ impl MubApp {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                let sel_count = self.manhattan_view.selected_accounts.len();
-                let start_sel_lbl = format!("[▶] START SELECTED ({sel_count})");
-                if theme::term_button(ui, palette, &start_sel_lbl, ButtonTone::Bot).clicked() {
-                    for acc in &self.accounts.accounts {
-                        if self.manhattan_view.selected_accounts.contains(&acc.id) {
-                            launch_list.push(acc.clone());
-                        }
-                    }
-                    if launch_list.is_empty() {
-                        self.push_toast(ToastTone::Warn, "Select one or more MUB accounts first.");
-                    }
-                }
-                if theme::term_button(ui, palette, "[▶] START ALL BOTS", ButtonTone::Player)
-                    .clicked()
-                {
-                    for acc in &self.accounts.accounts {
-                        if acc.role == AccountRole::Bot {
-                            launch_list.push(acc.clone());
-                        }
-                    }
-                    if launch_list.is_empty() {
-                        self.push_toast(
-                            ToastTone::Warn,
-                            "No accounts marked with role BOT in 04 ACCOUNTS.",
-                        );
+                let idle_accounts: Vec<_> = self
+                    .accounts
+                    .accounts
+                    .iter()
+                    .filter(|account| {
+                        !bot_snapshots
+                            .iter()
+                            .any(|bot| bot.account_id == account.id && bot.state.is_active())
+                    })
+                    .collect();
+                let selected: Vec<_> = idle_accounts
+                    .iter()
+                    .copied()
+                    .filter(|account| self.manhattan_view.selected_accounts.contains(&account.id))
+                    .collect();
+                let bots: Vec<_> = idle_accounts
+                    .into_iter()
+                    .filter(|account| account.role == AccountRole::Bot)
+                    .collect();
+                for (label, accounts, tone) in [
+                    ("Start selected", selected, ButtonTone::Bot),
+                    ("Start available bots", bots, ButtonTone::Player),
+                ] {
+                    if !accounts.is_empty()
+                        && theme::term_button(
+                            ui,
+                            palette,
+                            &format!("{label} ({})", accounts.len()),
+                            tone,
+                        )
+                        .clicked()
+                    {
+                        launch_list.extend(accounts.into_iter().cloned());
                     }
                 }
                 let running = self.manhattan_mgr.running_count();
-                if theme::term_button(
-                    ui,
-                    palette,
-                    &format!("[■] STOP ALL ({running})"),
-                    if running > 0 {
-                        ButtonTone::Danger
-                    } else {
-                        ButtonTone::Secondary
-                    },
-                )
-                .clicked()
+                if running > 0
+                    && theme::term_button(
+                        ui,
+                        palette,
+                        &format!("Stop all ({running})"),
+                        ButtonTone::Danger,
+                    )
+                    .clicked()
                 {
                     stop_all_clicked = true;
                 }
@@ -722,7 +728,7 @@ impl MubApp {
                 .add(egui::Slider::new(&mut s.view_background, 1..=60).text("Background FPS"))
                 .changed();
         });
-        let snapshots: Vec<BotStatusSnapshot> = self.manhattan_mgr.snapshots();
+        let snapshots = bot_snapshots;
         let snap_by_id: std::collections::HashMap<&str, &BotStatusSnapshot> = snapshots
             .iter()
             .map(|s| (s.account_id.as_str(), s))

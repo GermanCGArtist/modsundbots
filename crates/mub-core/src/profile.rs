@@ -279,6 +279,10 @@ impl ProfileStore {
     }
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 fn default_theme_palette() -> String {
     "synth_terminal".to_string()
 }
@@ -310,6 +314,12 @@ pub struct LauncherSettings {
     #[serde(default = "default_theme_palette")]
     pub theme_palette: String,
     #[serde(default)]
+    pub ui_colors: std::collections::BTreeMap<String, [u8; 4]>,
+    #[serde(default)]
+    pub ui_font: String,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default)]
     pub curseforge_api_key: String,
     #[serde(default)]
     pub github_update_token: String,
@@ -336,6 +346,9 @@ impl Default for LauncherSettings {
             batch_launch_stagger_ms: 0,
             max_concurrent_downloads: 16,
             theme_palette: default_theme_palette(),
+            ui_colors: Default::default(),
+            ui_font: String::new(),
+            ui_scale: default_ui_scale(),
             curseforge_api_key: String::new(),
             github_update_token: String::new(),
             github_mod_repos: Vec::new(),

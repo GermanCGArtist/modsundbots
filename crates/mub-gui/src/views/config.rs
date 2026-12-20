@@ -5,7 +5,7 @@ use mub_core::{
 };
 
 use crate::app::{BgEvent, CfKeyStatus, MubApp, ToastTone};
-use crate::widgets::theme::{self, ButtonTone, Palette, ThemePreset};
+use crate::widgets::theme::{self, ButtonTone, Palette};
 
 impl MubApp {
     pub fn ui_config(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
@@ -16,54 +16,16 @@ impl MubApp {
                 .strong()
                 .color(palette.ink),
         );
-        ui.label(
-            RichText::new(
-                "Terminal color palettes, API tokens (CurseForge & GitHub), Java auto-detection, and swarm tuning.",
-            )
-            .monospace()
-            .size(11.5)
-            .color(palette.ink_muted),
-        );
         theme::term_divider(ui, palette);
         ui.add_space(4.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // 1. Terminal Color Palettes (persisted immediately)
-            theme::term_surface(ui, palette, |ui| {
-                ui.set_width(ui.available_width());
-                theme::section_header(
-                    ui,
-                    palette,
-                    "TERMINAL COLOR PALETTE (PERSISTED)",
-                    palette.focus,
-                );
-                ui.add_space(8.0);
-                let mut chosen = self.theme_preset;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                    for preset in ThemePreset::ALL {
-                        if theme::theme_swatch_card(
-                            ui,
-                            palette,
-                            preset,
-                            self.theme_preset == preset,
-                        )
-                        .clicked()
-                        {
-                            chosen = preset;
-                        }
-                    }
-                });
-                if chosen != self.theme_preset {
-                    self.set_theme_preset(ctx, chosen);
-                }
+            self.render_app_updates_card(ui, ctx, palette);
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new("Appearance").show(ui, |ui| {
+                self.ui_appearance(ui, ctx, palette);
             });
-
-            ui.add_space(10.0);
-
-            // 2. API Tokens (CurseForge & GitHub) + Java & Swarm Engine
-            ui.columns(2, |cols| {
-                cols[0].vertical(|ui| {
+            egui::CollapsingHeader::new("Integrations").show(ui, |ui| {
                     theme::term_surface(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -274,10 +236,8 @@ impl MubApp {
                     });
                     ui.add_space(10.0);
                     self.render_mcp_config_card(ui, palette);
-                });
-
-                // Right: Java & Swarm Engine
-                cols[1].vertical(|ui| {
+            });
+            egui::CollapsingHeader::new("Java and swarm").show(ui, |ui| {
                     theme::term_surface(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -553,11 +513,10 @@ impl MubApp {
                             }
                         });
                     });
-                });
             });
-
-            ui.add_space(10.0);
-            self.render_app_updates_card(ui, ctx, palette);
+            egui::CollapsingHeader::new("External packages").show(ui, |ui| {
+                self.render_external_packages_card(ui, ctx, palette);
+            });
         });
 
         self.render_restart_confirm_modal(ctx, palette);
@@ -615,6 +574,47 @@ impl MubApp {
         });
     }
 
+    fn render_external_packages_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_header(ui, palette, "EXTERNAL PACKAGES", palette.focus);
+            let path = mub_core::viewer::executable_path();
+            let installed = path.as_ref().is_ok_and(|path| path.is_file());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Manhattan viewer");
+                if installed {
+                    ui.label("Installed");
+                } else {
+                    let busy = self.installing_manhattan_viewer;
+                    let label = if busy { "Installing…" } else { "Install" };
+                    if ui
+                        .add_enabled(
+                            path.is_ok() && !busy && !self.installing_app_update,
+                            egui::Button::new(label),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_manhattan_viewer_install(ctx);
+                    }
+                }
+            });
+            ui.label("Opens a live bot view from Show instance.");
+            if let Some(error) = &self.manhattan_viewer_install_error {
+                ui.colored_label(palette.warn, error);
+            } else if let Err(error) = path {
+                ui.colored_label(
+                    palette.warn,
+                    format!("Could not locate the launcher folder. {error}"),
+                );
+            }
+        });
+    }
+
     fn render_app_updates_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -651,7 +651,9 @@ impl MubApp {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                let busy = self.checking_app_update || self.installing_app_update;
+                let busy = self.checking_app_update
+                    || self.installing_app_update
+                    || self.installing_manhattan_viewer;
                 let check_lbl = if self.checking_app_update {
                     "[↻] CHECKING..."
                 } else {

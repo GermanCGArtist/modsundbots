@@ -1,3 +1,4 @@
+use super::AppTask;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -76,7 +77,7 @@ impl MubApp {
                 }
                 BgEvent::PackImported(res) => {
                     self.importing_pack = false;
-                    self.task_progress = None;
+                    self.tasks.remove(&AppTask::PackImport);
                     let pid = res.profile.id.clone();
                     let pname = res.profile.name.clone();
                     let restricted = res.restricted_files.len();
@@ -107,12 +108,12 @@ impl MubApp {
                 }
                 BgEvent::PackImportFailed(tone, msg) => {
                     self.importing_pack = false;
-                    self.task_progress = None;
+                    self.tasks.remove(&AppTask::PackImport);
                     self.push_toast(tone, msg);
                 }
                 BgEvent::ProfileUpdatesChecked(counts) => {
                     self.checking_all_updates = false;
-                    self.task_progress = None;
+                    self.tasks.remove(&AppTask::ProfileCheck);
                     let total: usize = counts.values().sum();
                     self.profile_update_counts = counts;
                     self.push_toast(
@@ -132,7 +133,7 @@ impl MubApp {
                 }
                 BgEvent::ProfileUpdatesFailed(err) => {
                     self.checking_all_updates = false;
-                    self.task_progress = None;
+                    self.tasks.remove(&AppTask::ProfileCheck);
                     self.push_toast(ToastTone::Danger, err);
                 }
                 BgEvent::FleetUpdateProgress {
@@ -146,11 +147,12 @@ impl MubApp {
                     } else {
                         0.25
                     };
-                    self.task_progress = Some((frac, format!("{stage}: {detail}")));
+                    self.tasks
+                        .insert(AppTask::FleetUpdate, (frac, format!("{stage}: {detail}")));
                 }
                 BgEvent::FleetUpdateFinished(res) => {
                     self.fleet_updating = false;
-                    self.task_progress = None;
+                    self.tasks.remove(&AppTask::FleetUpdate);
                     self.mod_count_cache.clear();
                     match res {
                         Ok(rep) => {
@@ -238,9 +240,13 @@ impl MubApp {
                         }
                     }
                 }
+                BgEvent::ManhattanViewerInstalled(res) => {
+                    self.installing_manhattan_viewer = false;
+                    self.manhattan_viewer_install_error = res.err();
+                }
                 BgEvent::AppUpdateInstalled(res) => {
                     self.installing_app_update = false;
-                    self.task_progress = None;
+                    self.tasks.remove(&AppTask::AppUpdate);
                     match res {
                         Ok(installed) => {
                             let ver = installed.new_version.clone();
@@ -375,7 +381,11 @@ impl MubApp {
                     }
                 },
                 BgEvent::TaskProgress(prog) => {
-                    self.task_progress = prog;
+                    if let Some(progress) = prog {
+                        self.tasks.insert(AppTask::PackImport, progress);
+                    } else {
+                        self.tasks.remove(&AppTask::PackImport);
+                    }
                 }
                 BgEvent::Toast(tone, msg) => {
                     self.push_toast(tone, msg);
@@ -417,10 +427,8 @@ impl MubApp {
             self.settings_mtime = set_m;
             if let Ok(loaded) = LauncherSettings::load(&self.paths.settings_file()) {
                 let next_theme = ThemePreset::from_id(&loaded.theme_palette);
-                if next_theme != self.theme_preset {
-                    self.theme_preset = next_theme;
-                    theme::apply_theme(ctx, next_theme);
-                }
+                self.theme_preset = next_theme;
+                theme::apply_appearance(ctx, next_theme, &loaded);
                 self.cf_key_status = if loaded.effective_curseforge_api_key().is_some() {
                     CfKeyStatus::Untested
                 } else {
@@ -437,7 +445,10 @@ impl MubApp {
             return;
         }
         self.checking_all_updates = true;
-        self.task_progress = Some((0.15, "Checking mod updates across profiles...".to_string()));
+        self.tasks.insert(
+            AppTask::ProfileCheck,
+            (0.15, "Checking mod updates across profiles...".to_string()),
+        );
         let catalog = CatalogClient::with_github(
             self.settings.effective_curseforge_api_key(),
             self.settings.effective_github_update_token(),
@@ -494,10 +505,13 @@ impl MubApp {
             return;
         }
         self.fleet_updating = true;
-        self.task_progress = Some((
-            0.05,
-            format!("Scanning mods across {} profile(s)...", target_ids.len()),
-        ));
+        self.tasks.insert(
+            AppTask::FleetUpdate,
+            (
+                0.05,
+                format!("Scanning mods across {} profile(s)...", target_ids.len()),
+            ),
+        );
 
         let catalog = CatalogClient::with_github(
             self.settings.effective_curseforge_api_key(),
@@ -577,7 +591,10 @@ impl MubApp {
         let ctx = ctx.clone();
 
         self.importing_pack = true;
-        self.task_progress = Some((0.15, format!("Importing {}...", pack_path.display())));
+        self.tasks.insert(
+            AppTask::PackImport,
+            (0.15, format!("Importing {}...", pack_path.display())),
+        );
 
         self.rt.spawn(async move {
             let tx_prog = tx.clone();
@@ -720,16 +737,38 @@ impl MubApp {
         });
     }
 
+    pub fn trigger_manhattan_viewer_install(&mut self, ctx: &egui::Context) {
+        if self.installing_manhattan_viewer || self.installing_app_update {
+            return;
+        }
+        self.installing_manhattan_viewer = true;
+        self.manhattan_viewer_install_error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let token = self.settings.effective_github_update_token();
+        self.rt.spawn(async move {
+            let result = mub_core::updater::install_manhattan_viewer(token.as_deref())
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(BgEvent::ManhattanViewerInstalled(result));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn trigger_app_update_install(&mut self, ctx: &egui::Context) {
         let Some(check) = self.app_update_check.clone() else {
             return;
         };
-        if self.installing_app_update || !check.update_available {
+        if self.installing_app_update || self.installing_manhattan_viewer || !check.update_available
+        {
             return;
         }
         self.installing_app_update = true;
         self.app_update_error = None;
-        self.task_progress = Some((0.35, format!("Downloading {}...", check.tag_name)));
+        self.tasks.insert(
+            AppTask::AppUpdate,
+            (0.35, format!("Downloading {}...", check.tag_name)),
+        );
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let token = self.settings.effective_github_update_token();

@@ -34,6 +34,11 @@ impl InstanceDetailState {
                 // Left column: Identity & Runtime
                 cols[0].vertical(|ui| {
                     theme::section_header(ui, palette, "IDENTITY & RUNTIME", palette.focus);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(Err(error)) = crate::widgets::profile_image::controls(ui, app.paths, profile) {
+                            actions.push(InstanceAction::Toast(ToastTone::Danger, format!("Could not change profile picture: {error}")));
+                        }
+                    });
                     ui.add_space(6.0);
 
                     ui.label(

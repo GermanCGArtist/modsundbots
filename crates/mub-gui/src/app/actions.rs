@@ -466,8 +466,7 @@ impl MubApp {
                     });
                 }
                 WallAction::OpenConsole(id) => {
-                    self.console_profile_id = Some(id);
-                    self.active_view = ActiveView::Console;
+                    self.open_instance_console(&id);
                 }
                 WallAction::Stop(id) => {
                     self.stop_profile(id);
@@ -861,9 +860,6 @@ impl MubApp {
                 ArchiveAction::Toast(tone, msg) => {
                     self.push_toast(tone, msg);
                 }
-                ArchiveAction::TaskProgress(prog) => {
-                    self.task_progress = prog;
-                }
             }
         }
     }
@@ -934,7 +930,7 @@ impl MubApp {
                     self.push_toast(tone, msg);
                 }
                 InstanceAction::TaskProgress(prog) => {
-                    self.task_progress = prog;
+                    self.instance_task = prog;
                 }
             }
         }
@@ -983,7 +979,7 @@ impl MubApp {
                     self.push_toast(tone, msg);
                 }
                 ModsAction::TaskProgress(prog) => {
-                    self.task_progress = prog;
+                    self.discover_task = prog;
                 }
             }
         }

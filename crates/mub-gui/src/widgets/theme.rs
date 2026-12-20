@@ -89,14 +89,10 @@ pub enum ButtonTone {
 pub enum NavIcon {
     Instances,
     Collections,
-    Discover,
-    Accounts,
-    Console,
     Wall,
     Replays,
     Archives,
     Manhattan,
-    Config,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -166,7 +162,51 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+type ColorRole = (&'static str, &'static str, fn(&mut Palette) -> &mut Color32);
+
 impl Palette {
+    pub const COLOR_ROLES: &'static [ColorRole] = &[
+        ("bg", "Bg", |p| &mut p.bg),
+        ("panel", "Panel", |p| &mut p.panel),
+        ("surface", "Surface", |p| &mut p.surface),
+        ("raised", "Raised", |p| &mut p.raised),
+        ("hover", "Hover", |p| &mut p.hover),
+        ("border", "Border", |p| &mut p.border),
+        ("border_hi", "Border hi", |p| &mut p.border_hi),
+        ("dot", "Dot", |p| &mut p.dot),
+        ("ink", "Ink", |p| &mut p.ink),
+        ("ink_dim", "Ink dim", |p| &mut p.ink_dim),
+        ("ink_muted", "Ink muted", |p| &mut p.ink_muted),
+        ("focus", "Focus", |p| &mut p.focus),
+        ("focus_bg", "Focus bg", |p| &mut p.focus_bg),
+        ("on_focus", "On focus", |p| &mut p.on_focus),
+        ("cta_bg", "Cta bg", |p| &mut p.cta_bg),
+        ("cta_fg", "Cta fg", |p| &mut p.cta_fg),
+        ("bot", "Bot", |p| &mut p.bot),
+        ("bot_bg", "Bot bg", |p| &mut p.bot_bg),
+        ("player", "Player", |p| &mut p.player),
+        ("player_bg", "Player bg", |p| &mut p.player_bg),
+        ("mr", "Mr", |p| &mut p.mr),
+        ("mr_bg", "Mr bg", |p| &mut p.mr_bg),
+        ("cf", "Cf", |p| &mut p.cf),
+        ("cf_bg", "Cf bg", |p| &mut p.cf_bg),
+        ("warn", "Warn", |p| &mut p.warn),
+        ("warn_bg", "Warn bg", |p| &mut p.warn_bg),
+        ("meta", "Meta", |p| &mut p.meta),
+        ("meta_bg", "Meta bg", |p| &mut p.meta_bg),
+        ("danger", "Danger", |p| &mut p.danger),
+        ("danger_bg", "Danger bg", |p| &mut p.danger_bg),
+    ];
+
+    pub fn customized(mut self, colors: &std::collections::BTreeMap<String, [u8; 4]>) -> Self {
+        for &(key, _, accessor) in Self::COLOR_ROLES {
+            if let Some(&[r, g, b, a]) = colors.get(key) {
+                *accessor(&mut self) = Color32::from_rgba_unmultiplied(r, g, b, a);
+            }
+        }
+        self
+    }
+
     pub const fn for_preset(preset: ThemePreset) -> Self {
         match preset {
             ThemePreset::SynthTerminal => Self {
@@ -354,12 +394,31 @@ impl Palette {
     }
 }
 
-fn install_terminal_fonts_once(ctx: &egui::Context) {
-    let key = Id::new("mub_terminal_fonts_installed_v1");
-    if ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+pub fn invalidate_font_choice(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<String>(Id::new("mub_font_choice")));
+}
+
+fn install_fonts(ctx: &egui::Context, choice: &str) {
+    let key = Id::new("mub_font_choice");
+    if ctx.data(|d| d.get_temp::<String>(key)).as_deref() == Some(choice) {
         return;
     }
-    ctx.data_mut(|d| d.insert_temp(key, true));
+    ctx.data_mut(|d| d.insert_temp(key, choice.to_owned()));
+    let mut fonts = FontDefinitions::default();
+    if choice == "proportional" {
+        if let Some(proportional) = fonts.families.get(&FontFamily::Proportional).cloned() {
+            fonts.families.insert(FontFamily::Monospace, proportional);
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
+    if choice == "monospace" {
+        if let Some(monospace) = fonts.families.get(&FontFamily::Monospace).cloned() {
+            fonts.families.insert(FontFamily::Proportional, monospace);
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
 
     let candidates: &[&str] = if cfg!(target_os = "windows") {
         &[
@@ -383,28 +442,36 @@ fn install_terminal_fonts_once(ctx: &egui::Context) {
         ]
     };
 
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
+    let custom = (choice == "custom")
+        .then(mub_core::AppPaths::default_root)
+        .and_then(Result::ok)
+        .and_then(|paths| std::fs::read(paths.root.join("ui-font.ttf")).ok())
+        .filter(|bytes| ttf_parser::Face::parse(bytes, 0).is_ok());
+    if let Some(bytes) =
+        custom.or_else(|| candidates.iter().find_map(|path| std::fs::read(path).ok()))
+    {
+        fonts
+            .font_data
+            .insert("mub_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts
-                .font_data
-                .insert("mub_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.insert(0, "mub_mono".to_owned());
-            }
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
-                fam.insert(0, "mub_mono".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            break;
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "mub_mono".to_owned());
         }
     }
+    ctx.set_fonts(fonts);
 }
 
-pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
-    install_terminal_fonts_once(ctx);
-
-    let p = Palette::for_preset(preset);
+pub fn apply_appearance(
+    ctx: &egui::Context,
+    preset: ThemePreset,
+    settings: &mub_core::LauncherSettings,
+) {
+    install_fonts(ctx, &settings.ui_font);
+    ctx.set_zoom_factor(settings.ui_scale.clamp(0.75, 1.5));
+    let p = Palette::for_preset(preset).customized(&settings.ui_colors);
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(6.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
@@ -837,7 +904,6 @@ pub fn term_rail_option(
 pub fn term_nav_item(
     ui: &mut egui::Ui,
     palette: &Palette,
-    num: &str,
     icon: NavIcon,
     label: &str,
     badge: Option<(&str, Color32)>,
@@ -858,11 +924,6 @@ pub fn term_nav_item(
             p.rect_filled(rect, CornerRadius::ZERO, palette.surface);
         }
 
-        let num_col = if selected {
-            palette.focus
-        } else {
-            palette.ink_muted
-        };
         let icon_col = if selected {
             palette.focus
         } else if hovered {
@@ -876,27 +937,17 @@ pub fn term_nav_item(
             palette.ink_dim
         };
 
-        let num_galley = p.layout_no_wrap(num.to_string(), egui::FontId::monospace(11.5), num_col);
-        p.galley(
-            Pos2::new(
-                rect.left() + 10.0,
-                rect.center().y - num_galley.size().y * 0.5,
-            ),
-            num_galley,
-            num_col,
-        );
-
         let icon_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 36.0, rect.center().y),
+            Pos2::new(rect.left() + 16.0, rect.center().y),
             Vec2::splat(14.0),
         );
-        paint_pixel_nav_icon(p, icon_rect, icon, icon_col);
+        paint_nav_icon(p, icon_rect, icon, icon_col);
 
         let lbl_galley =
             p.layout_no_wrap(label.to_string(), egui::FontId::monospace(12.0), lbl_col);
         p.galley(
             Pos2::new(
-                rect.left() + 50.0,
+                rect.left() + 32.0,
                 rect.center().y - lbl_galley.size().y * 0.5,
             ),
             lbl_galley,
@@ -1151,44 +1202,6 @@ pub fn term_toggle(
     resp
 }
 
-/// 8-segment discrete pixel RAM meter: Player in `palette.player`, Bot in `palette.bot`, free in `palette.border`.
-pub fn term_pixel_ram_bar(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    player_frac: f32,
-    bot_frac: f32,
-    width: f32,
-) {
-    const SEGMENTS: usize = 8;
-    let gap = 2.0_f32;
-    let height = 8.0_f32;
-    let total_w = width.max(40.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let p_blocks = ((player_frac.clamp(0.0, 1.0) * SEGMENTS as f32).round() as usize).min(SEGMENTS);
-    let b_blocks = ((bot_frac.clamp(0.0, 1.0) * SEGMENTS as f32).round() as usize)
-        .min(SEGMENTS.saturating_sub(p_blocks));
-
-    let seg_w = ((total_w - gap * (SEGMENTS as f32 - 1.0)) / SEGMENTS as f32).max(2.0);
-    let painter = ui.painter();
-    for i in 0..SEGMENTS {
-        let x0 = rect.left() + i as f32 * (seg_w + gap);
-        let seg_rect = Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(seg_w, height));
-        let col = if i < p_blocks {
-            palette.player
-        } else if i < p_blocks + b_blocks {
-            palette.bot
-        } else {
-            palette.border
-        };
-        painter.rect_filled(seg_rect, CornerRadius::ZERO, col);
-    }
-}
-
-/// 10-segment discrete pixel progress bar (`[████████░░]`).
 pub fn term_progress_bar(ui: &mut egui::Ui, palette: &Palette, frac: f32, width: f32) {
     const SEGMENTS: usize = 10;
     let gap = 2.0_f32;
@@ -1408,96 +1421,73 @@ pub fn term_divider(ui: &mut egui::Ui, palette: &Palette) {
     ui.add_space(4.0);
 }
 
-fn paint_pixel_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
-    let cell = rect.width() / 10.0;
-    let px = |gx: u8, gy: u8, gw: u8, gh: u8| {
-        let r = Rect::from_min_max(
-            Pos2::new(
-                rect.left() + gx as f32 * cell,
-                rect.top() + gy as f32 * cell,
-            ),
-            Pos2::new(
-                rect.left() + (gx + gw) as f32 * cell,
-                rect.top() + (gy + gh) as f32 * cell,
-            ),
-        );
-        p.rect_filled(r, CornerRadius::ZERO, color);
+// Adapted from Lucide 0.468.0. See assets/LUCIDE-LICENSE.txt.
+fn paint_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
+    let scale = rect.width() / 24.0;
+    let point = |x, y| rect.min + egui::vec2(x, y) * scale;
+    let stroke = Stroke::new(2.0 * scale, color);
+    let path = |points: &[(f32, f32)]| {
+        p.add(Shape::line(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ));
     };
-
+    let rounded_rect = |x, y, w, h| {
+        p.rect_stroke(
+            Rect::from_min_size(point(x, y), egui::vec2(w, h) * scale),
+            2.0 * scale,
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    };
     match icon {
         NavIcon::Instances => {
-            px(1, 1, 3, 3);
-            px(6, 1, 3, 3);
-            px(1, 6, 3, 3);
-            px(6, 6, 3, 3);
+            rounded_rect(3.0, 3.0, 18.0, 18.0);
+            path(&[(12.0, 3.0), (12.0, 21.0)]);
+            path(&[(3.0, 12.0), (21.0, 12.0)]);
         }
         NavIcon::Collections => {
-            px(2, 1, 6, 1);
-            px(1, 3, 8, 1);
-            px(1, 5, 8, 4);
-        }
-        NavIcon::Discover => {
-            px(2, 1, 6, 1);
-            px(1, 2, 1, 6);
-            px(8, 2, 1, 6);
-            px(2, 8, 6, 1);
-            px(4, 3, 2, 4);
-            px(3, 4, 4, 2);
-        }
-        NavIcon::Accounts => {
-            px(3, 1, 4, 4);
-            px(1, 6, 8, 3);
-        }
-        NavIcon::Console => {
-            px(1, 1, 8, 1);
-            px(1, 8, 8, 1);
-            px(1, 1, 1, 8);
-            px(8, 1, 1, 8);
-            px(2, 3, 1, 1);
-            px(3, 4, 1, 1);
-            px(2, 5, 1, 1);
-            px(5, 6, 3, 1);
+            path(&[
+                (12.0, 2.0),
+                (2.0, 7.0),
+                (12.0, 12.0),
+                (22.0, 7.0),
+                (12.0, 2.0),
+            ]);
+            path(&[(2.0, 12.0), (12.0, 17.0), (22.0, 12.0)]);
+            path(&[(2.0, 17.0), (12.0, 22.0), (22.0, 17.0)]);
         }
         NavIcon::Wall => {
-            // a 3x3 wall of small screens
-            for gy in [1u8, 4, 7] {
-                for gx in [1u8, 4, 7] {
-                    px(gx, gy, 2, 2);
-                }
-            }
+            rounded_rect(3.0, 3.0, 18.0, 18.0);
+            path(&[(3.0, 9.0), (21.0, 9.0)]);
+            path(&[(9.0, 9.0), (9.0, 21.0)]);
         }
         NavIcon::Replays => {
-            // Filmstrip frame with left/right sprocket columns and center record square
-            px(1, 2, 8, 1);
-            px(1, 7, 8, 1);
-            px(1, 2, 1, 6);
-            px(8, 2, 1, 6);
-            px(3, 2, 1, 6);
-            px(6, 2, 1, 6);
-            px(4, 4, 2, 2);
+            rounded_rect(3.0, 3.0, 18.0, 18.0);
+            path(&[(7.0, 3.0), (7.0, 21.0)]);
+            path(&[(17.0, 3.0), (17.0, 21.0)]);
+            path(&[(3.0, 12.0), (21.0, 12.0)]);
+            for y in [7.5, 16.5] {
+                path(&[(3.0, y), (7.0, y)]);
+                path(&[(17.0, y), (21.0, y)]);
+            }
         }
         NavIcon::Archives => {
-            // Archive box / vault icon
-            px(1, 1, 8, 2);
-            px(1, 3, 1, 6);
-            px(8, 3, 1, 6);
-            px(1, 8, 8, 1);
-            px(3, 5, 4, 1);
+            rounded_rect(2.0, 3.0, 20.0, 5.0);
+            path(&[
+                (4.0, 8.0),
+                (4.0, 20.0),
+                (6.0, 21.0),
+                (18.0, 21.0),
+                (20.0, 20.0),
+                (20.0, 8.0),
+            ]);
+            path(&[(10.0, 12.0), (14.0, 12.0)]);
         }
         NavIcon::Manhattan => {
-            // Skyline / pickaxe silhouette
-            px(1, 5, 2, 4);
-            px(4, 1, 2, 8);
-            px(7, 3, 2, 6);
-            px(1, 8, 8, 1);
-        }
-        NavIcon::Config => {
-            px(1, 2, 8, 1);
-            px(3, 1, 2, 3);
-            px(1, 5, 8, 1);
-            px(6, 4, 2, 3);
-            px(1, 8, 8, 1);
-            px(2, 7, 2, 2);
+            for (x, y) in [(6.0, 16.0), (12.0, 10.0), (18.0, 4.0)] {
+                path(&[(x, y), (x, 20.0)]);
+            }
         }
     }
 }

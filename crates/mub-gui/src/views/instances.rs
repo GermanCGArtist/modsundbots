@@ -375,7 +375,14 @@ impl MubApp {
                             }
                         }
 
-                        theme::paint_avatar_tile(ui, &p.name, kind_fg, kind_bg, 38.0);
+                        crate::widgets::profile_image::paint(
+                            ui,
+                            &self.paths,
+                            p,
+                            kind_fg,
+                            kind_bg,
+                            38.0,
+                        );
                         ui.add_space(4.0);
 
                         ui.allocate_ui_with_layout(
@@ -560,8 +567,7 @@ impl MubApp {
             self.open_instance_detail(&pid);
         }
         if let Some(pid) = to_logs {
-            self.console_profile_id = Some(pid);
-            self.active_view = ActiveView::Console;
+            self.open_instance_console(&pid);
         }
     }
 

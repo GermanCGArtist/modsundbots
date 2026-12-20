@@ -24,6 +24,18 @@ impl eframe::App for MubApp {
             }
         }
         self.drain_events(ctx);
+        let mut archive_actions = Vec::new();
+        self.archive
+            .drain_events(&self.rt, ctx, &self.paths, &mut archive_actions);
+        self.handle_archive_actions(archive_actions);
+        let mut mods_actions = Vec::new();
+        self.mods_view
+            .drain_events(ctx, &self.rt, &self.paths, &mut mods_actions);
+        self.handle_mods_actions(mods_actions);
+        let mut instance_actions = Vec::new();
+        self.instance_detail.drain_events(&mut instance_actions);
+        self.handle_instance_actions(instance_actions, ctx);
+        self.window_state.capture(ctx, &self.paths);
         self.sync_external_stores_if_changed(ctx);
         if (self.active_view == ActiveView::Replays || self.settings.replay_auto_splice)
             && !self.replays.scanning
@@ -54,7 +66,7 @@ impl eframe::App for MubApp {
             self.show_cmd_palette = false;
         }
 
-        let palette = Palette::for_preset(self.theme_preset);
+        let palette = Palette::for_preset(self.theme_preset).customized(&self.settings.ui_colors);
         theme::paint_dot_grid_backdrop(ctx, &palette);
 
         let (
@@ -138,6 +150,28 @@ impl eframe::App for MubApp {
                             self.show_cmd_palette = !self.show_cmd_palette;
                             self.cmd_query.clear();
                         }
+                        let config_update = self
+                            .app_update_check
+                            .as_ref()
+                            .is_some_and(|u| u.update_available)
+                            || self.app_update_installed.is_some();
+                        for (view, label) in [
+                            (
+                                ActiveView::Config,
+                                if config_update {
+                                    "Config •"
+                                } else {
+                                    "Config"
+                                },
+                            ),
+                            (ActiveView::Accounts, "Accounts"),
+                        ] {
+                            if theme::term_tab(ui, &palette, label, self.active_view == view)
+                                .clicked()
+                            {
+                                self.active_view = view;
+                            }
+                        }
                     });
                 });
             });
@@ -213,31 +247,7 @@ impl eframe::App for MubApp {
                         );
 
                         ui.separator();
-                        if let Some((frac, msg)) = &self.task_progress {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(msg)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(palette.ink_dim),
-                                )
-                                .truncate(),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.0}%", (frac.clamp(0.0, 1.0)) * 100.0))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(palette.focus),
-                            );
-                            theme::term_progress_bar(ui, &palette, *frac, 88.0);
-                            ui.label(
-                                RichText::new("TASK:")
-                                    .monospace()
-                                    .size(11.0)
-                                    .strong()
-                                    .color(palette.focus),
-                            );
-                        } else if let Some(toast) = self.toasts.back() {
+                        if let Some(toast) = self.toasts.back() {
                             let tid = toast.id;
                             let col = toast.tone.color(&palette);
                             let msg = toast.message.clone();
@@ -269,10 +279,10 @@ impl eframe::App for MubApp {
                 });
             });
 
-        // 3. Left Terminal Rail (220px)
+        // Left navigation and task progress
         egui::SidePanel::left("mub_left_rail")
             .resizable(false)
-            .exact_width(220.0)
+            .exact_width(196.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.panel)
@@ -292,7 +302,6 @@ impl eframe::App for MubApp {
 
                 let inst_badge = format!("[{:02}]", self.profiles.profiles.len());
                 let col_badge = format!("[{:02}]", self.collections.collections.len());
-                let acct_badge = format!("[{:02}]", self.accounts.accounts.len());
                 let wall_badge = format!(
                     "[{:02}]",
                     self.statuses
@@ -305,16 +314,6 @@ impl eframe::App for MubApp {
                     other => other,
                 };
 
-                let config_badge = if self
-                    .app_update_check
-                    .as_ref()
-                    .is_some_and(|u| u.update_available)
-                    || self.app_update_installed.is_some()
-                {
-                    Some("UPD")
-                } else {
-                    None
-                };
                 let live_rec_n = self.replays.live_recording_count();
                 let orphan_rec_n = self.replays.orphan_count();
                 let ready_rec_n = self.replays.ready_unspliced_count();
@@ -334,7 +333,6 @@ impl eframe::App for MubApp {
                 let nav_items = [
                     (
                         ActiveView::Instances,
-                        "01",
                         NavIcon::Instances,
                         "INSTANCES",
                         Some(inst_badge.as_str()),
@@ -342,39 +340,13 @@ impl eframe::App for MubApp {
                     ),
                     (
                         ActiveView::Collections,
-                        "02",
                         NavIcon::Collections,
                         "COLLECTIONS",
                         Some(col_badge.as_str()),
                         palette.bot,
                     ),
                     (
-                        ActiveView::Discover,
-                        "03",
-                        NavIcon::Discover,
-                        "DISCOVER",
-                        Some("MR+CF"),
-                        palette.cf,
-                    ),
-                    (
-                        ActiveView::Accounts,
-                        "04",
-                        NavIcon::Accounts,
-                        "ACCOUNTS",
-                        Some(acct_badge.as_str()),
-                        palette.player,
-                    ),
-                    (
-                        ActiveView::Console,
-                        "05",
-                        NavIcon::Console,
-                        "CONSOLE",
-                        Some("LIVE"),
-                        palette.mr,
-                    ),
-                    (
                         ActiveView::Wall,
-                        "06",
                         NavIcon::Wall,
                         "WALL",
                         Some(wall_badge.as_str()),
@@ -382,7 +354,6 @@ impl eframe::App for MubApp {
                     ),
                     (
                         ActiveView::Replays,
-                        "07",
                         NavIcon::Replays,
                         "REPLAYS",
                         replays_badge.as_deref(),
@@ -390,7 +361,6 @@ impl eframe::App for MubApp {
                     ),
                     (
                         ActiveView::Archives,
-                        "08",
                         NavIcon::Archives,
                         "ARCHIVES",
                         Some(arch_badge.as_str()),
@@ -398,7 +368,6 @@ impl eframe::App for MubApp {
                     ),
                     (
                         ActiveView::Manhattan,
-                        "09",
                         NavIcon::Manhattan,
                         "MANHATTAN",
                         Some(manhattan_badge.as_str()),
@@ -408,25 +377,12 @@ impl eframe::App for MubApp {
                             palette.focus
                         },
                     ),
-                    (
-                        ActiveView::Config,
-                        "10",
-                        NavIcon::Config,
-                        "CONFIG",
-                        config_badge,
-                        if config_badge.is_some() {
-                            palette.warn
-                        } else {
-                            palette.meta
-                        },
-                    ),
                 ];
 
-                for (view, num, icon, label, badge_opt, badge_col) in nav_items {
+                for (view, icon, label, badge_opt, badge_col) in nav_items {
                     if theme::term_nav_item(
                         ui,
                         &palette,
-                        num,
                         icon,
                         label,
                         badge_opt.map(|b| (b, badge_col)),
@@ -436,129 +392,6 @@ impl eframe::App for MubApp {
                     {
                         self.active_view = view;
                     }
-                }
-
-                ui.add_space(10.0);
-                egui::Frame::NONE
-                    .inner_margin(Margin::symmetric(12, 4))
-                    .show(ui, |ui| {
-                        theme::section_header(ui, &palette, "QUICK LAUNCH", palette.ink_muted);
-                    });
-
-                let quick_profiles: Vec<Profile> =
-                    self.profiles.profiles.iter().take(4).cloned().collect();
-                let mut quick_launch: Option<Profile> = None;
-                let mut quick_stop: Option<String> = None;
-                let mut quick_manage: Option<String> = None;
-
-                egui::Frame::NONE
-                    .inner_margin(Margin::symmetric(10, 2))
-                    .show(ui, |ui| {
-                        if quick_profiles.is_empty() {
-                            ui.label(
-                                RichText::new("No profiles yet.")
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(palette.ink_muted),
-                            );
-                        }
-                        for qp in &quick_profiles {
-                            let is_run = self
-                                .statuses
-                                .get(&qp.id)
-                                .is_some_and(|s| s.state.is_active());
-                            let dot_col = if is_run {
-                                palette.mr
-                            } else if qp.kind == ProfileKind::Bot {
-                                palette.bot
-                            } else {
-                                palette.player
-                            };
-
-                            theme::term_box(
-                                ui,
-                                palette.bg,
-                                palette.border,
-                                Margin::symmetric(6, 4),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let (dot_r, _) = ui.allocate_exact_size(
-                                            egui::vec2(7.0, 7.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            dot_r,
-                                            CornerRadius::ZERO,
-                                            dot_col,
-                                        );
-
-                                        let name_w = (ui.available_width() - 34.0).max(60.0);
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(name_w, 18.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(&qp.name)
-                                                                .monospace()
-                                                                .size(11.5)
-                                                                .color(palette.ink),
-                                                        )
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    quick_manage = Some(qp.id.clone());
-                                                }
-                                            },
-                                        );
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let (sym, col) = if is_run {
-                                                    ("■", palette.danger)
-                                                } else {
-                                                    ("▶", palette.ink_dim)
-                                                };
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(sym)
-                                                                .monospace()
-                                                                .size(11.5)
-                                                                .color(col),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    if is_run {
-                                                        quick_stop = Some(qp.id.clone());
-                                                    } else {
-                                                        quick_launch = Some(qp.clone());
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                                },
-                            );
-                            ui.add_space(3.0);
-                        }
-                    });
-
-                if let Some(pid) = quick_manage {
-                    self.open_instance_detail(&pid);
-                }
-                if let Some(p) = quick_launch {
-                    self.launch_profiles(vec![p]);
-                }
-                if let Some(pid) = quick_stop {
-                    self.stop_profile(pid);
                 }
 
                 // Bottom Fleet Status & Kill Switch
@@ -584,79 +417,22 @@ impl eframe::App for MubApp {
                             }
                             ui.add_space(8.0);
 
-                            theme::term_surface(ui, &palette, |ui| {
-                                ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Fleet").color(palette.ink));
                                     ui.label(
-                                        RichText::new("FLEET")
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(palette.ink_muted),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(if running_count > 0 {
-                                                    "● ONLINE"
-                                                } else {
-                                                    "○ IDLE"
-                                                })
-                                                .monospace()
-                                                .size(11.0)
-                                                .strong()
-                                                .color(if running_count > 0 {
-                                                    palette.mr
-                                                } else {
-                                                    palette.ink_muted
-                                                }),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("P:{players_run}/{players_tot}"))
-                                            .monospace()
-                                            .size(11.5)
-                                            .strong()
+                                        RichText::new(format!("P {players_run}/{players_tot}"))
                                             .color(palette.player),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("B:{bots_run}/{bots_tot}"))
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(palette.bot),
-                                            );
-                                        },
+                                    ui.label(
+                                        RichText::new(format!("B {bots_run}/{bots_tot}"))
+                                            .color(palette.bot),
                                     );
                                 });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("RAM")
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(palette.ink_muted),
-                                    );
-                                    let allocated_mb = (p_ram_mb + b_ram_mb) as f32;
-                                    let cap_mb = (allocated_mb * 1.15).max(4096.0);
-                                    let p_frac = (p_ram_mb as f32 / cap_mb).min(1.0);
-                                    let b_frac = (b_ram_mb as f32 / cap_mb).min(1.0 - p_frac);
-                                    let bar_w = (ui.available_width() - 42.0).max(48.0);
-                                    theme::term_pixel_ram_bar(ui, &palette, p_frac, b_frac, bar_w);
-                                    ui.label(
-                                        RichText::new(format!("{total_mem_gb:.1}G"))
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(palette.ink_dim),
-                                    );
-                                });
+                                for (frac, message) in self.tasks.values() {
+                                    super::fleet::task_bar(ui, &palette, message, Some(*frac));
+                                }
+                                super::fleet::show_tasks(self, ui, &palette);
                             });
                         });
                 });
@@ -684,6 +460,18 @@ impl eframe::App for MubApp {
                     self.handle_instance_actions(actions, ctx);
                 }
                 ActiveView::Discover => {
+                    if let Some(id) = self.target_profile_id.clone()
+                        && theme::term_button(
+                            ui,
+                            &palette,
+                            "← Back to instance",
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                    {
+                        self.open_instance_detail(&id);
+                        return;
+                    }
                     let app = AppCtx {
                         rt: &self.rt,
                         paths: &self.paths,
@@ -699,7 +487,6 @@ impl eframe::App for MubApp {
                     self.handle_mods_actions(actions);
                 }
                 ActiveView::Accounts => self.ui_accounts(ui, &palette),
-                ActiveView::Console => self.ui_console(ui, &palette),
                 ActiveView::Wall => {
                     let app = AppCtx {
                         rt: &self.rt,
@@ -855,14 +642,7 @@ impl MubApp {
                     let static_cmds: Vec<(&str, &str, Color32, u8)> = vec![
                         ("> go instances", "01 INSTANCES", palette.focus, 1),
                         ("> go bot collections", "02 COLLECTIONS", palette.bot, 8),
-                        (
-                            "> discover modrinth + curseforge",
-                            "03 DISCOVER",
-                            palette.meta,
-                            2,
-                        ),
                         ("> go accounts", "04 ACCOUNTS", palette.player, 3),
-                        ("> go console", "05 CONSOLE", palette.mr, 4),
                         ("> go wall (bot thumbnails)", "06 WALL", palette.bot, 9),
                         (
                             "> go replays (flashback manager)",
@@ -895,9 +675,7 @@ impl MubApp {
                             self.show_cmd_palette = false;
                             match code {
                                 1 => self.active_view = ActiveView::Instances,
-                                2 => self.active_view = ActiveView::Discover,
                                 3 => self.active_view = ActiveView::Accounts,
-                                4 => self.active_view = ActiveView::Console,
                                 5 => self.active_view = ActiveView::Config,
                                 6 => self.launch_all_bots(),
                                 7 => self.stop_all(),

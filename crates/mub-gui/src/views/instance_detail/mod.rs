@@ -2,8 +2,6 @@ pub mod content;
 pub mod settings;
 pub mod worlds_logs;
 
-pub use worlds_logs::{log_line_color, matches_log_filter, render_blinking_cursor};
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -164,7 +162,7 @@ pub struct InstanceDetailState {
     // Content update tracking for current profile
     checking_updates: bool,
     updating_items: HashSet<(ContentKind, String)>,
-    update_progress: HashMap<(ContentKind, String), DownloadProgress>,
+    pub(crate) update_progress: HashMap<(ContentKind, String), DownloadProgress>,
     updates: HashMap<(ContentKind, String), ContentUpdateInfo>,
 
     // Cached content / worlds (avoids scanning disk on every frame)
@@ -273,7 +271,7 @@ impl InstanceDetailState {
         &self.cached_worlds
     }
 
-    fn drain_events(&mut self, actions: &mut Vec<InstanceAction>) {
+    pub fn drain_events(&mut self, actions: &mut Vec<InstanceAction>) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 InstBgEvent::UpdatesChecked {
@@ -633,7 +631,6 @@ impl InstanceDetailState {
         let accounts = app.accounts;
         let statuses = app.statuses;
         let mut actions = Vec::new();
-        self.drain_events(&mut actions);
 
         let Some(profile) = profiles.get(&self.profile_id).cloned() else {
             theme::term_surface(ui, palette, |ui| {
@@ -855,7 +852,9 @@ impl InstanceDetailState {
             ui.set_width(ui.available_width());
             let hero_mid_w = (ui.available_width() - 48.0 - 250.0 - 24.0).max(180.0);
             ui.horizontal(|ui| {
-                theme::paint_avatar_tile(ui, &profile.name, kind_fg, kind_bg, 48.0);
+                crate::widgets::profile_image::paint(
+                    ui, app.paths, &profile, kind_fg, kind_bg, 48.0,
+                );
                 ui.add_space(8.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(hero_mid_w, 0.0),
@@ -994,7 +993,8 @@ impl InstanceDetailState {
             {
                 self.sub_tab = InstanceSubTab::WorldsFiles;
             }
-            if theme::term_tab(ui, palette, "LOGS", self.sub_tab == InstanceSubTab::Logs).clicked()
+            if theme::term_tab(ui, palette, "CONSOLE", self.sub_tab == InstanceSubTab::Logs)
+                .clicked()
             {
                 self.sub_tab = InstanceSubTab::Logs;
             }

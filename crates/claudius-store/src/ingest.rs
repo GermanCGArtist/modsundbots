@@ -115,13 +115,15 @@ impl IngestOptions {
     }
 }
 
-/// Day number of a snapshot id: its last run of digits (`Day_700`, `DAy_537`, `07`).
+/// Explicit day label or a legacy snapshot ID made up entirely of digits.
 fn day_of(id: &str) -> Option<u32> {
-    let end = id.rfind(|c: char| c.is_ascii_digit())? + 1;
-    let start = id[..end]
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map_or(0, |i| i + 1);
-    id[start..end].parse().ok()
+    if let Some((_, rest)) = id
+        .split_once('_')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("day"))
+    {
+        return rest.split('_').next()?.parse().ok();
+    }
+    id.parse().ok()
 }
 
 /// Dimension and region of a block region file (`.../region/r.x.z.mca`); `None` for anything
@@ -758,6 +760,9 @@ mod tests {
         assert_eq!(day_of("Day_700"), Some(700));
         assert_eq!(day_of("DAy_537"), Some(537));
         assert_eq!(day_of("07"), Some(7));
+        assert_eq!(day_of("Day_714__archive-2026-12-12T102318Z"), Some(714));
+        assert_eq!(day_of("Day_114__world_-_2024-09-21T210425.728"), Some(114));
+        assert_eq!(day_of("archive-2026-12-12T102318Z"), None);
         assert_eq!(day_of("none"), None);
     }
 
@@ -849,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn non_numeric_and_colliding_snapshot_ids_and_cancel() {
+    fn dated_and_non_numeric_snapshot_ids_append_and_cancel() {
         let dir = std::env::temp_dir().join(format!(
             "claudius-store-ids-{}-{}",
             std::process::id(),
@@ -900,9 +905,9 @@ mod tests {
         assert_eq!(days.len(), 4);
         let by_name: HashMap<String, u32> = days.into_iter().map(|d| (d.snapshot, d.day)).collect();
         assert_eq!(by_name.get("Day_01"), Some(&1));
-        assert_eq!(by_name.get("2026-11-05"), Some(&5));
-        assert!(by_name.contains_key("pre_raid"));
-        assert!(by_name.contains_key("2026-12-05"));
+        assert_eq!(by_name.get("2026-11-05"), Some(&2));
+        assert_eq!(by_name.get("2026-12-05"), Some(&3));
+        assert_eq!(by_name.get("pre_raid"), Some(&4));
 
         // Second run skips all already-ingested snapshots.
         let mut count2 = 0usize;

@@ -305,11 +305,6 @@ impl InstanceDetailState {
                     {
                         ui.add_space(5.0);
                         ui.horizontal(|ui| {
-                            let frac = prog.fraction().unwrap_or_else(|| {
-                                let t = ui.input(|i| i.time) as f32;
-                                0.15 + 0.7 * ((t * 1.4).sin().abs())
-                            });
-                            theme::term_progress_bar(ui, palette, frac, 150.0);
                             if let Some(f) = prog.fraction() {
                                 ui.label(
                                     RichText::new(format!("{:.0}%", (f.clamp(0.0, 1.0)) * 100.0))

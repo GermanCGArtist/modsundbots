@@ -23,3 +23,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+ttf-parser = "0.25"

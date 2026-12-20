@@ -442,7 +442,7 @@ pub fn render_tile(
             });
         });
 
-        // Row 3C: Live Bot Telemetry (objective + progress bar)
+        // Row 3C: Live bot objective
         if let Some(bt) = bot_tel
             && (bt.objective.is_some() || bt.progress.is_some())
         {
@@ -464,9 +464,7 @@ pub fn render_tile(
                     .truncate(),
                 );
                 if let Some(prog) = bt.progress {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::term_progress_bar(ui, palette, prog.clamp(0.0, 1.0), 70.0);
-                    });
+                    ui.label(format!("{:.0}%", prog * 100.0));
                 }
             });
         }

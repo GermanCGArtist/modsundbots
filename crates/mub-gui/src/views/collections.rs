@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 use mub_core::{BotCollection, InstanceState, Profile, ProfileKind};
 
-use crate::app::{ActiveView, MubApp, ToastTone};
+use crate::app::{MubApp, ToastTone};
 use crate::widgets::theme::{self, ButtonTone, Palette};
 
 impl MubApp {
@@ -545,8 +545,7 @@ impl MubApp {
             self.stop_profile(pid);
         }
         if let Some(pid) = open_logs {
-            self.console_profile_id = Some(pid);
-            self.active_view = ActiveView::Console;
+            self.open_instance_console(&pid);
         }
         if let Some((cid, pid, add)) = toggle_member {
             if let Some(c) = self.collections.get_mut(&cid) {

@@ -43,9 +43,11 @@ ModsUndBots is organized as 12 Rust crates in one workspace:
 
 ## Install & Self-Update
 
-Download the prebuilt archive for your platform from [GitHub Releases](https://github.com/GermanCGArtist/modsundbots/releases) (`windows-x86_64`, `macos-arm64`, `macos-x86_64`, `linux-x86_64`), which bundles both `modsundbots` (GUI) and `mub` (CLI/MCP).
+Download and extract the full archive for your platform from [GitHub Releases](https://github.com/GermanCGArtist/modsundbots/releases) (`windows-x86_64`, `macos-arm64`, `macos-x86_64`, `linux-x86_64`). It includes `modsundbots` (GUI), `mub` (CLI/MCP), and `manhattan-viewer`. On Windows, keep `manhattan-viewer.exe` next to `modsundbots.exe` so **Show instance** can open the viewer.
 
-Later updates can be installed directly inside **09 CONFIG → APP UPDATES** or via the CLI (`mub update`). You can also enable **Check for app updates on startup** under **09 CONFIG**.
+If the viewer is missing, open **Config → External packages** and select **Install** next to **Manhattan viewer**. It downloads the viewer for your installed launcher version. You can use **Show instance** as soon as the panel says **Installed**.
+
+Later updates can be installed directly inside **Config → App updates** or via the CLI (`mub update`). You can also enable **Check for app updates on startup** under **Config**.
 
 ## Getting Started
 

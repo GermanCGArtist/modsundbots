@@ -220,6 +220,8 @@ impl ArchiveRepoConfig {
 pub struct ArchiveRepoStore {
     #[serde(default)]
     pub repos: Vec<ArchiveRepoConfig>,
+    #[serde(default)]
+    pub favorite_repo_id: Option<String>,
 }
 
 impl ArchiveRepoStore {
@@ -233,6 +235,13 @@ impl ArchiveRepoStore {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         fs_util::atomic_write_json(path, self)
+    }
+
+    pub fn startup_repo(&self) -> Option<&ArchiveRepoConfig> {
+        self.favorite_repo_id
+            .as_deref()
+            .and_then(|id| self.get(id))
+            .or_else(|| self.repos.first())
     }
 
     pub fn get(&self, id: &str) -> Option<&ArchiveRepoConfig> {
@@ -254,6 +263,9 @@ impl ArchiveRepoStore {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.repos.len();
         self.repos.retain(|r| r.id != id);
+        if self.favorite_repo_id.as_deref() == Some(id) {
+            self.favorite_repo_id = None;
+        }
         self.repos.len() != before
     }
 }

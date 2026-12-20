@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod bg;
 pub mod chrome;
+mod fleet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -21,7 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::views::archive::ArchiveViewState;
 use crate::views::discover::ModsViewState;
-use crate::views::instance_detail::{InstanceDetailState, LogLevelFilter};
+use crate::views::instance_detail::{InstanceDetailState, InstanceSubTab};
 use crate::views::manhattan::ManhattanViewState;
 use crate::views::replays::ReplaysViewState;
 use crate::views::wall::WallState;
@@ -74,7 +75,6 @@ pub enum ActiveView {
     Collections,
     Discover,
     Accounts,
-    Console,
     Wall,
     Replays,
     Archives,
@@ -96,6 +96,14 @@ pub enum CfKeyStatus {
     Testing,
     Valid,
     Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AppTask {
+    PackImport,
+    ProfileCheck,
+    FleetUpdate,
+    AppUpdate,
 }
 
 pub enum BgEvent {
@@ -120,6 +128,7 @@ pub enum BgEvent {
         res: Result<UpdateCheckResult, String>,
     },
     AppUpdateInstalled(Result<InstalledUpdateResult, String>),
+    ManhattanViewerInstalled(Result<(), String>),
     JavasDetected(Vec<JavaInstallation>),
     ReplaysScanned(Result<ReplayWorkspaceScan, String>),
     ReplaySpliceProgress(SpliceProgress),
@@ -209,7 +218,9 @@ pub struct MubApp {
     // Toast queue & background progress
     pub toasts: VecDeque<ToastItem>,
     pub next_toast_id: u64,
-    pub task_progress: Option<(f32, String)>,
+    pub tasks: std::collections::BTreeMap<AppTask, (f32, String)>,
+    pub instance_task: Option<(f32, String)>,
+    pub discover_task: Option<(f32, String)>,
 
     // Command Palette overlay (Ctrl+K)
     pub show_cmd_palette: bool,
@@ -262,9 +273,7 @@ pub struct MubApp {
     pub auto_spliced_sessions: HashSet<String>,
 
     // Console state
-    pub console_profile_id: Option<String>,
-    pub console_filter: LogLevelFilter,
-    pub console_search: String,
+    pub window_state: crate::widgets::window_state::WindowState,
 
     // Config & Self-update state
     pub show_cf_key: bool,
@@ -272,6 +281,8 @@ pub struct MubApp {
     pub show_gh_token: bool,
     pub app_update_check: Option<UpdateCheckResult>,
     pub app_update_error: Option<String>,
+    pub installing_manhattan_viewer: bool,
+    pub manhattan_viewer_install_error: Option<String>,
     pub checking_app_update: bool,
     pub installing_app_update: bool,
     pub app_update_installed: Option<InstalledUpdateResult>,
@@ -301,7 +312,7 @@ impl MubApp {
         let settings_mtime = file_mtime(&paths.settings_file());
 
         let theme_preset = ThemePreset::from_id(&settings.theme_palette);
-        theme::apply_theme(&cc.egui_ctx, theme_preset);
+        theme::apply_appearance(&cc.egui_ctx, theme_preset, &settings);
 
         let first_profile_id = profiles.profiles.first().map(|p| p.id.clone());
         let manager = InstanceManager::new();
@@ -419,6 +430,7 @@ impl MubApp {
         let manhattan_mgr = ManhattanManager::new();
         let manhattan_view = ManhattanViewState::load(&paths);
 
+        let window_state = crate::widgets::window_state::WindowState::load(&paths);
         Self {
             rt,
             paths,
@@ -444,7 +456,6 @@ impl MubApp {
             theme_preset,
             active_view: match std::env::var("MUB_START_VIEW").as_deref() {
                 Ok("wall") => ActiveView::Wall,
-                Ok("console") => ActiveView::Console,
                 Ok("replays") => ActiveView::Replays,
                 Ok("archives") => ActiveView::Archives,
                 Ok("manhattan") => ActiveView::Manhattan,
@@ -473,7 +484,9 @@ impl MubApp {
             fleet_updating: false,
             toasts: VecDeque::new(),
             next_toast_id: 1,
-            task_progress: None,
+            tasks: Default::default(),
+            instance_task: None,
+            discover_task: None,
             show_cmd_palette: false,
             cmd_query: String::new(),
             version_cache: VersionPickerCache::new(),
@@ -510,14 +523,14 @@ impl MubApp {
             confirm_delete_account: None,
             last_replay_scan: Instant::now(),
             auto_spliced_sessions: HashSet::new(),
-            console_profile_id: first_profile_id,
-            console_filter: LogLevelFilter::All,
-            console_search: String::new(),
+            window_state,
             show_cf_key: false,
             cf_key_status,
             show_gh_token: false,
             app_update_check: None,
             app_update_error: None,
+            installing_manhattan_viewer: false,
+            manhattan_viewer_install_error: None,
             checking_app_update: false,
             installing_app_update: false,
             app_update_installed: None,
@@ -594,7 +607,7 @@ impl MubApp {
 
     pub fn set_theme_preset(&mut self, ctx: &egui::Context, preset: ThemePreset) {
         self.theme_preset = preset;
-        theme::apply_theme(ctx, preset);
+        theme::apply_appearance(ctx, preset, &self.settings);
         self.settings.theme_palette = preset.id().to_string();
         if let Err(e) = self.settings.save(&self.paths.settings_file()) {
             self.push_toast(
@@ -618,6 +631,11 @@ impl MubApp {
             self.instance_detail.profile_id = profile_id.to_string();
         }
         self.active_view = ActiveView::InstanceDetail;
+    }
+
+    pub fn open_instance_console(&mut self, profile_id: &str) {
+        self.open_instance_detail(profile_id);
+        self.instance_detail.sub_tab = InstanceSubTab::Logs;
     }
 
     pub fn active_action_descriptions(&self) -> Vec<String> {
@@ -645,10 +663,15 @@ impl MubApp {
         if self.replays.scanning {
             out.push("Replay scan".to_string());
         }
-        if let Some((_, msg)) = &self.task_progress
-            && out.is_empty()
+        for (_, message) in self
+            .tasks
+            .values()
+            .chain(self.instance_task.iter())
+            .chain(self.discover_task.iter())
         {
-            out.push(msg.clone());
+            if !out.contains(message) {
+                out.push(message.clone());
+            }
         }
         let active_mc = self
             .statuses
@@ -667,7 +690,9 @@ impl MubApp {
 
     pub fn has_active_background_work(&self) -> bool {
         self.statuses.values().any(|s| s.state.is_active())
-            || self.task_progress.is_some()
+            || !self.tasks.is_empty()
+            || self.instance_task.is_some()
+            || self.discover_task.is_some()
             || self.importing_pack
             || self.checking_all_updates
             || self.fleet_updating
@@ -714,15 +739,6 @@ impl MubApp {
                 }
             }
             ActiveView::Accounts => "~/accounts".to_string(),
-            ActiveView::Console => {
-                let name = self
-                    .console_profile_id
-                    .as_deref()
-                    .and_then(|id| self.profiles.get(id))
-                    .map(|p| p.name.to_lowercase())
-                    .unwrap_or_else(|| "all".to_string());
-                format!("~/console/{name}")
-            }
             ActiveView::Wall => "~/wall".to_string(),
             ActiveView::Replays => "~/replays".to_string(),
             ActiveView::Archives => "~/archives".to_string(),

@@ -28,7 +28,7 @@ pub use restic::{
     check_repo, import_existing_restic_repo, init_local_repo, list_snapshots,
     list_snapshots_target, rebuild_snapshots, run_archive_queue,
 };
-pub use scanner::{compare_day_labels, inspect_zip_is_world, scan_dropped_paths};
+pub use scanner::{compare_day_labels, inspect_zip_is_world, parse_day_number, scan_dropped_paths};
 pub use sftp::{
     HostKeyPolicy, KnownHostEntry, SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials,
     SftpEntry, SftpKnownHostsStore, SftpProgressEvent, SftpServerConfig, SftpServerStore,

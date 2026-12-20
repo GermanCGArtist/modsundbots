@@ -150,7 +150,7 @@ pub struct ModsViewState {
 
     // Per-item installing state & live download progress
     installing_keys: HashSet<String>,
-    install_progress: HashMap<String, DownloadProgress>,
+    pub(crate) install_progress: HashMap<String, DownloadProgress>,
 
     // GitHub installer view filters & custom repo input
     gh_only_mc_mods: bool,
@@ -225,7 +225,7 @@ impl ModsViewState {
         self.page = 0;
     }
 
-    fn drain_events(
+    pub fn drain_events(
         &mut self,
         ctx: &egui::Context,
         rt: &Arc<tokio::runtime::Runtime>,
@@ -1119,12 +1119,10 @@ impl ModsViewState {
         let ctx = &ui.ctx().clone();
         let palette = app.palette;
         let rt = app.rt;
-        let paths = app.paths;
         let profiles = app.profiles;
         let settings = app.settings;
         let cf_api_key = settings.effective_curseforge_api_key();
         let mut actions = Vec::new();
-        self.drain_events(ctx, rt, paths, &mut actions);
 
         if profiles.profiles.is_empty() {
             theme::term_surface(ui, palette, |ui| {
@@ -1490,12 +1488,6 @@ fn installed_content_map_for_kind(
 
 fn render_inline_progress(ui: &mut egui::Ui, palette: &Palette, prog: &DownloadProgress) {
     ui.horizontal(|ui| {
-        let frac = prog.fraction().unwrap_or_else(|| {
-            // Smooth animated indeterminate progress when total size is unknown
-            let t = ui.input(|i| i.time) as f32;
-            0.15 + 0.7 * ((t * 1.4).sin().abs())
-        });
-        theme::term_progress_bar(ui, palette, frac, 150.0);
         if let Some(f) = prog.fraction() {
             ui.label(
                 RichText::new(format!("{:.0}%", (f.clamp(0.0, 1.0)) * 100.0))

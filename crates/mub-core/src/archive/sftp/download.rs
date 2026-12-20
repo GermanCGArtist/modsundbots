@@ -60,13 +60,76 @@ pub enum SftpArchiveMode {
 }
 
 fn parse_day_tag(tag: &str) -> Option<(u64, usize)> {
-    let lower = tag.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("day_")?;
-    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+    let digits = super::super::scanner::day_digits(tag.trim())?;
+    Some((digits.parse().ok()?, digits.len()))
+}
+
+/// Extract a calendar date and optional time embedded in a ZIP name.
+fn zip_timestamp(name: &str) -> Option<(chrono::NaiveDate, chrono::NaiveTime)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("zip") {
         return None;
     }
-    let num = rest.parse::<u64>().ok()?;
-    Some((num, rest.len()))
+    for (start, _) in stem.char_indices() {
+        let Some(date) = stem.get(start..start + 10) else {
+            continue;
+        };
+        if !matches!(date.as_bytes().get(4), Some(b'-' | b'_'))
+            || !matches!(date.as_bytes().get(7), Some(b'-' | b'_'))
+        {
+            continue;
+        }
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&date.replace('_', "-"), "%Y-%m-%d")
+        else {
+            continue;
+        };
+        let time = stem[start + 10..].trim_start_matches(['T', 't', '_', ' ']);
+        let time = [(6, "%H%M%S"), (8, "%H:%M:%S"), (5, "%H-%M")]
+            .into_iter()
+            .find_map(|(len, format)| {
+                chrono::NaiveTime::parse_from_str(time.get(..len)?, format).ok()
+            })
+            .unwrap_or_default();
+        return Some((date, time));
+    }
+    None
+}
+
+fn ordered_remote_paths(mut paths: Vec<String>) -> Vec<(usize, String)> {
+    // Original GUI batches are path-sorted. Keep those stable item directories
+    // while processing dated ZIPs in chronological order.
+    paths.sort();
+    let mut ordered: Vec<_> = paths.into_iter().enumerate().collect();
+    ordered.sort_by_cached_key(|(_, path)| {
+        let timestamp = remote_leaf_name(path)
+            .ok()
+            .and_then(|name| zip_timestamp(&name));
+        (timestamp.is_none(), timestamp)
+    });
+    ordered
+}
+
+fn dated_snapshot_label(source: &str, existing: &HashSet<String>) -> Option<String> {
+    let original = source.rsplit_once('.')?.0;
+    let stem = super::super::scanner::sanitize_filename(original);
+    if existing.contains(original)
+        || existing.contains(&stem)
+        || existing.iter().any(|tag| {
+            parse_day_tag(tag).is_some()
+                && tag
+                    .split_once("__")
+                    .is_some_and(|(_, original)| original == stem)
+        })
+    {
+        return None;
+    }
+    let day = suggest_next_snapshot_label(existing);
+    let prefix = if parse_day_tag(&day).is_some() {
+        day
+    } else {
+        "Day_1".into()
+    };
+    Some(format!("{prefix}__{stem}"))
 }
 
 /// Suggest the next snapshot label from existing repo tags (`Day_N+1` or timestamp).
@@ -98,6 +161,9 @@ pub fn detect_archive_mode(
     entries: &[SftpEntry],
     existing_tags: &HashSet<String>,
 ) -> SftpArchiveMode {
+    if entries.len() == 1 && !entries[0].is_dir && zip_timestamp(&entries[0].name).is_some() {
+        return SftpArchiveMode::PerItemScan;
+    }
     if entries.len() > 1 {
         let all_zips = entries
             .iter()
@@ -1059,7 +1125,7 @@ pub async fn download_and_archive_from_sftp(
     client: Arc<SftpClient>,
     remote_paths: Vec<String>,
     mode: SftpArchiveMode,
-    mut existing_day_tags: HashSet<String>,
+    existing_day_tags: HashSet<String>,
     cfg: ArchiveRepoConfig,
     tools_dir: PathBuf,
     default_staging: PathBuf,
@@ -1077,21 +1143,51 @@ pub async fn download_and_archive_from_sftp(
         &remote_paths,
     ));
 
-    if matches!(mode, SftpArchiveMode::PerItemScan) && remote_paths.len() > 1 {
-        let total_remote = remote_paths.len();
+    if matches!(mode, SftpArchiveMode::PerItemScan) {
+        let source = if cfg.has_local() {
+            super::super::RepoSource::Local
+        } else {
+            super::super::RepoSource::GoogleDrive
+        };
+        let mut existing_day_tags =
+            match super::super::list_snapshots(&tools_dir, &cfg, source).await {
+                Ok(snapshots) => snapshots
+                    .into_iter()
+                    .filter_map(|s| s.day_tag)
+                    .collect::<HashSet<_>>(),
+                Err(error) => {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                        "SFTP archive could not read the destination timeline: {error}"
+                    )));
+                    return;
+                }
+            };
+        let ordered = ordered_remote_paths(remote_paths);
+        let total_remote = ordered.len();
         let mut total_processed = 0usize;
         let mut total_raw = 0u64;
         let mut total_packed_added = 0u64;
         let mut was_cancelled = false;
 
-        for (idx, remote_path) in remote_paths.into_iter().enumerate() {
+        for (idx, (staging_index, remote_path)) in ordered.into_iter().enumerate() {
             if check_pause_cancel(&pause, &cancel).await {
                 was_cancelled = true;
                 break;
             }
 
             let item_label = remote_leaf_name(&remote_path).unwrap_or_else(|_| remote_path.clone());
-            let item_dir = batch_dir.join(format!("item_{:03}", idx + 1));
+            let dated_label = if zip_timestamp(&item_label).is_some() {
+                let Some(label) = dated_snapshot_label(&item_label, &existing_day_tags) else {
+                    let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                        "SFTP: {item_label} is already archived; skipping."
+                    )));
+                    continue;
+                };
+                Some(label)
+            } else {
+                None
+            };
+            let item_dir = batch_dir.join(format!("item_{:03}", staging_index + 1));
 
             let _ = progress_tx.send(ArchiveProgressEvent::Stage {
                 index: idx + 1,
@@ -1141,6 +1237,9 @@ pub async fn download_and_archive_from_sftp(
                 Ok(downloaded_top_paths) => {
                     let mut items = scan_dropped_paths(&downloaded_top_paths, &existing_day_tags);
                     for it in &mut items {
+                        if let Some(label) = &dated_label {
+                            it.label = label.clone();
+                        }
                         if !it.already_in_repo && it.mode != ArchiveItemMode::EmptySkip {
                             it.selected = true;
                         }
@@ -1433,5 +1532,41 @@ pub async fn download_and_archive_from_sftp(
             "Warning: failed to clean SFTP staging {}: {e}",
             batch_dir.display()
         )));
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn dated_sftp_archives_keep_staging_paths_and_continue_day_labels() {
+        let early = "/z/archive-2026-12-12T102318Z.zip";
+        let late = "/a/archive-2026-12-13T193814Z.zip";
+        let unknown = "/other.zip";
+        assert_eq!(
+            ordered_remote_paths(vec![late.into(), early.into(), unknown.into()]),
+            vec![(2, early.into()), (0, late.into()), (1, unknown.into())]
+        );
+        let mut existing = HashSet::from(["Day_713".into(), "archive-2026-12-11T102318Z".into()]);
+        let first = dated_snapshot_label("archive-2026-12-12T102318Z.zip", &existing).unwrap();
+        assert_eq!(first, "Day_714__archive-2026-12-12T102318Z");
+        existing.insert(first);
+        assert!(dated_snapshot_label("archive-2026-12-12T102318Z.zip", &existing).is_none());
+        assert!(dated_snapshot_label("archive-2026-12-11T102318Z.zip", &existing).is_none());
+        assert_eq!(
+            dated_snapshot_label("archive-2026-12-13T193814Z.zip", &existing).as_deref(),
+            Some("Day_715__archive-2026-12-13T193814Z")
+        );
+    }
+
+    #[test]
+    fn date_parser_orders_by_time_and_ignores_invalid_dates() {
+        assert!(
+            zip_timestamp("world-2026-12-13T091100Z.ZIP")
+                < zip_timestamp("world-2026-12-13T111100Z.zip")
+        );
+        assert!(zip_timestamp("world-2026-02-31.zip").is_none());
+        assert!(zip_timestamp("world-2026-12-13.txt").is_none());
     }
 }

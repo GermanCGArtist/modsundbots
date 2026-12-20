@@ -828,7 +828,6 @@ impl ReplaysViewState {
                         }
                     });
                 });
-                theme::term_progress_bar(ui, palette, frac, ui.available_width());
             }
 
             for (pos, job) in self.splice_queue.iter().enumerate() {

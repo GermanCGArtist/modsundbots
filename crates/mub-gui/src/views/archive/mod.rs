@@ -1,3 +1,4 @@
+mod activity;
 pub mod import_dedup;
 mod map_build;
 pub mod map_view;
@@ -8,10 +9,10 @@ pub mod snapshots;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Margin, RichText};
+use eframe::egui::{self, Color32, RichText};
 use map_view::MapViewState;
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
@@ -69,7 +70,6 @@ enum FolderPickTarget {
 
 pub enum ArchiveAction {
     Toast(ToastTone, String),
-    TaskProgress(Option<(f32, String)>),
 }
 
 enum ArchiveBgEvent {
@@ -291,7 +291,7 @@ pub struct ArchiveViewState {
 impl ArchiveViewState {
     pub fn new(paths: &AppPaths) -> Self {
         let store = ArchiveRepoStore::load(&paths.archives_file()).unwrap_or_default();
-        let selected_repo_id = store.repos.first().map(|r| r.id.clone());
+        let selected_repo_id = store.startup_repo().map(|r| r.id.clone());
         let snapshot_cache = load_snapshot_cache(paths);
         let initial_source = store
             .repos
@@ -338,7 +338,7 @@ impl ArchiveViewState {
             restic_active: None,
             unzip_active: BTreeMap::new(),
             upload_pending_after_job: false,
-            console_drawer_open: true,
+            console_drawer_open: false,
             job_logs: VecDeque::with_capacity(500),
             pause_flag: None,
             cancel_flag: None,
@@ -745,7 +745,7 @@ impl ArchiveViewState {
         });
     }
 
-    fn drain_events(
+    pub fn drain_events(
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
         ctx: &egui::Context,
@@ -949,7 +949,7 @@ impl ArchiveViewState {
                     self.job_paused = false;
                     self.restic_active = None;
                     self.unzip_active.clear();
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match res {
                         Ok(msg) => {
                             self.push_log(format!("restic check OK:\n{msg}"));
@@ -967,7 +967,7 @@ impl ArchiveViewState {
                 ArchiveBgEvent::SohoIndexFinished(res) => {
                     self.job_running = false;
                     self.restic_active = None;
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match res {
                         Ok(report) => {
                             let msg = format!(
@@ -986,7 +986,7 @@ impl ArchiveViewState {
                 ArchiveBgEvent::SohoRepairFinished(res) => {
                     self.job_running = false;
                     self.restic_active = None;
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match res {
                         Ok(report) => {
                             let msg = format!(
@@ -1067,7 +1067,7 @@ impl ArchiveViewState {
                     self.job_running = false;
                     self.job_paused = false;
                     self.restic_active = None;
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match result {
                         Ok(map) => {
                             self.job_progress = 1.0;
@@ -1103,7 +1103,6 @@ impl ArchiveViewState {
                     let repo_id = build.repo_id.clone();
                     self.job_progress = build.fraction();
                     (self.job_done_items, self.job_total_items) = build.days_on_map();
-                    let status = build.overall_text(now, self.job_paused);
                     if let IngestProgress::Day(report) = &progress {
                         let what = if report.decoded_chunks == 0 {
                             "unchanged".to_string()
@@ -1118,10 +1117,7 @@ impl ArchiveViewState {
                             report.day, report.snapshot
                         ));
                     }
-                    actions.push(ArchiveAction::TaskProgress(Some((
-                        self.job_progress,
-                        format!("Map build: {status}"),
-                    ))));
+
                     if due
                         && !self.map_view.quick_mode
                         && self.selected_repo_id.as_deref() == Some(repo_id.as_str())
@@ -1140,7 +1136,7 @@ impl ArchiveViewState {
                     self.cancel_flag = None;
                     // The snapshot list could not be read while the build held the repository.
                     self.loaded_repo_key = None;
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match result {
                         Ok(summary) => {
                             self.job_progress = 1.0;
@@ -1187,14 +1183,13 @@ impl ArchiveViewState {
                     self.job_progress = pct;
                     self.restic_active = Some(("CLAUDIUS SWEEP".into(), pct, msg.clone()));
                     self.push_log(format!("[claudius sweep {done}/{total}] {msg}"));
-                    actions.push(ArchiveAction::TaskProgress(Some((pct, msg))));
                 }
                 ArchiveBgEvent::MapSweepFinished(res) => {
                     self.job_running = false;
                     self.job_paused = false;
                     self.restic_active = None;
                     self.unzip_active.clear();
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match res {
                         Ok(drawn) => {
                             self.job_progress = 1.0;
@@ -1280,14 +1275,14 @@ impl ArchiveViewState {
                     self.sftp.form_key_path = path.display().to_string();
                 }
                 ArchiveBgEvent::SftpDownloadProgress(sev) => {
-                    self.handle_sftp_progress(sev, actions);
+                    self.handle_sftp_progress(sev);
                 }
                 ArchiveBgEvent::SftpDownloadFinished { dest_dir, result } => {
                     self.job_running = false;
                     self.job_paused = false;
                     self.restic_active = None;
                     self.unzip_active.clear();
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     match result {
                         Ok(count) => {
                             self.job_progress = 1.0;
@@ -1318,7 +1313,7 @@ impl ArchiveViewState {
                     self.job_paused = false;
                     self.restic_active = None;
                     self.unzip_active.clear();
-                    actions.push(ArchiveAction::TaskProgress(None));
+
                     self.push_log(format!("ERROR: {err}"));
                     actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
                 }
@@ -1354,10 +1349,6 @@ impl ArchiveViewState {
                             self.job_label = format!("[{index}/{total}] {message}");
                         }
                         self.push_log(format!("[{index}/{total}] {label}: {message}"));
-                        actions.push(ArchiveAction::TaskProgress(Some((
-                            self.job_progress,
-                            self.job_label.clone(),
-                        ))));
                     }
                     ArchiveProgressEvent::ItemProgress {
                         label,
@@ -1437,10 +1428,6 @@ impl ArchiveViewState {
                     ArchiveProgressEvent::SyncProgress { line } => {
                         self.job_label = format!("GDrive: {line}");
                         self.restic_active = Some(("RCLONE SYNC".to_string(), 0.5, line));
-                        actions.push(ArchiveAction::TaskProgress(Some((
-                            0.6,
-                            self.job_label.clone(),
-                        ))));
                     }
                     ArchiveProgressEvent::Paused(p) => {
                         self.job_paused = p;
@@ -1501,7 +1488,7 @@ impl ArchiveViewState {
                         self.job_running = false;
                         self.job_paused = false;
                         self.job_progress = 1.0;
-                        actions.push(ArchiveAction::TaskProgress(None));
+
                         actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
                     }
                     ArchiveProgressEvent::SyncCompleted { cancelled } => {
@@ -1510,7 +1497,7 @@ impl ArchiveViewState {
                         self.job_progress = 1.0;
                         self.restic_active = None;
                         self.unzip_active.clear();
-                        actions.push(ArchiveAction::TaskProgress(None));
+
                         let msg = if cancelled {
                             "Google Drive sync stopped (resumable anytime).".to_string()
                         } else {
@@ -1528,7 +1515,7 @@ impl ArchiveViewState {
                         self.job_progress = 1.0;
                         self.restic_active = None;
                         self.unzip_active.clear();
-                        actions.push(ArchiveAction::TaskProgress(None));
+
                         self.last_rebuild_outputs = output_paths;
                         let msg = format!("Rebuilt {rebuilt} snapshot(s) successfully.");
                         self.push_log(msg.clone());
@@ -1540,7 +1527,7 @@ impl ArchiveViewState {
                         self.job_paused = false;
                         self.restic_active = None;
                         self.unzip_active.clear();
-                        actions.push(ArchiveAction::TaskProgress(None));
+
                         self.push_log(format!("ERROR: {err}"));
                         actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
                     }
@@ -1557,7 +1544,6 @@ impl ArchiveViewState {
         let profiles = app.profiles;
 
         let mut actions = Vec::new();
-        self.drain_events(rt, ctx, paths, &mut actions);
 
         if !self.tool_health_requested {
             self.tool_health_requested = true;
@@ -1612,7 +1598,7 @@ impl ArchiveViewState {
                 if theme::term_tab(
                     ui,
                     palette,
-                    "01 IMPORT & DEDUPLICATE",
+                    "Import",
                     self.sub_tab == ArchiveSubTab::ImportDedup,
                 )
                 .clicked()
@@ -1623,7 +1609,7 @@ impl ArchiveViewState {
                 if theme::term_tab(
                     ui,
                     palette,
-                    &format!("02 SNAPSHOTS & REBUILD ({})", self.snapshots.len()),
+                    &format!("Snapshots ({})", self.snapshots.len()),
                     self.sub_tab == ArchiveSubTab::SnapshotsRebuild,
                 )
                 .clicked()
@@ -1631,24 +1617,14 @@ impl ArchiveViewState {
                     self.sub_tab = ArchiveSubTab::SnapshotsRebuild;
                 }
                 ui.add_space(12.0);
-                if theme::term_tab(
-                    ui,
-                    palette,
-                    "03 MAP VIEW",
-                    self.sub_tab == ArchiveSubTab::MapView,
-                )
-                .clicked()
+                if theme::term_tab(ui, palette, "Map", self.sub_tab == ArchiveSubTab::MapView)
+                    .clicked()
                 {
                     self.sub_tab = ArchiveSubTab::MapView;
                 }
                 ui.add_space(12.0);
-                if theme::term_tab(
-                    ui,
-                    palette,
-                    "04 SFTP SERVER",
-                    self.sub_tab == ArchiveSubTab::Sftp,
-                )
-                .clicked()
+                if theme::term_tab(ui, palette, "SFTP", self.sub_tab == ArchiveSubTab::Sftp)
+                    .clicked()
                 {
                     self.sub_tab = ArchiveSubTab::Sftp;
                 }
@@ -1656,7 +1632,7 @@ impl ArchiveViewState {
                 if theme::term_tab(
                     ui,
                     palette,
-                    &format!("05 CONSOLE ({})", self.job_logs.len()),
+                    &format!("Logs ({})", self.job_logs.len()),
                     self.sub_tab == ArchiveSubTab::Console,
                 )
                 .clicked()
@@ -1667,12 +1643,6 @@ impl ArchiveViewState {
             theme::term_divider(ui, palette);
             ui.add_space(4.0);
 
-            // Always-visible live progress & Pause/Resume/Stop banner when a job is active
-            if self.job_running {
-                self.ui_active_job_banner(ui, palette);
-                ui.add_space(6.0);
-            }
-
             match self.sub_tab {
                 ArchiveSubTab::ImportDedup => {
                     self.ui_import_dedup_tab(ui, ctx, palette, rt, paths, &mut actions);
@@ -1681,6 +1651,11 @@ impl ArchiveViewState {
                     self.ui_snapshots_rebuild_tab(ui, app, &mut actions);
                 }
                 ArchiveSubTab::MapView => {
+                    if let Some(build) = &self.map_build {
+                        egui::CollapsingHeader::new("Map build regions").show(ui, |ui| {
+                            build.draw_regions(ui, palette);
+                        });
+                    }
                     self.ui_map_view_tab(ui, app, &mut actions);
                 }
                 ArchiveSubTab::Sftp => {
@@ -1839,6 +1814,7 @@ impl ArchiveViewState {
                             .size(11.5)
                             .color(palette.ink_muted),
                     );
+                    ui.add_enabled_ui(!self.job_running, |ui| {
                     egui::ComboBox::from_id_salt("archive_repo_select")
                         .selected_text(RichText::new(&active_name).monospace().size(12.0))
                         .width(210.0)
@@ -1858,6 +1834,7 @@ impl ArchiveViewState {
                                 }
                             }
                         });
+                    });
 
                     if let Some(repo) = self.active_repo().cloned() {
                         let engine_badge = match repo.engine {
@@ -1892,6 +1869,19 @@ impl ArchiveViewState {
                             );
                         }
 
+                        let is_favorite = self.store.favorite_repo_id.as_deref() == Some(&repo.id);
+                        if theme::term_button(ui, palette, if is_favorite { "★" } else { "☆" }, ButtonTone::Focus)
+                            .on_hover_text(if is_favorite { "Clear startup favorite" } else { "Open this repository on startup" })
+                            .clicked()
+                        {
+                            let previous = self.store.favorite_repo_id.take();
+                            self.store.favorite_repo_id = (!is_favorite).then(|| repo.id.clone());
+                            if let Err(error) = self.store.save(&paths.archives_file()) {
+                                self.store.favorite_repo_id = previous;
+                                actions.push(ArchiveAction::Toast(ToastTone::Danger, error.to_string()));
+                            }
+                        }
+
                         if theme::term_button(ui, palette, "REFRESH", ButtonTone::Secondary)
                             .clicked()
                             && !self.loading_snapshots
@@ -1904,10 +1894,12 @@ impl ArchiveViewState {
                                 self.snapshot_source,
                             );
                         }
+                        ui.menu_button("Repository actions", |ui| {
                         if theme::term_button(ui, palette, "VERIFY", ButtonTone::Secondary)
                             .clicked()
                             && !self.job_running
                         {
+                            ui.close_menu();
                             self.job_running = true;
                             self.job_paused = false;
                             self.job_done_items = 0;
@@ -1940,18 +1932,12 @@ impl ArchiveViewState {
                             });
                         }
                         if repo.engine == ArchiveEngine::Soho {
-                            if theme::term_button(ui, palette, "MAP", ButtonTone::Focus)
-                                .on_hover_text("Open Claudius map & backup comparison view")
-                                .clicked()
-                            {
-                                self.map_view.quick_mode = false;
-                                self.sub_tab = ArchiveSubTab::MapView;
-                            }
                             if theme::term_button(ui, palette, "INDEX", ButtonTone::Secondary)
                                 .on_hover_text("Build memory-mapped restore index for faster restores")
                                 .clicked()
                                 && !self.job_running
                             {
+                                ui.close_menu();
                                 self.job_running = true;
                                 self.job_paused = false;
                                 self.job_done_items = 0;
@@ -1981,6 +1967,7 @@ impl ArchiveViewState {
                                 .clicked()
                                 && !self.job_running
                             {
+                                ui.close_menu();
                                 self.job_running = true;
                                 self.job_paused = false;
                                 self.job_done_items = 0;
@@ -2017,9 +2004,11 @@ impl ArchiveViewState {
                             .clicked()
                             && !self.job_running
                         {
+                            ui.close_menu();
                             self.spawn_sync_gdrive(rt, ctx, paths, repo.clone());
                         }
                         if theme::term_button(ui, palette, "EDIT", ButtonTone::Subtle).clicked() {
+                            ui.close_menu();
                             self.open_edit_repo_modal(&repo);
                         }
                         if theme::term_button(ui, palette, "UNLINK", ButtonTone::Danger)
@@ -2028,9 +2017,10 @@ impl ArchiveViewState {
                             )
                             .clicked()
                         {
+                            ui.close_menu();
                             self.store.remove(&repo.id);
                             let _ = self.store.save(&paths.archives_file());
-                            self.selected_repo_id = self.store.repos.first().map(|r| r.id.clone());
+                            self.selected_repo_id = self.store.startup_repo().map(|r| r.id.clone());
                             self.map_view
                                 .invalidate_for_repo(self.selected_repo_id.as_deref());
                             self.loaded_repo_key = None;
@@ -2040,6 +2030,7 @@ impl ArchiveViewState {
                                 format!("Unlinked '{}' (disk files untouched)", repo.name),
                             ));
                         }
+                        });
                     }
                 });
             }
@@ -2082,202 +2073,6 @@ impl ArchiveViewState {
             });
             ui.add_space(20.0);
         });
-    }
-
-    fn render_labeled_bar(
-        ui: &mut egui::Ui,
-        palette: &Palette,
-        left_label: &str,
-        right_stat: &str,
-        frac: f32,
-        fill_col: Color32,
-    ) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(left_label)
-                    .monospace()
-                    .size(11.0)
-                    .strong()
-                    .color(palette.ink),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(right_stat)
-                            .monospace()
-                            .size(11.0)
-                            .color(palette.ink_dim),
-                    )
-                    .truncate(),
-                );
-            });
-        });
-        let w = ui.available_width().max(80.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::hover());
-        if ui.is_rect_visible(rect) {
-            let p = ui.painter();
-            p.rect_filled(rect, egui::CornerRadius::ZERO, palette.bg);
-            let clamped = frac.clamp(0.0, 1.0);
-            if clamped > 0.0 {
-                let fill_rect = egui::Rect::from_min_size(
-                    rect.min,
-                    egui::vec2((rect.width() * clamped).max(2.0), rect.height()),
-                );
-                p.rect_filled(fill_rect, egui::CornerRadius::ZERO, fill_col);
-            }
-            p.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.0_f32, palette.border_hi),
-                egui::StrokeKind::Inside,
-            );
-        }
-    }
-
-    fn ui_active_job_banner(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        theme::term_box(
-            ui,
-            palette.raised,
-            if self.job_paused {
-                palette.warn
-            } else {
-                palette.focus
-            },
-            Margin::same(10),
-            |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let status_txt = if self.job_paused { "PAUSED" } else { "RUNNING" };
-                    let status_col = if self.job_paused {
-                        palette.warn
-                    } else {
-                        palette.mr
-                    };
-                    theme::term_badge(ui, status_txt, palette.on_focus, status_col);
-
-                    let btn_reserve = if self.pause_flag.is_some() {
-                        135.0
-                    } else {
-                        65.0
-                    };
-                    let lbl_w = (ui.available_width() - btn_reserve).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(lbl_w, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        self.map_build
-                                            .as_ref()
-                                            .map_or_else(|| self.job_label.clone(), |b| b.title()),
-                                    )
-                                    .monospace()
-                                    .size(12.0)
-                                    .strong()
-                                    .color(palette.ink),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::term_button(ui, palette, "STOP", ButtonTone::Danger).clicked()
-                            && let Some(ref flag) = self.cancel_flag
-                        {
-                            flag.store(true, Ordering::Relaxed);
-                            if let Some(ref pf) = self.pause_flag {
-                                pf.store(false, Ordering::Relaxed);
-                            }
-                            self.job_paused = false;
-                            self.push_log("Stop requested (finishing current safe step)...");
-                        }
-                        if self.pause_flag.is_some() {
-                            let (lbl, tone) = if self.job_paused {
-                                ("RESUME", ButtonTone::Cta)
-                            } else {
-                                ("PAUSE", ButtonTone::Warn)
-                            };
-                            if theme::term_button(ui, palette, lbl, tone).clicked()
-                                && let Some(ref pf) = self.pause_flag
-                            {
-                                let next = !self.job_paused;
-                                pf.store(next, Ordering::Relaxed);
-                                self.job_paused = next;
-                                self.push_log(if next {
-                                    "Job PAUSED by user."
-                                } else {
-                                    "Job RESUMED by user."
-                                });
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-                let overall_pct = (self.job_progress * 100.0).round() as u32;
-                let overall_stat = if let Some(build) = &self.map_build {
-                    build.overall_text(Instant::now(), self.job_paused)
-                } else if self.job_total_items > 0 {
-                    format!(
-                        "{}/{} items · {overall_pct}%",
-                        self.job_done_items, self.job_total_items
-                    )
-                } else {
-                    format!("{overall_pct}%")
-                };
-                Self::render_labeled_bar(
-                    ui,
-                    palette,
-                    "OVERALL",
-                    &overall_stat,
-                    self.job_progress,
-                    if self.job_paused {
-                        palette.warn
-                    } else {
-                        palette.focus
-                    },
-                );
-
-                if let Some((ref label, pct, ref detail)) = self.restic_active {
-                    ui.add_space(5.0);
-                    let pct_i = (pct * 100.0).round() as u32;
-                    Self::render_labeled_bar(
-                        ui,
-                        palette,
-                        label,
-                        &format!("{pct_i}% · {detail}"),
-                        pct,
-                        palette.mr,
-                    );
-                }
-
-                if let Some(build) = &self.map_build {
-                    if let Some((label, pct, detail)) = build.day_bar() {
-                        ui.add_space(5.0);
-                        Self::render_labeled_bar(ui, palette, &label, &detail, pct, palette.mr);
-                    }
-                    ui.add_space(6.0);
-                    build.draw_regions(ui, palette);
-                    // Keeps the time left current between steps.
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
-                }
-
-                for (day, (pct, detail)) in &self.unzip_active {
-                    ui.add_space(4.0);
-                    let pct_i = (pct * 100.0).round() as u32;
-                    Self::render_labeled_bar(
-                        ui,
-                        palette,
-                        &format!("UNZIP {day}"),
-                        &format!("{pct_i}% · {detail}"),
-                        *pct,
-                        palette.player,
-                    );
-                }
-            },
-        );
     }
 
     fn ui_console_drawer(
@@ -2402,8 +2197,7 @@ impl ArchiveViewState {
             let hi = a.max(b);
             for snap in &self.snapshots {
                 if let Some(ref tag) = snap.day_tag
-                    && let Some(num_str) = tag.strip_prefix("Day_")
-                    && let Ok(n) = num_str.parse::<u64>()
+                    && let Some(n) = mub_core::archive::parse_day_number(tag)
                     && (lo..=hi).contains(&n)
                 {
                     self.selected_snapshot_ids.insert(snap.id.clone());

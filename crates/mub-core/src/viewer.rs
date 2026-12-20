@@ -13,6 +13,12 @@ use std::{
 };
 use tokio::sync::mpsc as async_queue;
 use viewer_protocol::{Command as Action, Open};
+
+pub fn executable_path() -> io::Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?
+        .with_file_name(format!("manhattan-viewer{}", std::env::consts::EXE_SUFFIX)))
+}
+
 struct Renderer {
     child: Child,
     commands: mpsc::SyncSender<Action>,
@@ -22,11 +28,20 @@ struct Renderer {
 }
 impl Renderer {
     fn start() -> io::Result<Self> {
-        let exe = std::env::current_exe()?
-            .with_file_name(format!("manhattan-viewer{}", std::env::consts::EXE_SUFFIX));
-        let mut cmd = Command::new(exe);
+        let exe = executable_path()?;
+        let mut cmd = Command::new(&exe);
         crate::fs_util::configure_background_std_command(&mut cmd);
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                let mut message = format!("{}: {error}", exe.display());
+                if error.kind() == io::ErrorKind::NotFound {
+                    message.push_str(" Extract the full ModsUndBots release archive and keep the launcher and viewer in the same folder.");
+                }
+                io::Error::new(error.kind(), message)
+            })?;
         let (commands, rx) = mpsc::sync_channel(64);
         let (tx, events) = mpsc::channel();
         let mut input = child.stdin.take().unwrap();
