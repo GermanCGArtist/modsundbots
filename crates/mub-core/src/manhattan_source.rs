@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Cursor};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -299,7 +299,7 @@ pub async fn build_manhattan_from_github(
         .bytes()
         .await?;
     on_log(format!(
-        "Downloaded {:.1} MiB — extracting rust/ workspace...",
+        "Downloaded {:.1} MiB — extracting repository source...",
         bytes.len() as f64 / (1024.0 * 1024.0)
     ));
 
@@ -310,56 +310,10 @@ pub async fn build_manhattan_from_github(
     fs::create_dir_all(&src_root)?;
 
     let src_root_c = src_root.clone();
-    let extracted_rust_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let cursor = Cursor::new(bytes);
-        let mut archive = ZipArchive::new(cursor)?;
-        let rust_out = src_root_c.join("rust");
-        fs::create_dir_all(&rust_out)?;
-        let mut count = 0usize;
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i)?;
-            let name = file.name().to_string();
-            // GitHub zipballs wrap everything in `<repo>-<sha>/...`.
-            let Some(after_root) = name.split_once('/').map(|(_, rest)| rest) else {
-                continue;
-            };
-            let Some(rel) = after_root.strip_prefix("rust/") else {
-                continue;
-            };
-            if rel.is_empty() {
-                continue;
-            }
-            let out_path = rust_out.join(rel);
-            if !out_path.starts_with(&rust_out) {
-                continue;
-            }
-            if file.is_dir() {
-                fs::create_dir_all(&out_path)?;
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut out_file = File::create(&out_path)?;
-                io::copy(&mut file, &mut out_file)?;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            bail!(
-                "No 'rust/' directory found in this ref. Make sure you selected a Rust branch such as '{DEFAULT_MANHATTAN_BRANCH}'."
-            );
-        }
-        Ok(rust_out)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("Extract task failed: {e}"))??;
-
-    if !extracted_rust_dir.join("Cargo.toml").is_file() {
-        let _ = fs::remove_dir_all(&src_root);
-        bail!(
-            "Extracted rust/ folder does not contain Cargo.toml — select a Manhattan Rust branch/commit."
-        );
-    }
+    let extracted_rust_dir =
+        tokio::task::spawn_blocking(move || extract_manhattan_source(&bytes, &src_root_c))
+            .await
+            .context("Manhattan source extraction task failed")??;
 
     on_log(format!(
         "Running: cargo build --release --bin manhattan-engine (in {})",
@@ -447,4 +401,72 @@ pub async fn build_manhattan_from_github(
     let _ = fs::remove_dir_all(&src_root);
     on_log(format!("Cached Manhattan build '{build_id}' successfully!"));
     Ok(build)
+}
+
+// Keep repository-relative paths intact. Rust build scripts can read sibling
+// projects, such as common/ where the fleet wire protocol is defined.
+fn extract_manhattan_source(bytes: &[u8], dest: &Path) -> Result<PathBuf> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        let mut components = path.components();
+        if !matches!(components.next(), Some(Component::Normal(_)))
+            || !components
+                .clone()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            continue;
+        }
+        let relative = components.as_path();
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let output = dest.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&output)?;
+        } else {
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            io::copy(&mut entry, &mut File::create(&output)?)?;
+        }
+    }
+
+    let rust_dir = dest.join("rust");
+    ensure!(
+        rust_dir.join("Cargo.toml").is_file(),
+        "The source ref has no rust/Cargo.toml. Select a Manhattan Rust branch or commit."
+    );
+    Ok(rust_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn source_extraction_keeps_sibling_protocol_files() {
+        let wire = "common/src/main/java/dev/manhattan/fleet/wire/FleetWire.java";
+        let temp = std::env::temp_dir().join(format!("mub-manhattan-{}", uuid::Uuid::new_v4()));
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for path in ["rust/Cargo.toml", wire] {
+            writer
+                .start_file(
+                    format!("Manhattan-abcd/{path}"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(path.as_bytes()).unwrap();
+        }
+        let zip = writer.finish().unwrap().into_inner();
+        let rust_dir = extract_manhattan_source(&zip, &temp).unwrap();
+        assert_eq!(rust_dir, temp.join("rust"));
+        assert_eq!(fs::read_to_string(temp.join(wire)).unwrap(), wire);
+        let _ = fs::remove_dir_all(temp);
+    }
 }

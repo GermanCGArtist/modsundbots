@@ -15,8 +15,8 @@ permissions:
 
 jobs:
   build-windows:
-    # The v0.10.9 Windows assets are built and published locally.
-    if: ${{ (inputs.tag || github.ref_name) != 'v0.10.9' }}
+    # These Windows release assets are built and published locally.
+    if: ${{ (inputs.tag || github.ref_name) != 'v0.10.9' && (inputs.tag || github.ref_name) != 'v0.10.11' }}
     name: Build Windows (x86_64)
     runs-on: windows-latest
     steps:
