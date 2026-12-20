@@ -44,7 +44,9 @@ impl ServersView {
         server_id: &str,
     ) {
         ui.horizontal(|ui| {
-            if ui.small_button("..").clicked() && self.current_dir != "/" {
+            if theme::term_button(ui, palette, "..", ButtonTone::Secondary).clicked()
+                && self.current_dir != "/"
+            {
                 self.current_dir = parent_panel_path(&self.current_dir);
                 self.refresh_files(rt);
             }
@@ -55,10 +57,10 @@ impl ServersView {
                     .color(palette.focus),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Refresh").clicked() {
+                if theme::term_button(ui, palette, "REFRESH", ButtonTone::Secondary).clicked() {
                     self.refresh_files(rt);
                 }
-                if ui.small_button("+ Folder").clicked() {
+                if theme::term_button(ui, palette, "+ FOLDER", ButtonTone::Secondary).clicked() {
                     self.show_new_folder = !self.show_new_folder;
                 }
             });
@@ -160,7 +162,7 @@ impl ServersView {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Del").clicked() {
+                        if theme::term_button(ui, palette, "DEL", ButtonTone::Danger).clicked() {
                             self.confirm_modal = Some(ConfirmKind::DeleteFile {
                                 provider_id: provider_id.to_string(),
                                 server_id: server_id.to_string(),
@@ -169,7 +171,8 @@ impl ServersView {
                             });
                         }
                         if e.is_file
-                            && ui.small_button("DL").clicked()
+                            && theme::term_button(ui, palette, "DL", ButtonTone::Secondary)
+                                .clicked()
                             && let Ok(client) = self.resolve_client(provider_id)
                         {
                             let sid = server_id.to_string();

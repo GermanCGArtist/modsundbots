@@ -803,6 +803,7 @@ impl MubApp {
         if !self.active_action_descriptions().is_empty() {
             self.show_restart_confirm = true;
         } else {
+            self.window_state.flush(&self.paths);
             match spawn_updated_relaunch_at(&installed.relaunch_path) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}")),
@@ -900,6 +901,7 @@ impl MubApp {
         }
         if do_restart {
             self.show_restart_confirm = false;
+            self.window_state.flush(&self.paths);
             match spawn_updated_relaunch_at(&installed.relaunch_path) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {

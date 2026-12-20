@@ -1894,7 +1894,12 @@ impl ArchiveViewState {
                                 self.snapshot_source,
                             );
                         }
-                        ui.menu_button("Repository actions", |ui| {
+                        ui.menu_button(
+                            RichText::new("ACTIONS ▾")
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.ink),
+                            |ui| {
                         if theme::term_button(ui, palette, "VERIFY", ButtonTone::Secondary)
                             .clicked()
                             && !self.job_running

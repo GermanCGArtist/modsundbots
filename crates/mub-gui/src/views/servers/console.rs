@@ -43,7 +43,7 @@ impl ServersView {
             } else if theme::term_button(ui, palette, "CONNECT LIVE", ButtonTone::Cta).clicked() {
                 self.connect_console(rt, provider_id.to_string(), server_id.to_string());
             }
-            if ui.small_button("Clear").clicked() {
+            if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
                 self.console_lines.clear();
             }
             ui.checkbox(&mut self.console_autoscroll, "Auto-scroll");

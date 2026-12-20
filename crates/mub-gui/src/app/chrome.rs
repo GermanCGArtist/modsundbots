@@ -407,7 +407,7 @@ impl eframe::App for MubApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let stop = format!("Stop All ({running_count})");
                                 if ui
                                     .add_enabled_ui(running_count > 0, |ui| {
@@ -598,25 +598,41 @@ impl eframe::App for MubApp {
         }
 
         // 6. Command Palette Modal (Ctrl+K)
+        let cmd_focus_id = Id::new("mub_cmd_focus_once");
         if self.show_cmd_palette {
-            self.ui_command_palette(ctx, &palette);
+            self.ui_command_palette(ctx, &palette, cmd_focus_id);
+        } else {
+            ctx.data_mut(|d| d.remove::<bool>(cmd_focus_id));
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.window_state.flush(&self.paths);
     }
 }
 
 impl MubApp {
-    fn ui_command_palette(&mut self, ctx: &egui::Context, palette: &Palette) {
+    fn ui_command_palette(&mut self, ctx: &egui::Context, palette: &Palette, cmd_focus_id: Id) {
         let screen = ctx.screen_rect();
-        egui::Area::new(Id::new("mub_command_palette"))
-            .order(Order::Foreground)
-            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+        egui::Area::new(Id::new("mub_command_palette_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 ui.painter().rect_filled(
                     screen,
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 145),
                 );
+                if resp.clicked() {
+                    self.show_cmd_palette = false;
+                }
+            });
 
+        egui::Area::new(Id::new("mub_command_palette"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+            .show(ctx, |ui| {
                 theme::term_raised(ui, palette, |ui| {
                     ui.set_width(520.0);
                     ui.horizontal(|ui| {
@@ -645,7 +661,11 @@ impl MubApp {
                         "type command or profile name...",
                         496.0,
                     );
-                    resp.request_focus();
+                    let already_focused = ctx.data(|d| d.get_temp::<bool>(cmd_focus_id).unwrap_or(false));
+                    if !already_focused {
+                        resp.request_focus();
+                        ctx.data_mut(|d| d.insert_temp(cmd_focus_id, true));
+                    }
 
                     ui.add_space(4.0);
                     let q = self.cmd_query.trim().to_lowercase();
@@ -653,33 +673,33 @@ impl MubApp {
                     let static_cmds: Vec<(&str, &str, Color32, u8)> = vec![
                         ("> go instances", "01 INSTANCES", palette.focus, 1),
                         ("> go bot collections", "02 COLLECTIONS", palette.bot, 8),
-                        ("> go accounts", "04 ACCOUNTS", palette.player, 3),
-                        ("> go wall (bot thumbnails)", "06 WALL", palette.bot, 9),
+                        ("> go wall (bot thumbnails)", "03 WALL", palette.bot, 9),
                         (
                             "> go replays (flashback manager)",
-                            "07 REPLAYS",
+                            "04 REPLAYS",
                             palette.danger,
                             10,
                         ),
                         (
                             "> go world archives (soho + restic + gdrive)",
-                            "08 ARCHIVES",
+                            "05 ARCHIVES",
                             palette.focus,
                             11,
                         ),
                         (
                             "> go manhattan (rust bots + studio)",
-                            "09 MANHATTAN",
+                            "06 MANHATTAN",
                             palette.bot,
                             12,
                         ),
                         (
                             "> go servers (wisehosting / pterodactyl)",
-                            "SERVERS",
+                            "07 SERVERS",
                             palette.focus,
                             13,
                         ),
-                        ("> go config", "10 CONFIG", palette.meta, 5),
+                        ("> go accounts", "08 ACCOUNTS", palette.player, 3),
+                        ("> go config", "09 CONFIG", palette.meta, 5),
                         ("> launch all bots (staggered)", "SWARM", palette.bot, 6),
                         ("> stop all active instances", "SIGKILL", palette.danger, 7),
                     ];

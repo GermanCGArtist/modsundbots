@@ -538,140 +538,170 @@ impl ServersView {
 
         ui.add_space(6.0);
 
-        ui.columns(2, |cols| {
-            // Left column: providers + servers list
-            cols[0].set_max_width(280.0);
-            egui::Frame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::same(8))
-                .show(&mut cols[0], |ui| {
-                    ui.label(
-                        RichText::new("SAVED HOSTS")
-                            .monospace()
-                            .size(11.0)
-                            .color(palette.meta),
-                    );
-                    ui.add_space(4.0);
-                    if self.store.providers.is_empty() {
-                        ui.label(
-                            RichText::new("No providers added yet.\nClick [+] ADD PROVIDER to connect WiseHosting or any Pterodactyl host.")
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.ink_dim),
-                        );
-                    }
-                    let providers = self.store.providers.clone();
-                    for p in providers {
-                        let selected = self.selected_provider_id.as_deref() == Some(p.id.as_str());
-                        let fill = if selected { palette.raised } else { palette.surface };
-                        let stroke = if selected { palette.focus } else { palette.border };
-                        egui::Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, stroke))
-                            .inner_margin(Margin::same(6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            RichText::new(&p.name)
+        let panel_h = ui.available_height().max(240.0);
+        ui.horizontal_top(|ui| {
+            // Left column: providers + servers list (fixed width, scrollable)
+            ui.allocate_ui_with_layout(
+                egui::vec2(276.0, panel_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(276.0);
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("servers_left_scroll")
+                                .max_height((panel_h - 16.0).max(160.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("SAVED HOSTS")
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(palette.meta),
+                                    );
+                                    ui.add_space(4.0);
+                                    if self.store.providers.is_empty() {
+                                        ui.label(
+                                            RichText::new("No providers added yet.\nClick [+] ADD PROVIDER to connect WiseHosting or any Pterodactyl host.")
                                                 .monospace()
-                                                .strong()
-                                                .color(palette.ink),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.selected_provider_id = Some(p.id.clone());
-                                        self.selected_server_id = None;
-                                        self.servers.clear();
-                                        self.resources = None;
-                                        self.disconnect_console();
-                                        if p.kind.supports_api() {
-                                            self.refresh_servers(rt, p.id.clone());
-                                        }
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(p.kind.label())
-                                        .monospace()
-                                        .size(10.0)
-                                        .color(palette.meta),
-                                );
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Window").clicked() {
-                                        let _ = open_url_in_webview(
-                                            &p.browser_url(None),
-                                            &format!("{} — Panel", p.name),
-                                            &paths.webview_data_dir(),
+                                                .size(11.0)
+                                                .color(palette.ink_dim),
                                         );
                                     }
-                                    if ui.small_button("Browser").clicked() {
-                                        let _ = open_url_in_browser(&p.browser_url(None));
+                                    let providers = self.store.providers.clone();
+                                    for p in providers {
+                                        let selected = self.selected_provider_id.as_deref() == Some(p.id.as_str());
+                                        let fill = if selected { palette.raised } else { palette.surface };
+                                        let stroke = if selected { palette.focus } else { palette.border };
+                                        egui::Frame::new()
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0_f32, stroke))
+                                            .inner_margin(Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected,
+                                                            RichText::new(&p.name)
+                                                                .monospace()
+                                                                .strong()
+                                                                .color(palette.ink),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_provider_id = Some(p.id.clone());
+                                                        self.selected_server_id = None;
+                                                        self.servers.clear();
+                                                        self.resources = None;
+                                                        self.disconnect_console();
+                                                        if p.kind.supports_api() {
+                                                            self.refresh_servers(rt, p.id.clone());
+                                                        }
+                                                    }
+                                                });
+                                                ui.label(
+                                                    RichText::new(p.kind.label())
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(palette.meta),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if theme::term_button(ui, palette, "WIN", ButtonTone::Subtle)
+                                                        .on_hover_text("Open panel in desktop window")
+                                                        .clicked()
+                                                    {
+                                                        let _ = open_url_in_webview(
+                                                            &p.browser_url(None),
+                                                            &format!("{} — Panel", p.name),
+                                                            &paths.webview_data_dir(),
+                                                        );
+                                                    }
+                                                    if theme::term_button(ui, palette, "WEB", ButtonTone::Subtle)
+                                                        .on_hover_text("Open panel in browser")
+                                                        .clicked()
+                                                    {
+                                                        let _ = open_url_in_browser(&p.browser_url(None));
+                                                    }
+                                                    if theme::term_button(ui, palette, "EDIT", ButtonTone::Subtle).clicked() {
+                                                        self.open_edit_provider_modal(&p);
+                                                    }
+                                                    if theme::term_button(ui, palette, "DEL", ButtonTone::Danger).clicked() {
+                                                        self.confirm_modal = Some(ConfirmKind::RemoveProvider {
+                                                            provider_id: p.id.clone(),
+                                                            provider_name: p.name.clone(),
+                                                        });
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(4.0);
                                     }
-                                    if ui.small_button("Edit").clicked() {
-                                        self.open_edit_provider_modal(&p);
-                                    }
-                                    if ui.small_button("Del").clicked() {
-                                        self.confirm_modal = Some(ConfirmKind::RemoveProvider {
-                                            provider_id: p.id.clone(),
-                                            provider_name: p.name.clone(),
-                                        });
+
+                                    if !self.servers.is_empty() {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new("SERVERS")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(palette.meta),
+                                        );
+                                        ui.add_space(4.0);
+                                        let servers = self.servers.clone();
+                                        for s in servers {
+                                            let is_sel =
+                                                self.selected_server_id.as_deref() == Some(s.identifier.as_str());
+                                            if ui
+                                                .selectable_label(
+                                                    is_sel,
+                                                    RichText::new(format!("{} ({})", s.name, s.identifier))
+                                                        .monospace()
+                                                        .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.selected_server_id = Some(s.identifier.clone());
+                                                self.resources = None;
+                                                self.files.clear();
+                                                self.backups.clear();
+                                                self.current_dir = "/".to_string();
+                                                self.disconnect_console();
+                                                self.refresh_resources(rt);
+                                                if self.active_tab == ServerTab::Files {
+                                                    self.refresh_files(rt);
+                                                } else if self.active_tab == ServerTab::Backups {
+                                                    self.refresh_backups(rt);
+                                                }
+                                            }
+                                        }
+                                    } else if self.loading_servers {
+                                        ui.label(RichText::new("Loading servers...").monospace().size(11.0).color(palette.meta));
                                     }
                                 });
-                            });
-                        ui.add_space(4.0);
-                    }
+                        });
+                },
+            );
 
-                    if !self.servers.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new("SERVERS")
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.meta),
-                        );
-                        ui.add_space(4.0);
-                        let servers = self.servers.clone();
-                        for s in servers {
-                            let is_sel =
-                                self.selected_server_id.as_deref() == Some(s.identifier.as_str());
-                            if ui
-                                .selectable_label(
-                                    is_sel,
-                                    RichText::new(format!("{} ({})", s.name, s.identifier))
-                                        .monospace()
-                                        .size(11.0),
-                                )
-                                .clicked()
-                            {
-                                self.selected_server_id = Some(s.identifier.clone());
-                                self.resources = None;
-                                self.files.clear();
-                                self.backups.clear();
-                                self.current_dir = "/".to_string();
-                                self.disconnect_console();
-                                self.refresh_resources(rt);
-                                if self.active_tab == ServerTab::Files {
-                                    self.refresh_files(rt);
-                                } else if self.active_tab == ServerTab::Backups {
-                                    self.refresh_backups(rt);
-                                }
-                            }
-                        }
-                    } else if self.loading_servers {
-                        ui.label(RichText::new("Loading servers...").monospace().size(11.0).color(palette.meta));
-                    }
-                });
+            ui.add_space(8.0);
 
             // Right column: active provider/server workspace
-            egui::Frame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::same(10))
-                .show(&mut cols[1], |ui| {
+            let right_w = ui.available_width().max(240.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, panel_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(right_w);
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                     let Some(provider) = self.selected_provider().cloned() else {
                         ui.label(
                             RichText::new("Select or add a server provider on the left.")
@@ -769,7 +799,9 @@ impl ServersView {
                         );
                         if let Some(addr) = &server.address {
                             ui.label(RichText::new(addr).monospace().color(palette.meta));
-                            if ui.small_button("Copy IP").clicked() {
+                            if theme::term_button(ui, palette, "COPY IP", ButtonTone::Subtle)
+                                .clicked()
+                            {
                                 ctx.copy_text(addr.clone());
                             }
                         }
@@ -874,7 +906,9 @@ impl ServersView {
                             self.ui_backups(ui, rt, palette, &provider.id, &server.identifier);
                         }
                     }
-                });
+                        });
+                },
+            );
         });
 
         self.render_provider_modal(ctx, rt, palette, &store_path);

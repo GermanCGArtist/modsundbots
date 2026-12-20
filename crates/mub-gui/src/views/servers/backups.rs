@@ -78,7 +78,7 @@ impl ServersView {
                 });
                 self.new_backup_name.clear();
             }
-            if ui.small_button("Refresh").clicked() {
+            if theme::term_button(ui, palette, "REFRESH", ButtonTone::Secondary).clicked() {
                 self.refresh_backups(rt);
             }
         });
@@ -134,7 +134,7 @@ impl ServersView {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Del").clicked() {
+                        if theme::term_button(ui, palette, "DEL", ButtonTone::Danger).clicked() {
                             self.confirm_modal = Some(ConfirmKind::DeleteBackup {
                                 provider_id: provider_id.to_string(),
                                 server_id: server_id.to_string(),
@@ -142,7 +142,10 @@ impl ServersView {
                                 backup_name: b.name.clone(),
                             });
                         }
-                        if b.is_successful && ui.small_button("Restore").clicked() {
+                        if b.is_successful
+                            && theme::term_button(ui, palette, "RESTORE", ButtonTone::Warn)
+                                .clicked()
+                        {
                             self.confirm_modal = Some(ConfirmKind::RestoreBackup {
                                 provider_id: provider_id.to_string(),
                                 server_id: server_id.to_string(),
@@ -151,7 +154,8 @@ impl ServersView {
                             });
                         }
                         if b.is_successful
-                            && ui.small_button("DL").clicked()
+                            && theme::term_button(ui, palette, "DL", ButtonTone::Secondary)
+                                .clicked()
                             && let Ok(client) = self.resolve_client(provider_id)
                         {
                             let sid = server_id.to_string();

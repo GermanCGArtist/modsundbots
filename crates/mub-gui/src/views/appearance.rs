@@ -33,7 +33,8 @@ impl MubApp {
                     .selectable_value(&mut self.settings.ui_font, id.into(), label)
                     .changed();
             }
-            if ui.button("Choose font…").clicked()
+            if theme::term_button(ui, palette, "CHOOSE FONT…", theme::ButtonTone::Secondary)
+                .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Font", &["ttf", "otf"])
                     .pick_file()
@@ -64,7 +65,14 @@ impl MubApp {
         changed |= ui.add(scale).changed();
 
         egui::CollapsingHeader::new("Palette colors").show(ui, |ui| {
-            if ui.button("Reset colors to preset").clicked() {
+            if theme::term_button(
+                ui,
+                palette,
+                "RESET COLORS TO PRESET",
+                theme::ButtonTone::Secondary,
+            )
+            .clicked()
+            {
                 self.settings.ui_colors.clear();
                 changed = true;
             }

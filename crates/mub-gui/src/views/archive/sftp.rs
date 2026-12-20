@@ -2083,11 +2083,25 @@ impl ArchiveViewState {
                                                     ctx_download_paths = Some(targets);
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Copy Remote Path").clicked() {
+                                                if theme::term_button(
+                                                    ui,
+                                                    palette,
+                                                    "COPY REMOTE PATH",
+                                                    ButtonTone::Subtle,
+                                                )
+                                                .clicked()
+                                                {
                                                     ctx_copy_path = Some(row_path.clone());
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Refresh Folder").clicked() {
+                                                if theme::term_button(
+                                                    ui,
+                                                    palette,
+                                                    "REFRESH FOLDER",
+                                                    ButtonTone::Subtle,
+                                                )
+                                                .clicked()
+                                                {
                                                     nav_target = Some((
                                                         self.sftp.current_path.clone(),
                                                         false,

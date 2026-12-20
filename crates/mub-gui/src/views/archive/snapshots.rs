@@ -81,7 +81,7 @@ impl ArchiveViewState {
                     &mut self.snap_search,
                     "/",
                     "search day tag or snapshot ID...",
-                    230.0,
+                    280.0,
                 );
 
                 ui.add_sized(
@@ -106,11 +106,13 @@ impl ArchiveViewState {
         } else {
             36.0
         };
-        let list_h = (ui.available_height() - drawer_h - 60.0).clamp(140.0, 320.0);
+        let list_h = (ui.available_height() - drawer_h - 60.0).max(160.0);
 
         ui.columns(2, |cols| {
             theme::term_surface(&mut cols[0], palette, |ui| {
-                ui.set_width(ui.available_width());
+                let col_w = ui.available_width();
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
                 theme::section_header(
                     ui,
                     palette,
@@ -148,8 +150,10 @@ impl ArchiveViewState {
                     let q = self.snap_search.trim().to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("snapshots_list_scroll")
+                        .auto_shrink([false, false])
                         .max_height(list_h)
                         .show(ui, |ui| {
+                            let row_max_w = ui.available_width();
                             for snap in &self.snapshots {
                                 let lbl = snap.display_label();
                                 if !q.is_empty()
@@ -159,30 +163,86 @@ impl ArchiveViewState {
                                     continue;
                                 }
                                 let mut on = self.selected_snapshot_ids.contains(&snap.id);
-                                ui.horizontal(|ui| {
-                                    if theme::term_toggle(ui, palette, &mut on, lbl, palette.focus)
+                                let show_short_id = !snap.short_id.is_empty()
+                                    && !lbl.starts_with(&snap.short_id);
+                                let short_time = snap.time.get(..19).unwrap_or(&snap.time);
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    lbl,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::monospace(11.5),
+                                        color: if on { palette.focus } else { palette.ink },
+                                        ..Default::default()
+                                    },
+                                );
+                                if show_short_id {
+                                    job.append(
+                                        &format!("  {}", snap.short_id),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::monospace(10.5),
+                                            color: palette.meta,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                if !short_time.is_empty() {
+                                    job.append(
+                                        &format!("  {short_time}"),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::monospace(10.5),
+                                            color: palette.ink_muted,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                let tooltip = if show_short_id {
+                                    format!("{lbl}\nID: {}\n{short_time}", snap.short_id)
+                                } else {
+                                    format!("{lbl}\n{short_time}")
+                                };
+
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_max_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                        if theme::term_toggle(
+                                            ui,
+                                            palette,
+                                            &mut on,
+                                            "",
+                                            palette.focus,
+                                        )
                                         .changed()
-                                    {
-                                        if on {
-                                            self.selected_snapshot_ids.insert(snap.id.clone());
-                                        } else {
-                                            self.selected_snapshot_ids.remove(&snap.id);
+                                        {
+                                            if on {
+                                                self.selected_snapshot_ids
+                                                    .insert(snap.id.clone());
+                                            } else {
+                                                self.selected_snapshot_ids.remove(&snap.id);
+                                            }
                                         }
-                                    }
-                                    ui.label(
-                                        RichText::new(&snap.short_id)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(palette.meta),
-                                    );
-                                    let short_time = snap.time.get(..19).unwrap_or(&snap.time);
-                                    ui.label(
-                                        RichText::new(short_time)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(palette.ink_muted),
-                                    );
-                                });
+                                        let lbl_resp = ui
+                                            .add(
+                                                egui::Label::new(job)
+                                                    .truncate()
+                                                    .selectable(false)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(tooltip);
+                                        if lbl_resp.clicked() {
+                                            if on {
+                                                self.selected_snapshot_ids.remove(&snap.id);
+                                            } else {
+                                                self.selected_snapshot_ids
+                                                    .insert(snap.id.clone());
+                                            }
+                                        }
+                                    },
+                                );
                             }
                         });
                 }
@@ -199,7 +259,7 @@ impl ArchiveViewState {
                         .size(11.0)
                         .color(palette.ink_muted),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.radio_value(
                         &mut self.rebuild_scope,
                         RebuildScope::WorldOnly,
