@@ -97,7 +97,7 @@ pub use modrinth::{
     list_installed_mods, remove_installed_mod,
 };
 pub use mojang::{LoaderVersionInfo, PreparedVersion, VersionManager, list_installed_client_jars};
-pub use paths::{AppPaths, open_in_file_manager, open_url_in_browser};
+pub use paths::{AppPaths, open_in_file_manager, open_url_in_browser, open_url_in_webview};
 pub use profile::{
     ExternalReplayTarget, LauncherSettings, ModLoader, Profile, ProfileKind, ProfileStore,
     SUPPORTED_THEME_PALETTES,

@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use mub_core::{
     AppPaths, ConsoleEvent, PowerSignal, ProviderKind, PterodactylClient, RemoteBackup,
     RemoteFileEntry, RemoteServerSummary, ServerProvider, ServerProviderConfig,
-    ServerProviderStore, ServerResources, ServerState, open_url_in_browser,
+    ServerProviderStore, ServerResources, ServerState, open_url_in_browser, open_url_in_webview,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -600,7 +600,14 @@ impl ServersView {
                                         .color(palette.meta),
                                 );
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Open").clicked() {
+                                    if ui.small_button("Window").clicked() {
+                                        let _ = open_url_in_webview(
+                                            &p.browser_url(None),
+                                            &format!("{} — Panel", p.name),
+                                            &paths.webview_data_dir(),
+                                        );
+                                    }
+                                    if ui.small_button("Browser").clicked() {
                                         let _ = open_url_in_browser(&p.browser_url(None));
                                     }
                                     if ui.small_button("Edit").clicked() {
@@ -692,11 +699,27 @@ impl ServersView {
                             ui.label(RichText::new(notes).monospace().color(palette.ink));
                         }
                         ui.add_space(10.0);
-                        if theme::term_button(ui, palette, "OPEN PANEL IN BROWSER", ButtonTone::Cta)
+                        ui.horizontal(|ui| {
+                            if theme::term_button(ui, palette, "OPEN IN WINDOW", ButtonTone::Cta)
+                                .clicked()
+                            {
+                                let _ = open_url_in_webview(
+                                    &provider.browser_url(None),
+                                    &format!("{} — Panel", provider.name),
+                                    &paths.webview_data_dir(),
+                                );
+                            }
+                            if theme::term_button(
+                                ui,
+                                palette,
+                                "OPEN IN BROWSER",
+                                ButtonTone::Secondary,
+                            )
                             .clicked()
-                        {
-                            let _ = open_url_in_browser(&provider.browser_url(None));
-                        }
+                            {
+                                let _ = open_url_in_browser(&provider.browser_url(None));
+                            }
+                        });
                         return;
                     }
 
@@ -756,6 +779,15 @@ impl ServersView {
                             {
                                 let _ = open_url_in_browser(
                                     &provider.browser_url(Some(&server.identifier)),
+                                );
+                            }
+                            if theme::term_button(ui, palette, "OPEN IN WINDOW", ButtonTone::Cta)
+                                .clicked()
+                            {
+                                let _ = open_url_in_webview(
+                                    &provider.browser_url(Some(&server.identifier)),
+                                    &format!("{} — {}", provider.name, server.name),
+                                    &paths.webview_data_dir(),
                                 );
                             }
                         });

@@ -16,7 +16,7 @@ permissions:
 jobs:
   build-windows:
     # These Windows release assets are built and published locally.
-    if: ${{ (inputs.tag || github.ref_name) != 'v0.10.9' && (inputs.tag || github.ref_name) != 'v0.10.11' && (inputs.tag || github.ref_name) != 'v0.10.12' && (inputs.tag || github.ref_name) != 'v0.10.13' }}
+    if: ${{ (inputs.tag || github.ref_name) != 'v0.10.9' && (inputs.tag || github.ref_name) != 'v0.10.11' && (inputs.tag || github.ref_name) != 'v0.10.12' && (inputs.tag || github.ref_name) != 'v0.10.13' && (inputs.tag || github.ref_name) != 'v0.10.14' }}
     name: Build Windows (x86_64)
     runs-on: windows-latest
     steps:
@@ -44,7 +44,8 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/modsundbots.exe dist/
           Copy-Item target/x86_64-pc-windows-msvc/release/mub.exe dist/
           Copy-Item target/x86_64-pc-windows-msvc/release/manhattan-viewer.exe dist/
-          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe, dist/manhattan-viewer.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
+          Copy-Item target/x86_64-pc-windows-msvc/release/mub-webview.exe dist/
+          Compress-Archive -Path dist/modsundbots.exe, dist/mub.exe, dist/manhattan-viewer.exe, dist/mub-webview.exe -DestinationPath dist/modsundbots-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -58,7 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          $assets = @("dist/modsundbots-windows-x86_64.zip", "dist/modsundbots.exe", "dist/mub.exe", "dist/manhattan-viewer.exe")
+          $assets = @("dist/modsundbots-windows-x86_64.zip", "dist/modsundbots.exe", "dist/mub.exe", "dist/manhattan-viewer.exe", "dist/mub-webview.exe")
           gh release view $env:TAG_NAME --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG_NAME $assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest --generate-notes --title "ModsUndBots $($env:TAG_NAME)"
@@ -108,7 +109,8 @@ jobs:
           cp target/${{ matrix.target }}/release/modsundbots dist/ModsUndBots.app/Contents/MacOS/modsundbots
           cp target/${{ matrix.target }}/release/mub dist/mub
           cp target/${{ matrix.target }}/release/manhattan-viewer dist/ModsUndBots.app/Contents/MacOS/
-          chmod +x dist/ModsUndBots.app/Contents/MacOS/manhattan-viewer dist/ModsUndBots.app/Contents/MacOS/modsundbots dist/mub
+          cp target/${{ matrix.target }}/release/mub-webview dist/ModsUndBots.app/Contents/MacOS/
+          chmod +x dist/ModsUndBots.app/Contents/MacOS/manhattan-viewer dist/ModsUndBots.app/Contents/MacOS/mub-webview dist/ModsUndBots.app/Contents/MacOS/modsundbots dist/mub
           printf 'APPL????' > dist/ModsUndBots.app/Contents/PkgInfo
           cat > dist/ModsUndBots.app/Contents/Info.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -184,7 +186,8 @@ jobs:
             libxcursor-dev \
             libgl1-mesa-dev \
             libfontconfig1-dev \
-            libssl-dev
+            libssl-dev \
+            libwebkit2gtk-4.1-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -204,8 +207,9 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/modsundbots dist/
           cp target/x86_64-unknown-linux-gnu/release/mub dist/
           cp target/x86_64-unknown-linux-gnu/release/manhattan-viewer dist/
-          chmod +x dist/manhattan-viewer dist/modsundbots dist/mub
-          tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub manhattan-viewer
+          cp target/x86_64-unknown-linux-gnu/release/mub-webview dist/
+          chmod +x dist/manhattan-viewer dist/mub-webview dist/modsundbots dist/mub
+          tar -czf modsundbots-linux-x86_64.tar.gz -C dist modsundbots mub manhattan-viewer mub-webview
 
       - uses: actions/upload-artifact@v4
         with:

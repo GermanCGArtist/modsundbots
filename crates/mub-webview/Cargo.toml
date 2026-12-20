@@ -1,0 +1,14 @@
+[package]
+name = "mub-webview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mub-webview"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tao = "0.33"
+wry = "0.51"

@@ -74,6 +74,10 @@ impl AppPaths {
         self.root.join("server_providers.json")
     }
 
+    pub fn webview_data_dir(&self) -> PathBuf {
+        self.root.join("webview")
+    }
+
     pub fn archive_staging_dir(&self) -> PathBuf {
         self.root.join("archive_stage")
     }
@@ -261,4 +265,38 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Launch the companion `mub-webview` helper window for an HTTP/HTTPS panel URL.
+/// Falls back to the system default browser if `mub-webview` is not installed next to this binary.
+pub fn open_url_in_webview(url: &str, title: &str, data_dir: &Path) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(MubError::Launch(format!(
+            "Refusing to open non-HTTP URL: {trimmed}"
+        )));
+    }
+
+    let bin_name = if cfg!(windows) {
+        "mub-webview.exe"
+    } else {
+        "mub-webview"
+    };
+    let candidate = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(bin_name)));
+
+    let helper_path = candidate
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(bin_name));
+
+    let mut cmd = std::process::Command::new(&helper_path);
+    cmd.args(["--url", trimmed, "--title", title, "--data-dir"])
+        .arg(data_dir);
+    crate::fs_util::configure_background_std_command(&mut cmd);
+
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        Err(_) => open_url_in_browser(trimmed),
+    }
 }

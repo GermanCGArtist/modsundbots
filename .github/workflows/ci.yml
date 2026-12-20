@@ -43,7 +43,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libxrandr-dev \
-            libxi-dev libxcursor-dev libgl1-mesa-dev libfontconfig1-dev libssl-dev
+            libxi-dev libxcursor-dev libgl1-mesa-dev libfontconfig1-dev libssl-dev \
+            libwebkit2gtk-4.1-dev
 
       - name: Clippy (--all-targets -D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
