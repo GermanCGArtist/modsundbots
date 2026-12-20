@@ -2101,10 +2101,13 @@ impl ArchiveViewState {
                     self.console_drawer_open = !self.console_drawer_open;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                    if theme::icon_button(ui, theme::ToolbarIcon::Trash, "Clear archive log", false)
+                        .clicked()
+                    {
                         self.job_logs.clear();
                     }
-                    if theme::term_button(ui, palette, "COPY LOG", ButtonTone::Secondary).clicked()
+                    if theme::icon_button(ui, theme::ToolbarIcon::Copy, "Copy archive log", false)
+                        .clicked()
                     {
                         ctx.copy_text(self.console_text());
                         actions.push(ArchiveAction::Toast(
@@ -2151,10 +2154,14 @@ impl ArchiveViewState {
                     palette.focus,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                    if theme::icon_button(ui, theme::ToolbarIcon::Trash, "Clear archive log", false)
+                        .clicked()
+                    {
                         self.job_logs.clear();
                     }
-                    if theme::term_button(ui, palette, "COPY ALL", ButtonTone::Focus).clicked() {
+                    if theme::icon_button(ui, theme::ToolbarIcon::Copy, "Copy archive log", false)
+                        .clicked()
+                    {
                         ctx.copy_text(self.console_text());
                         actions.push(ArchiveAction::Toast(
                             ToastTone::Focus,

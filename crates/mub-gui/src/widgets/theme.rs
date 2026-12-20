@@ -1519,3 +1519,96 @@ mod tests {
         assert_eq!(icon.rgba.len(), 1024 * 1024 * 4);
     }
 }
+
+#[derive(Clone, Copy)]
+pub enum ToolbarIcon {
+    Command,
+    Settings,
+    Accounts,
+    Copy,
+    Trash,
+}
+
+/// A keyboard-focusable toolbar button with a visible hover label and an accessible name.
+pub fn icon_button(ui: &mut egui::Ui, icon: ToolbarIcon, label: &str, selected: bool) -> Response {
+    let resp = ui
+        .push_id(label, |ui| {
+            ui.add_sized([34.0, 27.0], egui::Button::new("").selected(selected))
+        })
+        .inner;
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, resp.enabled(), selected, label)
+    });
+    if ui.is_rect_visible(resp.rect) {
+        let rect = Rect::from_center_size(resp.rect.center(), Vec2::splat(16.0));
+        let color = ui.style().interact(&resp).fg_stroke.color;
+        paint_toolbar_icon(ui.painter(), rect, icon, color);
+    }
+    resp.on_hover_text(label)
+}
+
+fn paint_toolbar_icon(p: &egui::Painter, rect: Rect, icon: ToolbarIcon, color: Color32) {
+    let scale = rect.width() / 24.0;
+    let point = |x, y| rect.min + egui::vec2(x, y) * scale;
+    let stroke = Stroke::new(1.4_f32, color);
+    let path = |points: &[(f32, f32)]| {
+        p.add(Shape::line(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let rounded_rect = |x, y, w, h| {
+        p.rect_stroke(
+            Rect::from_min_size(point(x, y), egui::vec2(w, h) * scale),
+            1.5,
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    };
+
+    match icon {
+        ToolbarIcon::Command => {
+            // Search identifies the command palette.
+            p.circle_stroke(point(10.0, 10.0), 6.5 * scale, stroke);
+            path(&[(15.0, 15.0), (21.0, 21.0)]);
+        }
+        ToolbarIcon::Settings => {
+            for (x, y) in [(3.0, 8.0), (13.0, 16.0)] {
+                rounded_rect(x, y - 2.5, 8.0, 5.0);
+            }
+            path(&[(11.0, 8.0), (22.0, 8.0)]);
+            path(&[(2.0, 16.0), (13.0, 16.0)]);
+        }
+        ToolbarIcon::Accounts => {
+            p.circle_stroke(point(9.0, 7.0), 3.5 * scale, stroke);
+            path(&[
+                (2.0, 21.0),
+                (2.0, 17.0),
+                (5.0, 14.0),
+                (13.0, 14.0),
+                (16.0, 17.0),
+                (16.0, 21.0),
+            ]);
+            path(&[
+                (17.0, 4.0),
+                (20.0, 5.5),
+                (21.0, 8.0),
+                (20.0, 10.0),
+                (17.0, 11.0),
+            ]);
+            path(&[(19.0, 14.0), (22.0, 17.0), (22.0, 21.0)]);
+        }
+        ToolbarIcon::Copy => {
+            rounded_rect(8.0, 8.0, 13.0, 13.0);
+            path(&[(3.0, 16.0), (3.0, 3.0), (16.0, 3.0)]);
+        }
+        ToolbarIcon::Trash => {
+            path(&[(3.0, 6.0), (21.0, 6.0)]);
+            path(&[(9.0, 6.0), (9.0, 3.0), (15.0, 3.0), (15.0, 6.0)]);
+            path(&[(5.0, 6.0), (6.0, 21.0), (18.0, 21.0), (19.0, 6.0)]);
+            for x in [10.0, 14.0] {
+                path(&[(x, 10.0), (x, 17.0)]);
+            }
+        }
+    }
+}

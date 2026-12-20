@@ -144,29 +144,26 @@ impl eframe::App for MubApp {
                                     palette.ink_muted
                                 }),
                         );
-                        if theme::term_button(ui, &palette, "CTRL+K CMD", ButtonTone::Secondary)
-                            .clicked()
+                        if theme::icon_button(
+                            ui,
+                            theme::ToolbarIcon::Command,
+                            "Command palette (Ctrl+K)",
+                            self.show_cmd_palette,
+                        )
+                        .clicked()
                         {
                             self.show_cmd_palette = !self.show_cmd_palette;
                             self.cmd_query.clear();
                         }
-                        let config_update = self
-                            .app_update_check
-                            .as_ref()
-                            .is_some_and(|u| u.update_available)
-                            || self.app_update_installed.is_some();
-                        for (view, label) in [
+                        for (view, icon, label) in [
+                            (ActiveView::Config, theme::ToolbarIcon::Settings, "Config"),
                             (
-                                ActiveView::Config,
-                                if config_update {
-                                    "Config •"
-                                } else {
-                                    "Config"
-                                },
+                                ActiveView::Accounts,
+                                theme::ToolbarIcon::Accounts,
+                                "Accounts",
                             ),
-                            (ActiveView::Accounts, "Accounts"),
                         ] {
-                            if theme::term_tab(ui, &palette, label, self.active_view == view)
+                            if theme::icon_button(ui, icon, label, self.active_view == view)
                                 .clicked()
                             {
                                 self.active_view = view;
@@ -401,20 +398,19 @@ impl eframe::App for MubApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
 
-                            let stop_lbl = format!("[■] STOP ALL ({running_count})");
-                            let stop_tone = if running_count > 0 {
-                                ButtonTone::Danger
-                            } else {
-                                ButtonTone::Secondary
-                            };
-                            if ui
-                                .add_sized([ui.available_width(), 28.0], |ui: &mut egui::Ui| {
-                                    theme::term_button(ui, &palette, &stop_lbl, stop_tone)
-                                })
-                                .clicked()
-                            {
-                                self.stop_all();
-                            }
+                            ui.horizontal(|ui| {
+                                let stop = format!("Stop All ({running_count})");
+                                if ui
+                                    .add_enabled_ui(running_count > 0, |ui| {
+                                        theme::term_button(ui, &palette, &stop, ButtonTone::Danger)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.stop_all();
+                                }
+                                self.ui_fleet_update_button(ui, ctx, &palette);
+                            });
                             ui.add_space(8.0);
 
                             ui.vertical(|ui| {
@@ -535,6 +531,8 @@ impl eframe::App for MubApp {
                 ActiveView::Manhattan => self.ui_manhattan(ui, ctx, &palette),
                 ActiveView::Config => self.ui_config(ui, ctx, &palette),
             });
+
+        self.render_restart_confirm_modal(ctx, &palette);
 
         // 5. Drag-and-Drop hover overlay
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

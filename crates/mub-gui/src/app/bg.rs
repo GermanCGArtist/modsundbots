@@ -220,7 +220,9 @@ impl MubApp {
                             if avail {
                                 self.push_toast(
                                     ToastTone::Warn,
-                                    format!("Update available: {tag} — open 09 CONFIG to install."),
+                                    format!(
+                                        "Update available: {tag}. Select Update next to Stop All."
+                                    ),
                                 );
                             } else if !silent {
                                 self.push_toast(
@@ -254,7 +256,7 @@ impl MubApp {
                             self.app_update_error = None;
                             self.push_toast(
                                 ToastTone::Focus,
-                                format!("Updated to v{ver}! Click RESTART NOW in 09 CONFIG."),
+                                format!("Updated to v{ver}. Select Restart next to Stop All."),
                             );
                         }
                         Err(e) => {

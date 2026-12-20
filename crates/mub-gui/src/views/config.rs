@@ -518,8 +518,6 @@ impl MubApp {
                 self.render_external_packages_card(ui, ctx, palette);
             });
         });
-
-        self.render_restart_confirm_modal(ctx, palette);
     }
 
     fn render_mcp_config_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -689,19 +687,10 @@ impl MubApp {
                     }
                 }
 
-                if let Some(installed) = &self.app_update_installed
+                if self.app_update_installed.is_some()
                     && theme::term_button(ui, palette, "RESTART NOW", ButtonTone::Focus).clicked()
                 {
-                    if self.active_action_descriptions().is_empty() {
-                        match spawn_updated_relaunch_at(&installed.relaunch_path) {
-                            Ok(()) => std::process::exit(0),
-                            Err(e) => {
-                                self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}"));
-                            }
-                        }
-                    } else {
-                        self.show_restart_confirm = true;
-                    }
+                    self.request_updated_restart();
                 }
             });
 
@@ -741,7 +730,87 @@ impl MubApp {
         });
     }
 
-    fn render_restart_confirm_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+    pub fn ui_fleet_update_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        let available = self
+            .app_update_check
+            .as_ref()
+            .filter(|check| check.update_available);
+        let busy = self.checking_app_update
+            || self.installing_app_update
+            || self.installing_manhattan_viewer;
+        let (label, tooltip, tone) = if self.installing_app_update {
+            (
+                "Updating…",
+                "Installing the launcher update".to_owned(),
+                ButtonTone::Secondary,
+            )
+        } else if self.checking_app_update {
+            (
+                "Checking…",
+                "Checking GitHub for launcher updates".to_owned(),
+                ButtonTone::Secondary,
+            )
+        } else if let Some(installed) = &self.app_update_installed {
+            (
+                "Restart",
+                format!("Restart to apply v{}", installed.new_version),
+                ButtonTone::Focus,
+            )
+        } else if let Some(check) = available {
+            let action = if check.asset_name.is_some() {
+                "Download and install"
+            } else {
+                "Check again for an installer for"
+            };
+            (
+                "Update",
+                format!("{action} {}", check.tag_name),
+                ButtonTone::Cta,
+            )
+        } else {
+            (
+                "Update",
+                "Check for launcher updates".to_owned(),
+                ButtonTone::Secondary,
+            )
+        };
+
+        if ui
+            .add_enabled_ui(!busy, |ui| theme::term_button(ui, palette, label, tone))
+            .inner
+            .on_hover_text(tooltip)
+            .clicked()
+        {
+            if self.app_update_installed.is_some() {
+                self.request_updated_restart();
+            } else if available.is_some_and(|check| check.asset_name.is_some()) {
+                self.trigger_app_update_install(ctx);
+            } else {
+                self.trigger_app_update_check(ctx, false);
+            }
+        }
+    }
+
+    fn request_updated_restart(&mut self) {
+        let Some(installed) = &self.app_update_installed else {
+            return;
+        };
+        if !self.active_action_descriptions().is_empty() {
+            self.show_restart_confirm = true;
+        } else {
+            match spawn_updated_relaunch_at(&installed.relaunch_path) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => self.push_toast(ToastTone::Danger, format!("Relaunch failed: {e}")),
+            }
+        }
+    }
+
+    pub fn render_restart_confirm_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
         if !self.show_restart_confirm {
             return;
         }
