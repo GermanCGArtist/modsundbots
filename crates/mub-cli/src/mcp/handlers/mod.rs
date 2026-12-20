@@ -6,6 +6,7 @@ pub mod mods;
 pub mod overview;
 pub mod profiles;
 pub mod replays;
+pub mod servers;
 
 use anyhow::Result;
 use mub_core::{
@@ -79,6 +80,22 @@ pub async fn call_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
         "soho_map_status" => archives::soho_map_status(state, args).await,
         "map_add_world" => archives::map_add_world(state, args).await,
         "map_list_quick" => archives::map_list_quick(state).await,
+
+        "list_server_providers" => servers::list_server_providers(state),
+        "add_server_provider" => servers::add_server_provider(state, args),
+        "remove_server_provider" => servers::remove_server_provider(state, args),
+        "list_remote_servers" => servers::list_remote_servers(state, args).await,
+        "get_remote_server_status" => servers::get_remote_server_status(state, args).await,
+        "send_remote_server_power" => servers::send_remote_server_power(state, args).await,
+        "send_remote_server_command" => servers::send_remote_server_command(state, args).await,
+        "list_remote_files" => servers::list_remote_files(state, args).await,
+        "read_remote_file" => servers::read_remote_file(state, args).await,
+        "write_remote_file" => servers::write_remote_file(state, args).await,
+        "delete_remote_file" => servers::delete_remote_file(state, args).await,
+        "list_remote_backups" => servers::list_remote_backups(state, args).await,
+        "create_remote_backup" => servers::create_remote_backup(state, args).await,
+        "restore_remote_backup" => servers::restore_remote_backup(state, args).await,
+        "delete_remote_backup" => servers::delete_remote_backup(state, args).await,
 
         other => anyhow::bail!("Unknown MCP tool '{other}'"),
     }

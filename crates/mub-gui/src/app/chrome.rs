@@ -35,6 +35,8 @@ impl eframe::App for MubApp {
         let mut instance_actions = Vec::new();
         self.instance_detail.drain_events(&mut instance_actions);
         self.handle_instance_actions(instance_actions, ctx);
+        self.servers_view
+            .drain_events(&self.rt, ctx, self.active_view == ActiveView::Servers);
         self.window_state.capture(ctx, &self.paths);
         self.sync_external_stores_if_changed(ctx);
         if (self.active_view == ActiveView::Replays || self.settings.replay_auto_splice)
@@ -374,6 +376,13 @@ impl eframe::App for MubApp {
                             palette.focus
                         },
                     ),
+                    (
+                        ActiveView::Servers,
+                        NavIcon::Servers,
+                        "SERVERS",
+                        None,
+                        palette.focus,
+                    ),
                 ];
 
                 for (view, icon, label, badge_opt, badge_col) in nav_items {
@@ -529,6 +538,10 @@ impl eframe::App for MubApp {
                     self.handle_archive_actions(actions);
                 }
                 ActiveView::Manhattan => self.ui_manhattan(ui, ctx, &palette),
+                ActiveView::Servers => {
+                    self.servers_view
+                        .ui(ui, ctx, &self.rt, &self.paths, &palette);
+                }
                 ActiveView::Config => self.ui_config(ui, ctx, &palette),
             });
 
@@ -660,6 +673,12 @@ impl MubApp {
                             palette.bot,
                             12,
                         ),
+                        (
+                            "> go servers (wisehosting / pterodactyl)",
+                            "SERVERS",
+                            palette.focus,
+                            13,
+                        ),
                         ("> go config", "10 CONFIG", palette.meta, 5),
                         ("> launch all bots (staggered)", "SWARM", palette.bot, 6),
                         ("> stop all active instances", "SIGKILL", palette.danger, 7),
@@ -682,6 +701,7 @@ impl MubApp {
                                 10 => self.active_view = ActiveView::Replays,
                                 11 => self.active_view = ActiveView::Archives,
                                 12 => self.active_view = ActiveView::Manhattan,
+                                13 => self.active_view = ActiveView::Servers,
                                 _ => {}
                             }
                         }

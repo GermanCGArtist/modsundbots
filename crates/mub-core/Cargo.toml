@@ -30,6 +30,10 @@ fs2.workspace = true
 tar.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+tiny_http.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

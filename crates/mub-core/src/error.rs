@@ -94,6 +94,9 @@ pub enum MubError {
 
     #[error("Replay error: {0}")]
     Replay(String),
+
+    #[error("Server provider error: {0}")]
+    ServerProvider(String),
 }
 
 pub type Result<T> = std::result::Result<T, MubError>;

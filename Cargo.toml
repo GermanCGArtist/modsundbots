@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.12"
+version = "0.10.13"
 edition = "2024"
 license = "MIT"
 
@@ -53,3 +53,4 @@ tiny_http = "0.12"
 zstd = "0.13"
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
 russh-sftp = "4.0"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

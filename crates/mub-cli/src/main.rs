@@ -17,6 +17,7 @@ use commands::{
     pack::{PackAction, handle_pack},
     profile::{ProfileAction, handle_profile},
     replay::{ReplayAction, handle_replay},
+    server::{ServerAction, handle_server},
     update::{JavaAction, handle_java, handle_update},
     windows::{WindowsAction, handle_windows},
 };
@@ -110,6 +111,11 @@ enum Commands {
     Manhattan {
         #[command(subcommand)]
         action: ManhattanAction,
+    },
+    /// Manage Minecraft server providers (Pterodactyl hosts like WiseHosting, bookmarks, files, backups)
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
     },
     /// Run an MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
     Mcp,
@@ -240,6 +246,7 @@ async fn main() -> Result<()> {
         Commands::Replay { action } => handle_replay(action, &paths, &settings)?,
         Commands::Archive { action } => handle_archive(action, &paths).await?,
         Commands::Manhattan { action } => handle_manhattan(action, &paths, &settings).await?,
+        Commands::Server { action } => handle_server(action, &paths).await?,
         Commands::Mcp => unreachable!(),
         Commands::Update { check, token } => handle_update(check, token, &settings).await?,
     }

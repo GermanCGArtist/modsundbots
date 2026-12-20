@@ -25,6 +25,7 @@ use crate::views::discover::ModsViewState;
 use crate::views::instance_detail::{InstanceDetailState, InstanceSubTab};
 use crate::views::manhattan::ManhattanViewState;
 use crate::views::replays::ReplaysViewState;
+use crate::views::servers::ServersView;
 use crate::views::wall::WallState;
 use crate::widgets::theme::{self, Palette, ThemePreset};
 use crate::widgets::version_picker::{LoaderChoice, VersionPickerCache};
@@ -79,6 +80,7 @@ pub enum ActiveView {
     Replays,
     Archives,
     Manhattan,
+    Servers,
     Config,
 }
 
@@ -259,6 +261,7 @@ pub struct MubApp {
     pub manhattan_mgr: ManhattanManager,
     pub viewers: mub_core::viewer::Viewers,
     pub manhattan_view: ManhattanViewState,
+    pub servers_view: ServersView,
 
     // Accounts state
     pub new_offline_name: String,
@@ -429,6 +432,7 @@ impl MubApp {
         let wall = WallState::new(&cc.egui_ctx, paths.clone());
         let manhattan_mgr = ManhattanManager::new();
         let manhattan_view = ManhattanViewState::load(&paths);
+        let servers_view = ServersView::load(&paths);
 
         let window_state = crate::widgets::window_state::WindowState::load(&paths);
         Self {
@@ -459,6 +463,7 @@ impl MubApp {
                 Ok("replays") => ActiveView::Replays,
                 Ok("archives") => ActiveView::Archives,
                 Ok("manhattan") => ActiveView::Manhattan,
+                Ok("servers") => ActiveView::Servers,
                 _ => ActiveView::Instances,
             },
             target_profile_id: first_profile_id.clone(),
@@ -515,6 +520,7 @@ impl MubApp {
             manhattan_mgr,
             viewers: Default::default(),
             manhattan_view,
+            servers_view,
             new_offline_name: String::new(),
             new_offline_role: AccountRole::Bot,
             pending_device_code: None,
@@ -743,6 +749,7 @@ impl MubApp {
             ActiveView::Replays => "~/replays".to_string(),
             ActiveView::Archives => "~/archives".to_string(),
             ActiveView::Manhattan => "~/manhattan".to_string(),
+            ActiveView::Servers => "~/servers".to_string(),
             ActiveView::Config => "~/config".to_string(),
         }
     }

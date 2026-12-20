@@ -93,6 +93,7 @@ pub enum NavIcon {
     Replays,
     Archives,
     Manhattan,
+    Servers,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1487,6 +1488,11 @@ fn paint_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) 
         NavIcon::Manhattan => {
             for (x, y) in [(6.0, 16.0), (12.0, 10.0), (18.0, 4.0)] {
                 path(&[(x, y), (x, 20.0)]);
+            }
+        }
+        NavIcon::Servers => {
+            for y in [6.0, 12.0, 18.0] {
+                path(&[(4.0, y), (20.0, y)]);
             }
         }
     }

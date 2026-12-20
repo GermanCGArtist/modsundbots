@@ -7,6 +7,7 @@ pub mod instance_detail;
 pub mod instances;
 pub mod manhattan;
 pub mod replays;
+pub mod servers;
 pub mod wall;
 
 mod appearance;

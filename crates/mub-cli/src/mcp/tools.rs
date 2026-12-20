@@ -10,6 +10,7 @@ pub fn tool_definitions() -> Vec<Value> {
     defs.extend(instance_tools());
     defs.extend(replay_tools());
     defs.extend(archive_tools());
+    defs.extend(server_tools());
     defs
 }
 
@@ -670,6 +671,209 @@ fn archive_tools() -> Vec<Value> {
             "name": "map_list_quick",
             "description": "List the maps in the Claudius Quick maps library.",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+    ]
+}
+
+fn server_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_server_providers",
+            "description": "List saved Minecraft server providers (Pterodactyl hosts and bookmarks) with API keys redacted.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "add_server_provider",
+            "description": "Add a Pterodactyl Client API provider (e.g. WiseHosting) or browser bookmark.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "panel_url": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["pterodactyl", "bookmark"] },
+                    "api_key": { "type": "string" },
+                    "remember_api_key": { "type": "boolean" },
+                    "notes": { "type": "string" }
+                },
+                "required": ["name", "panel_url"]
+            }
+        }),
+        json!({
+            "name": "remove_server_provider",
+            "description": "Remove a saved server provider by name or ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "provider": { "type": "string" } },
+                "required": ["provider"]
+            }
+        }),
+        json!({
+            "name": "list_remote_servers",
+            "description": "List Minecraft servers accessible via a Pterodactyl provider API.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider"]
+            }
+        }),
+        json!({
+            "name": "get_remote_server_status",
+            "description": "Get live state, CPU, RAM, disk, network, and uptime for a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server"]
+            }
+        }),
+        json!({
+            "name": "send_remote_server_power",
+            "description": "Send a power signal (start, stop, restart, kill) to a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "signal": { "type": "string", "enum": ["start", "stop", "restart", "kill"] },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "signal"]
+            }
+        }),
+        json!({
+            "name": "send_remote_server_command",
+            "description": "Send a console command to a running remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "command": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "command"]
+            }
+        }),
+        json!({
+            "name": "list_remote_files",
+            "description": "List files and directories on a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "directory": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server"]
+            }
+        }),
+        json!({
+            "name": "read_remote_file",
+            "description": "Read a text file from a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "file": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "file"]
+            }
+        }),
+        json!({
+            "name": "write_remote_file",
+            "description": "Write text contents to a file on a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "file": { "type": "string" },
+                    "content": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "file", "content"]
+            }
+        }),
+        json!({
+            "name": "delete_remote_file",
+            "description": "Delete one or more files/folders on a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "root": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "files"]
+            }
+        }),
+        json!({
+            "name": "list_remote_backups",
+            "description": "List backups on a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server"]
+            }
+        }),
+        json!({
+            "name": "create_remote_backup",
+            "description": "Create a new backup on a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "name": { "type": "string" },
+                    "is_locked": { "type": "boolean" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server"]
+            }
+        }),
+        json!({
+            "name": "restore_remote_backup",
+            "description": "Restore a backup on a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "backup_uuid": { "type": "string" },
+                    "truncate": { "type": "boolean" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "backup_uuid"]
+            }
+        }),
+        json!({
+            "name": "delete_remote_backup",
+            "description": "Delete a backup from a remote server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "server": { "type": "string" },
+                    "backup_uuid": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["provider", "server", "backup_uuid"]
+            }
         }),
     ]
 }

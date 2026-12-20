@@ -959,7 +959,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claudius-assets"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "png 0.17.16",
  "serde_json",
@@ -968,14 +968,14 @@ dependencies = [
 
 [[package]]
 name = "claudius-core"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "claudius-extract"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "claudius-core",
  "claudius-world",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-render"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "claudius-assets",
  "claudius-core",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-store"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-view"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "blake3",
  "claudius-assets",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-world"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "claudius-core",
  "flate2",
@@ -2441,7 +2441,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "manhattan-engine"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "aes",
  "anyhow",
@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "manhattan-viewer"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3090,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "mub-cli"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "mub-core"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3128,7 +3128,9 @@ dependencies = [
  "soho",
  "tar",
  "thiserror 2.0.21",
+ "tiny_http",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "uuid",
  "viewer-protocol",
@@ -3138,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "mub-gui"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4359,7 +4361,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -5011,7 +5013,7 @@ dependencies = [
 
 [[package]]
 name = "soho"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "anyhow",
  "bincode",
@@ -5393,6 +5395,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.26.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
+dependencies = [
+ "futures-util",
+ "log",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5556,6 +5574,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
+name = "tungstenite"
+version = "0.26.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4793cb5e56680ecbb1d843515b23b6de9a75eb04b66643e256a396d43be33c13"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
+ "sha1 0.10.7",
+ "thiserror 2.0.21",
+ "utf-8",
+]
+
+[[package]]
 name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5645,6 +5682,12 @@ name = "urlencoding"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
+
+[[package]]
+name = "utf-8"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "utf8_iter"
@@ -5977,6 +6020,15 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "url",
  "web-sys",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

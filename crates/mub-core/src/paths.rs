@@ -70,6 +70,10 @@ impl AppPaths {
         self.root.join("sftp_known_hosts.json")
     }
 
+    pub fn server_providers_file(&self) -> PathBuf {
+        self.root.join("server_providers.json")
+    }
+
     pub fn archive_staging_dir(&self) -> PathBuf {
         self.root.join("archive_stage")
     }

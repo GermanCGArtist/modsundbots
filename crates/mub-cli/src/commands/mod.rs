@@ -7,6 +7,7 @@ pub mod mods;
 pub mod pack;
 pub mod profile;
 pub mod replay;
+pub mod server;
 pub mod update;
 pub mod windows;
 
