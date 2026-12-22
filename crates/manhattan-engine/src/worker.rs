@@ -130,6 +130,12 @@ pub enum BotEvent {
     },
     Idle,
     Log(String),
+    /// The connection dropped; the bot joins again after `delay_secs`.
+    Reconnecting {
+        reason: String,
+        attempt: u32,
+        delay_secs: u64,
+    },
     Disconnected(String),
 }
 
@@ -6266,23 +6272,43 @@ pub async fn run_bot(
     events: mpsc::UnboundedSender<BotEvent>,
 ) -> Result<()> {
     let name = cfg.identity.username().to_owned();
-    run_bot_for(&name, cfg, cancel, events).await
+    run_bot_for(&name, cfg, cancel, events, &mut None).await
 }
 
+/// A server that accepts the connection but never finishes the login counts as unreachable.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// After a kick the next write fails before the kick itself is read. Prefer the server's reason, so a bot
+/// that was kicked on purpose is not taken for one that lost its connection.
+fn kick_or(err: anyhow::Error, rx: &mut mpsc::Receiver<Result<Vec<u8>>>) -> anyhow::Error {
+    while let Ok(Ok(pkt)) = rx.try_recv() {
+        let mut b = pkt.as_slice();
+        if num(&mut b).is_ok_and(|id| id == CB_DISCONNECT) {
+            return anyhow::anyhow!("play disconnect: {}", disconnect_reason(b));
+        }
+    }
+    err
+}
+
+/// Runs one connection. `joined_at` is set once the server let the bot into the game.
 pub(crate) async fn run_bot_for(
     viewer_id: &str,
     cfg: BotRunConfig,
     mut cancel: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<BotEvent>,
+    joined_at: &mut Option<Instant>,
 ) -> Result<()> {
     let _ = events.send(BotEvent::Connecting);
     let (io, efficiency_ench_id) = tokio::select! {
-        res = connect_play(&cfg, &events) => res?,
+        res = tokio::time::timeout(LOGIN_TIMEOUT, connect_play(&cfg, &events)) => res.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "the server did not finish the login")
+        })??,
         _ = cancel.changed() => {
             let _ = events.send(BotEvent::Disconnected("Stopped by user".into()));
             return Ok(());
         }
     };
+    *joined_at = Some(Instant::now());
     let compression = io.compression;
     let enc = io.enc;
     let mut dec = io.dec;
@@ -6318,10 +6344,16 @@ pub(crate) async fn run_bot_for(
             maybe_pkt = pkt_rx.recv() => {
                 match maybe_pkt {
                     Some(Ok(pkt)) => {
-                        state.handle_server_packet(&mut writer, pkt).await?;
+                        if let Err(e) = state.handle_server_packet(&mut writer, pkt).await {
+                            return Err(kick_or(e, &mut pkt_rx));
+                        }
                         while !state.done {
                             match pkt_rx.try_recv() {
-                                Ok(Ok(more)) => state.handle_server_packet(&mut writer, more).await?,
+                                Ok(Ok(more)) => {
+                                    if let Err(e) = state.handle_server_packet(&mut writer, more).await {
+                                        return Err(kick_or(e, &mut pkt_rx));
+                                    }
+                                }
                                 Ok(Err(e)) => return Err(e.context("play receive")),
                                 Err(_) => break,
                             }
@@ -6332,7 +6364,9 @@ pub(crate) async fn run_bot_for(
                 }
             }
             _ = tick.tick() => {
-                state.on_tick(&mut writer).await?;
+                if let Err(e) = state.on_tick(&mut writer).await {
+                    return Err(kick_or(e, &mut pkt_rx));
+                }
             }
         }
     }

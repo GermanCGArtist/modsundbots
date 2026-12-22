@@ -77,7 +77,7 @@ pub use launcher::{
     prepare_profile_version,
 };
 pub use manhattan::{
-    ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity,
+    ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity, manhattan_identity_refresh,
     start_manhattan_bot_with_account,
 };
 pub use manhattan_engine;
