@@ -162,7 +162,7 @@ pub struct ModsViewState {
     textures: HashMap<String, egui::TextureHandle>,
     fetching_images: HashSet<String>,
     image_sem: Arc<Semaphore>,
-    pub(super) md_cache: MarkdownCache,
+    pub(crate) md_cache: MarkdownCache,
 
     tx: mpsc::UnboundedSender<ModBgEvent>,
     rx: mpsc::UnboundedReceiver<ModBgEvent>,
@@ -743,7 +743,7 @@ impl ModsViewState {
         });
     }
 
-    pub(super) fn install_from_hit(
+    pub(crate) fn install_from_hit(
         &mut self,
         ctx: &egui::Context,
         app: &AppCtx<'_>,
@@ -952,7 +952,7 @@ impl ModsViewState {
         });
     }
 
-    pub(super) fn install_version(
+    pub(crate) fn install_version(
         &mut self,
         ctx: &egui::Context,
         app: &AppCtx<'_>,

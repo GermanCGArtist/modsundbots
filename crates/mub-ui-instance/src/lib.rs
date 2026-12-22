@@ -171,7 +171,7 @@ pub struct InstanceDetailState {
     pub content_dirty: bool,
     cached_worlds_profile: Option<String>,
     cached_worlds: Vec<WorldInfo>,
-    pub(super) worlds_dirty: bool,
+    pub(crate) worlds_dirty: bool,
 
     // Clone toggle (default ON: copy mods/config/resourcepacks/shaderpacks)
     clone_with_content: bool,
@@ -258,7 +258,7 @@ impl InstanceDetailState {
         self.content_dirty = false;
     }
 
-    pub(super) fn ensure_worlds_loaded(
+    pub(crate) fn ensure_worlds_loaded(
         &mut self,
         paths: &AppPaths,
         profile_id: &str,
@@ -437,7 +437,7 @@ impl InstanceDetailState {
         });
     }
 
-    pub(super) fn spawn_update_single(
+    pub(crate) fn spawn_update_single(
         &mut self,
         ctx: &egui::Context,
         app: &AppCtx<'_>,
