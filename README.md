@@ -114,6 +114,7 @@ Toggle **FLEET MAP** on **06 WALL** to inspect all bots sharing coordinates on a
 
 - **Replays (`07 REPLAYS` / `mub replay`):** Scans instance recordings, matches bot clips into multi-bot sessions, recovers crashed/orphaned temp recordings, splices clips across CPU threads with chunk deduplication, and sends outputs directly to any Player profile or custom/Modrinth Flashback target.
 - **Archives (`08 ARCHIVES` / `mub archive`):** Supports **Soho** chunk-aware world deduplication (with instant snapshot restore, verify, repair, and `.idx` indexing) as well as **Restic** local/Google Drive (`rclone`) repositories.
+- **Soho snapshots:** renders, loose files and non-world zips next to a world go into a second snapshot, `<label>__mub-extras`. An item counts as archived once all of its snapshots exist, so scanning a folder again picks up whatever an earlier run missed. **Verify** also checks that every snapshot can be restored, and lists all problems.
 
 ## Claudius Web Maps
 

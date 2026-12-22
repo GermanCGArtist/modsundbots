@@ -850,9 +850,10 @@ pub async fn rebuild_snapshots(
         scope,
         target,
         default_staging,
+        cancel,
     } = req;
     if cfg.engine == ArchiveEngine::Soho {
-        rebuild_soho_snapshots(cfg, source, snapshots, target, progress_tx).await;
+        rebuild_soho_snapshots(cfg, source, snapshots, target, cancel, progress_tx).await;
         return;
     }
 
@@ -879,6 +880,10 @@ pub async fn rebuild_snapshots(
     let mut output_paths: Vec<PathBuf> = Vec::new();
 
     for (idx_zero, snap) in snapshots.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log("Restore stopped.".into()));
+            break;
+        }
         let index = idx_zero + 1;
         let label = sanitize_filename(snap.display_label());
         let _ = progress_tx.send(ArchiveProgressEvent::Stage {
