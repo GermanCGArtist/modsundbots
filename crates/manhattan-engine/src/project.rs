@@ -1,9 +1,9 @@
 //! Manhattan project schema, section splitting (`ChunkGrid.split`), and section work resolution.
 
 use crate::work::Box3;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

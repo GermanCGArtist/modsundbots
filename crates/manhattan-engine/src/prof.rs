@@ -20,16 +20,25 @@ pub struct Slot {
 
 impl Slot {
     const fn new() -> Self {
-        Self { ns: AtomicU64::new(0), n: AtomicU64::new(0) }
+        Self {
+            ns: AtomicU64::new(0),
+            n: AtomicU64::new(0),
+        }
     }
 
     /// Time until the returned guard drops.
     pub fn time(&'static self) -> Guard {
-        Guard { slot: self, start: Instant::now() }
+        Guard {
+            slot: self,
+            start: Instant::now(),
+        }
     }
 
     fn take(&self) -> (u64, u64) {
-        (self.ns.swap(0, Ordering::Relaxed), self.n.swap(0, Ordering::Relaxed))
+        (
+            self.ns.swap(0, Ordering::Relaxed),
+            self.n.swap(0, Ordering::Relaxed),
+        )
     }
 }
 
@@ -40,7 +49,9 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.slot.ns.fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.slot
+            .ns
+            .fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.slot.n.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -48,7 +59,16 @@ impl Drop for Guard {
 /// Prints the last minute's totals (ms of CPU and calls) and starts over.
 pub fn report() {
     let mut parts = Vec::new();
-    for (name, slot) in [("tick", &TICK), ("packet", &PACKET), ("pick", &PICK), ("path", &PATH), ("reach", &REACH), ("walk", &WALK), ("exact", &EXACT), ("chunk", &CHUNK)] {
+    for (name, slot) in [
+        ("tick", &TICK),
+        ("packet", &PACKET),
+        ("pick", &PICK),
+        ("path", &PATH),
+        ("reach", &REACH),
+        ("walk", &WALK),
+        ("exact", &EXACT),
+        ("chunk", &CHUNK),
+    ] {
         let (ns, n) = slot.take();
         parts.push(format!("\"{name}_ms\":{},\"{name}_n\":{n}", ns / 1_000_000));
     }

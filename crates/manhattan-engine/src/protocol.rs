@@ -1,8 +1,8 @@
 //! Minecraft 26.3 (protocol 777) Play packet IDs, encoders, and teleport pose state.
 
-use crate::wire::{num, pack_block_pos, string, var, var_i32, Wire};
-use anyhow::{ensure, Result};
-use crate::fleet::{frame_for_wire, CHANNEL};
+use crate::fleet::{CHANNEL, frame_for_wire};
+use crate::wire::{Wire, num, pack_block_pos, string, var, var_i32};
+use anyhow::{Result, ensure};
 
 pub const PROTOCOL: usize = 777;
 
@@ -264,7 +264,12 @@ pub fn encode_attack(entity_id: i32) -> Vec<u8> {
 
 /// `ServerboundPlayerCommandPacket`: entity id, action (26.3 `Action`: 1 START_SPRINTING, 2 STOP_SPRINTING), data.
 pub fn encode_player_command(entity_id: i32, action: i32) -> Vec<u8> {
-    [crate::wire::var(entity_id as u32 as usize), crate::wire::var(action as usize), crate::wire::var(0)].concat()
+    [
+        crate::wire::var(entity_id as u32 as usize),
+        crate::wire::var(action as usize),
+        crate::wire::var(0),
+    ]
+    .concat()
 }
 
 /// Encodes `ServerboundPlayerInputPacket` bitflags verified from MC 26.3 `Input$1`.
