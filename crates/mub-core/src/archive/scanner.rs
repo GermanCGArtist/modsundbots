@@ -94,31 +94,54 @@ pub fn inspect_zip_is_world(zip_path: &Path) -> std::result::Result<bool, String
     Ok(false)
 }
 
-fn find_existing_world_dir(day_dir: &Path) -> Option<PathBuf> {
-    let Ok(rd) = fs::read_dir(day_dir) else {
-        return None;
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
     };
-    let mut children: Vec<PathBuf> = rd
+    let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    children.sort();
-
-    for child in &children {
-        if child.join("level.dat").exists() || child.join("region").is_dir() {
-            return Some(child.clone());
-        }
-        if let Ok(sub_rd) = fs::read_dir(child) {
-            for sub in sub_rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-                if sub.join("level.dat").exists() || sub.join("region").is_dir() {
-                    return Some(child.clone());
-                }
-            }
-        }
-    }
-    None
+    dirs.sort();
+    dirs
 }
+
+/// Whether `dir` itself is a world, or a server's separate Nether or End folder.
+fn is_world_dir(dir: &Path) -> bool {
+    dir.join("level.dat").exists()
+        || ["region", "DIM-1/region", "DIM1/region"]
+            .iter()
+            .any(|r| dir.join(r).is_dir())
+        // `dimensions/<namespace>/<name>/region`
+        || subdirs(&dir.join("dimensions"))
+            .iter()
+            .flat_map(|ns| subdirs(ns))
+            .any(|d| d.join("region").is_dir())
+}
+
+/// The world folders in `dir`, including folders that only wrap a world.
+fn world_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = subdirs(dir);
+    dirs.retain(|d| is_world_dir(d) || subdirs(d).iter().any(|s| is_world_dir(s)));
+    dirs
+}
+
+/// Whether `dirs` are one server's `<name>`, `<name>_nether` and `<name>_the_end`.
+fn is_one_server(dirs: &[PathBuf]) -> bool {
+    let base = |d: &PathBuf| {
+        let name = d.file_name()?.to_str()?;
+        let base = name
+            .strip_suffix("_nether")
+            .or_else(|| name.strip_suffix("_the_end"));
+        Some(base.unwrap_or(name).to_string())
+    };
+    dirs.windows(2)
+        .all(|w| base(&w[0]).is_some() && base(&w[0]) == base(&w[1]))
+}
+
+/// Starts the note about folders of an item that no snapshot will contain.
+pub const NOT_ARCHIVED_NOTE: &str = "not archived: ";
 
 fn classify_day_dir(day_dir: &Path, existing_day_tags: &HashSet<String>) -> ArchiveQueueItem {
     let label = day_dir
@@ -176,13 +199,38 @@ fn classify_day_dir(day_dir: &Path, existing_day_tags: &HashSet<String>) -> Arch
     }
 
     world_zips.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let primary_zip = world_zips.first().map(|(p, _)| p.clone());
-    let secondary_world_zips: Vec<PathBuf> =
+    let mut primary_zip = world_zips.first().map(|(p, _)| p.clone());
+    let mut secondary_world_zips: Vec<PathBuf> =
         world_zips.into_iter().skip(1).map(|(p, _)| p).collect();
 
     let mut fallback_world_dir = None;
-    if primary_zip.is_none() {
-        fallback_world_dir = find_existing_world_dir(day_dir);
+    let mut extra_world_dirs = Vec::new();
+    if is_world_dir(day_dir) {
+        // The folder itself is the world. Backing it up covers every file in it.
+        fallback_world_dir = Some(day_dir.to_path_buf());
+        primary_zip = None;
+        secondary_world_zips.clear();
+        non_world_zips.clear();
+        pngs.clear();
+        other_files.clear();
+        notes.clear();
+    } else {
+        let mut left_out = subdirs(day_dir);
+        if primary_zip.is_none() {
+            let mut worlds = world_subdirs(day_dir);
+            left_out.retain(|d| !worlds.contains(d));
+            if !worlds.is_empty() {
+                fallback_world_dir = Some(worlds.remove(0));
+                extra_world_dirs = worlds;
+            }
+        }
+        if !left_out.is_empty() {
+            let names: Vec<_> = left_out
+                .iter()
+                .filter_map(|d| Some(d.file_name()?.to_string_lossy()))
+                .collect();
+            notes.push(format!("{NOT_ARCHIVED_NOTE}{}", names.join(", ")));
+        }
         if let Some(ref fd) = fallback_world_dir {
             let fname = fd
                 .file_name()
@@ -214,7 +262,9 @@ fn classify_day_dir(day_dir: &Path, existing_day_tags: &HashSet<String>) -> Arch
         total_source_bytes =
             total_source_bytes.saturating_add(fs::metadata(pz).map(|m| m.len()).unwrap_or(0));
     } else if let Some(ref fd) = fallback_world_dir {
-        total_source_bytes = total_source_bytes.saturating_add(dir_size_bytes(fd));
+        for dir in std::iter::once(fd).chain(&extra_world_dirs) {
+            total_source_bytes = total_source_bytes.saturating_add(dir_size_bytes(dir));
+        }
     }
     for f in secondary_world_zips
         .iter()
@@ -238,6 +288,7 @@ fn classify_day_dir(day_dir: &Path, existing_day_tags: &HashSet<String>) -> Arch
         secondary_world_zips,
         non_world_zips,
         fallback_world_dir,
+        extra_world_dirs,
         renders: pngs,
         other_files,
         total_source_bytes,
@@ -288,6 +339,7 @@ fn item_from_single_zip(zip_path: &Path, existing_day_tags: &HashSet<String>) ->
         secondary_world_zips: Vec::new(),
         non_world_zips,
         fallback_world_dir: None,
+        extra_world_dirs: Vec::new(),
         renders: Vec::new(),
         other_files: Vec::new(),
         total_source_bytes: size,
@@ -324,7 +376,6 @@ pub fn scan_dropped_paths(
 
         let mut day_subdirs: Vec<PathBuf> = Vec::new();
         let mut top_zips: Vec<PathBuf> = Vec::new();
-        let mut has_direct_world = path.join("level.dat").exists() || path.join("region").is_dir();
 
         if let Ok(rd) = fs::read_dir(path) {
             for entry in rd.flatten() {
@@ -333,8 +384,6 @@ pub fn scan_dropped_paths(
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if parse_day_number(name).is_some() {
                         day_subdirs.push(p);
-                    } else if p.join("level.dat").exists() || p.join("region").is_dir() {
-                        has_direct_world = true;
                     }
                 } else if p.is_file()
                     && p.extension()
@@ -361,21 +410,38 @@ pub fn scan_dropped_paths(
             let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let is_single_day_dir = parse_day_number(dir_name).is_some();
 
-            if is_single_day_dir
-                || (top_zips.len() <= 1 && (has_direct_world || !top_zips.is_empty()))
-            {
+            let is_one_item = is_single_day_dir || is_world_dir(path);
+            let worlds = if is_one_item {
+                Vec::new()
+            } else {
+                world_subdirs(path)
+            };
+            let is_one_item = is_one_item
+                || if worlds.is_empty() {
+                    top_zips.len() <= 1
+                } else {
+                    is_one_server(&worlds)
+                        && !top_zips
+                            .iter()
+                            .any(|z| inspect_zip_is_world(z).unwrap_or(false))
+                };
+            if is_one_item {
                 if seen_keys.insert(path.clone()) {
                     items.push(classify_day_dir(path, existing_day_tags));
                 }
-            } else if !top_zips.is_empty() {
+            } else {
+                // Unrelated worlds, such as the content of a `saves` folder.
                 top_zips.sort();
                 for zp in top_zips {
                     if seen_keys.insert(zp.clone()) {
                         items.push(item_from_single_zip(&zp, existing_day_tags));
                     }
                 }
-            } else if seen_keys.insert(path.clone()) {
-                items.push(classify_day_dir(path, existing_day_tags));
+                for world in worlds {
+                    if seen_keys.insert(world.clone()) {
+                        items.push(classify_day_dir(&world, existing_day_tags));
+                    }
+                }
             }
         }
     }

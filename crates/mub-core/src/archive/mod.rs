@@ -9,6 +9,8 @@ mod store;
 mod tools;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub use ::soho::{
     BackupMode as SohoBackupMode, BackupReport as SohoBackupReport, IndexReport as SohoIndexReport,
@@ -28,7 +30,10 @@ pub use restic::{
     check_repo, import_existing_restic_repo, init_local_repo, list_snapshots,
     list_snapshots_target, rebuild_snapshots, run_archive_queue,
 };
-pub use scanner::{compare_day_labels, inspect_zip_is_world, parse_day_number, scan_dropped_paths};
+pub use scanner::{
+    NOT_ARCHIVED_NOTE, compare_day_labels, inspect_zip_is_world, parse_day_number,
+    scan_dropped_paths,
+};
 pub use sftp::{
     HostKeyPolicy, KnownHostEntry, SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials,
     SftpEntry, SftpKnownHostsStore, SftpProgressEvent, SftpServerConfig, SftpServerStore,
@@ -37,8 +42,8 @@ pub use sftp::{
 };
 pub use soho::{
     backup_soho_snapshot, import_existing_soho_repo, index_soho_repo, index_soho_repo_path,
-    init_local_soho_repo, list_soho_stats, repair_soho_repo, repair_soho_repo_path,
-    restore_soho_snapshot, verify_soho_repo,
+    init_local_soho_repo, list_soho_stats, mark_archived_items, repair_soho_repo,
+    repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,
 };
 pub use staging::{clean_staging_dir, unwrap_single_dir};
 pub use store::{ArchiveEngine, ArchiveRepoConfig, ArchiveRepoStore};
@@ -86,6 +91,8 @@ pub struct ArchiveQueueItem {
     pub secondary_world_zips: Vec<PathBuf>,
     pub non_world_zips: Vec<PathBuf>,
     pub fallback_world_dir: Option<PathBuf>,
+    /// Further world folders next to `fallback_world_dir`, such as `world_nether`.
+    pub extra_world_dirs: Vec<PathBuf>,
     pub renders: Vec<PathBuf>,
     pub other_files: Vec<PathBuf>,
     pub total_source_bytes: u64,
@@ -139,6 +146,7 @@ pub struct RebuildRequest {
     pub scope: RebuildScope,
     pub target: RebuildTarget,
     pub default_staging: PathBuf,
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,8 +248,6 @@ mod tests {
     use std::collections::HashSet;
     use std::fs::{self, File};
     use std::io::Write;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
     use tokio::sync::mpsc;
     use uuid::Uuid;
     use zip::write::SimpleFileOptions;
@@ -482,6 +488,7 @@ mod tests {
                 scope: RebuildScope::FullSnapshot,
                 target: RebuildTarget::ExtractToFolder(out_folder.clone()),
                 default_staging: staging.clone(),
+                cancel: Default::default(),
             },
             tx1,
         )
@@ -508,6 +515,7 @@ mod tests {
                 scope: RebuildScope::WorldOnly,
                 target: RebuildTarget::ExportAsZip(out_zips.clone()),
                 default_staging: staging.clone(),
+                cancel: Default::default(),
             },
             tx2,
         )
@@ -537,6 +545,7 @@ mod tests {
                     world_name_prefix: "pilot".into(),
                 },
                 default_staging: staging,
+                cancel: Default::default(),
             },
             tx3,
         )
@@ -723,6 +732,7 @@ mod tests {
                 secondary_world_zips: Vec::new(),
                 non_world_zips: Vec::new(),
                 fallback_world_dir: Some(world),
+                extra_world_dirs: Vec::new(),
                 renders: Vec::new(),
                 other_files: Vec::new(),
                 total_source_bytes: 0,
@@ -956,6 +966,255 @@ mod tests {
         assert!(tile_bytes.starts_with(b"\x89PNG"));
 
         server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn world_at(dir: &Path, regions: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("level.dat"), dir.to_string_lossy().as_bytes()).unwrap();
+        for r in regions {
+            fs::create_dir_all(dir.join(r)).unwrap();
+            fs::write(dir.join(r).join("r.0.0.mca"), r.as_bytes()).unwrap();
+        }
+    }
+
+    fn scan_one(path: &Path) -> ArchiveQueueItem {
+        let mut items = scan_dropped_paths(&[path.to_path_buf()], &HashSet::new());
+        assert_eq!(items.len(), 1, "{items:?}");
+        items.remove(0)
+    }
+
+    #[test]
+    fn dropped_world_folder_is_archived_whole() {
+        let dir = std::env::temp_dir().join(format!("mub_scan_direct_{}", Uuid::new_v4()));
+        for (name, regions) in [
+            ("classic", &["region", "DIM-1/region", "DIM1/region"][..]),
+            ("overworld_only", &["region"]),
+            ("Day_07", &["region", "DIM-1/region"]),
+            (
+                "new_layout",
+                &[
+                    "dimensions/minecraft/overworld/region",
+                    "dimensions/minecraft/the_nether/region",
+                ],
+            ),
+        ] {
+            let world = dir.join(name);
+            world_at(&world, regions);
+            fs::write(world.join("icon.png"), b"icon").unwrap();
+            // A backup someone left in the world must not replace the world.
+            create_test_zip(&world.join("old.zip"), &[("level.dat", b"old")]);
+            create_test_zip(&world.join("old2.zip"), &[("level.dat", b"old")]);
+            let item = scan_one(&world);
+            assert_eq!(item.fallback_world_dir.as_deref(), Some(world.as_path()));
+            assert_eq!(item.mode, ArchiveItemMode::Standard);
+            assert!(item.selected && item.primary_zip.is_none() && item.renders.is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_dimensions_stay_together_and_unrelated_worlds_do_not() {
+        let dir = std::env::temp_dir().join(format!("mub_scan_multi_{}", Uuid::new_v4()));
+        for parent in ["Day_05", "server"] {
+            let day = dir.join(parent);
+            world_at(&day.join("world"), &["region"]);
+            world_at(&day.join("world_nether"), &["DIM-1/region"]);
+            world_at(&day.join("world_the_end"), &["DIM1/region"]);
+            fs::create_dir_all(day.join("plugins")).unwrap();
+            let item = scan_one(&day);
+            assert_eq!(item.fallback_world_dir, Some(day.join("world")));
+            assert_eq!(
+                item.extra_world_dirs,
+                [day.join("world_nether"), day.join("world_the_end")]
+            );
+            assert_eq!(item.notes.last().unwrap(), "0_zip_fallback_dir:world");
+            assert!(item.notes.contains(&format!("{NOT_ARCHIVED_NOTE}plugins")));
+
+            let slot = dir.join("archive_stage").join("slot_1");
+            let (pause, cancel) = Default::default();
+            staging::stage_queue_item(&item, &slot, &pause, &cancel, None).unwrap();
+            for part in ["world/region", "world_nether/DIM-1", "world_the_end/DIM1"] {
+                assert!(slot.join("world").join(part).is_dir(), "{part}");
+            }
+        }
+
+        let saves = dir.join("saves");
+        world_at(&saves.join("Alpha"), &["region"]);
+        world_at(&saves.join("Beta"), &["region"]);
+        create_test_zip(&saves.join("Gamma.zip"), &[("Gamma/level.dat", b"g")]);
+        let items = scan_dropped_paths(&[saves], &HashSet::new());
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["Alpha", "Beta", "Gamma"]);
+        assert!(items.iter().all(|i| i.selected));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn run_soho_queue(
+        dir: &Path,
+        repo: &Path,
+        items: Vec<ArchiveQueueItem>,
+    ) -> (ArchiveRepoConfig, Vec<ArchiveProgressEvent>) {
+        let cfg = ArchiveRepoConfig::new_soho(
+            "q",
+            "q",
+            Some(repo.to_path_buf()),
+            SohoBackupMode::Zstd,
+            None,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_archive_queue(
+            cfg.clone(),
+            dir.join("tools"),
+            dir.join("data").join("archive_stage"),
+            items,
+            Default::default(),
+            Default::default(),
+            tx,
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (cfg, events)
+    }
+
+    fn snapshot_ids(repo: &Path) -> HashSet<String> {
+        let stats = list_soho_stats(repo).unwrap();
+        stats.snapshots.into_iter().map(|s| s.id).collect()
+    }
+
+    #[tokio::test]
+    async fn soho_queue_adds_a_secondary_zip_that_failed_before() {
+        let dir = std::env::temp_dir().join(format!("mub_retry_{}", Uuid::new_v4()));
+        let (day, repo) = (dir.join("Day_05"), dir.join("repo"));
+        let big = vec![1u8; 5000];
+        create_test_zip(&day.join("world.zip"), &[("level.dat", &big)]);
+        // Names that are the same once sanitized.
+        create_test_zip(&day.join("b 1.zip"), &[("level.dat", b"space")]);
+        create_test_zip(&day.join("b_1.zip"), &[("level.dat", b"underscore")]);
+
+        // The file vanishes between scan and backup.
+        let item = scan_one(&day);
+        assert_eq!(item.secondary_world_zips.len(), 2);
+        let first = item.secondary_world_zips[0].clone();
+        let saved = fs::read(&first).unwrap();
+        fs::remove_file(&first).unwrap();
+        let (_, events) = run_soho_queue(&dir, &repo, vec![item]).await;
+        let is_error = |e: &&ArchiveProgressEvent| matches!(e, ArchiveProgressEvent::Error(_));
+        assert_eq!(events.iter().filter(is_error).count(), 1, "{events:?}");
+        assert_eq!(snapshot_ids(&repo).len(), 2);
+
+        fs::write(&first, saved).unwrap();
+        let existing = snapshot_ids(&repo);
+        let mut items = scan_dropped_paths(std::slice::from_ref(&day), &existing);
+        assert!(!items[0].selected);
+        mark_archived_items(&mut items, ArchiveEngine::Soho, &existing);
+        assert!(items[0].selected && !items[0].already_in_repo);
+        let (_, events) = run_soho_queue(&dir, &repo, items).await;
+        assert!(!events.iter().any(|e| is_error(&e)), "{events:?}");
+
+        let ids = snapshot_ids(&repo);
+        assert_eq!(
+            ids,
+            HashSet::from(["Day_05", "Day_05__b_1", "Day_05__b_1_2"].map(String::from))
+        );
+        let mut contents = HashSet::new();
+        for id in ["Day_05__b_1", "Day_05__b_1_2"] {
+            let out = dir.join(id);
+            restore_soho_snapshot(&repo, id, &out, false, None).unwrap();
+            contents.insert(fs::read(out.join("level.dat")).unwrap());
+        }
+        assert_eq!(
+            contents,
+            HashSet::from([b"space".to_vec(), b"underscore".to_vec()])
+        );
+
+        let mut items = scan_dropped_paths(std::slice::from_ref(&day), &ids);
+        mark_archived_items(&mut items, ArchiveEngine::Soho, &ids);
+        assert!(items[0].already_in_repo && !items[0].selected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn soho_queue_stores_renders_and_loose_files() {
+        let dir = std::env::temp_dir().join(format!("mub_extras_{}", Uuid::new_v4()));
+        let (day, repo) = (dir.join("Day_05"), dir.join("repo"));
+        write_world(&day.join("world"), "minecraft:stone");
+        fs::write(day.join("frame.png"), b"png").unwrap();
+        fs::write(day.join("notes.txt"), b"notes").unwrap();
+        create_test_zip(&day.join("textures.zip"), &[("a.jpg", b"jpg")]);
+        let renders_only = dir.join("Day_06");
+        fs::create_dir_all(&renders_only).unwrap();
+        fs::write(renders_only.join("frame.png"), b"png6").unwrap();
+
+        let items = vec![scan_one(&day), scan_one(&renders_only)];
+        let (cfg, events) = run_soho_queue(&dir, &repo, items).await;
+        let mapped: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ArchiveProgressEvent::MapDayAdded { day, snapshot } => {
+                    Some((*day, snapshot.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mapped, [(5, "Day_05")]);
+        let ids = snapshot_ids(&repo);
+        let extras = "Day_05__mub-extras";
+        assert_eq!(
+            ids,
+            HashSet::from(["Day_05", extras, "Day_06__mub-extras"].map(String::from))
+        );
+        let out = dir.join("out");
+        restore_soho_snapshot(&repo, extras, &out, false, None).unwrap();
+        assert_eq!(fs::read(out.join("renders/frame.png")).unwrap(), b"png");
+        assert_eq!(fs::read(out.join("extras/notes.txt")).unwrap(), b"notes");
+        assert!(out.join("extras/textures.zip").is_file());
+
+        // A later full map build must not turn the extras into days either.
+        let store = dir.join("map");
+        let summary = ingest_soho_to_map(&repo, &store, None, None, |_| {}).unwrap();
+        assert_eq!(summary.days_added, 1);
+
+        // Only the world goes into an instance, and a stopped restore writes nothing.
+        let saves = dir.join("saves");
+        let snaps = import_existing_soho_repo(&repo).unwrap().snapshots;
+        for stopped in [true, false] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            rebuild_snapshots(
+                RebuildRequest {
+                    tools_dir: dir.join("tools"),
+                    cfg: cfg.clone(),
+                    source: RepoSource::Local,
+                    snapshots: snaps.clone(),
+                    scope: RebuildScope::FullSnapshot,
+                    target: RebuildTarget::IntoInstanceSaves {
+                        saves_dir: saves.clone(),
+                        world_name_prefix: "w".into(),
+                    },
+                    default_staging: dir.join("data").join("archive_stage"),
+                    cancel: Arc::new(AtomicBool::new(stopped)),
+                },
+                tx,
+            )
+            .await;
+            let mut rebuilt = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let ArchiveProgressEvent::RebuildFinished { output_paths, .. } = ev {
+                    rebuilt = Some(output_paths);
+                }
+            }
+            let expected = if stopped {
+                vec![]
+            } else {
+                vec![saves.join("w_Day_05")]
+            };
+            assert_eq!(rebuilt.unwrap(), expected);
+        }
+        assert_eq!(fs::read_dir(&saves).unwrap().count(), 1);
+        assert!(saves.join("w_Day_05").join("level.dat").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

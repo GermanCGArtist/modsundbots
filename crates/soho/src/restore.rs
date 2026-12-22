@@ -1,14 +1,15 @@
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::backup::STREAM_THRESHOLD;
-use crate::{Entry, H, Snap, Store, hash, safe, shard};
+use crate::{Entry, H, Loc, Snap, Store, hash, safe, shard};
 
 type PackCell = std::sync::OnceLock<std::io::Result<memmap2::Mmap>>;
 pub(crate) struct Reader<'a> {
@@ -52,6 +53,14 @@ impl<'a> Reader<'a> {
     }
     pub(crate) fn part(&self, h: &H) -> Result<Part<'_>> {
         let (p, l) = self.st.locate(h)?;
+        self.read(p, l).or_else(|e| {
+            (1..)
+                .map_while(|n| self.st.locate_copy(h, n).ok())
+                .find_map(|(p, l)| self.read(p, l).ok())
+                .ok_or(e)
+        })
+    }
+    fn read(&self, p: usize, l: Loc) -> Result<Part<'_>> {
         ensure!(l.shard < 8, "invalid shard");
         if l.len == 0 {
             ensure!(l.orig == 0, "empty object");
@@ -126,7 +135,60 @@ pub(crate) fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<
     restore_with_hooks(st, s, dst, zipout, None, &mut |_, _| {})
 }
 
+/// Unfinished output, removed unless it becomes the destination.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = if self.0.is_dir() {
+            fs::remove_dir_all(&self.0)
+        } else {
+            fs::remove_file(&self.0)
+        };
+    }
+}
+
+/// Restore next to `dst` and rename at the end, so that a failed or cancelled restore never
+/// looks like a world.
 pub(crate) fn restore_with_hooks(
+    st: &Store,
+    s: &Snap,
+    dst: &Path,
+    zipout: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<()> {
+    ensure!(!dst.try_exists()?, "already exists: {}", dst.display());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let name = format!(".soho-partial-{}-{stamp:x}", std::process::id());
+    let partial = Partial(dst.with_file_name(name));
+    restore_into(st, s, &partial.0, zipout, cancel, on_progress)?;
+    // Virus scanners briefly hold on to new files, which blocks renaming their folder.
+    for attempt in 1.. {
+        ensure!(!dst.try_exists()?, "already exists: {}", dst.display());
+        match fs::rename(&partial.0, dst) {
+            Ok(()) => break,
+            Err(_) if attempt < 40 => std::thread::sleep(Duration::from_millis(250)),
+            Err(e) => {
+                // Complete and checked, so worth keeping.
+                let kept = partial.0.clone();
+                std::mem::forget(partial);
+                return Err(e).with_context(|| {
+                    format!(
+                        "restored to {}, but renaming it to {} failed",
+                        kept.display(),
+                        dst.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_into(
     st: &Store,
     s: &Snap,
     dst: &Path,
@@ -254,6 +316,8 @@ pub(crate) fn restore_with_hooks(
                 done_files += batch.len();
                 on_progress(done_files, total_files);
             }
+            // The reading thread stops early when cancelled.
+            ensure!(done_files == total_files, "restore cancelled");
             Ok(())
         })?;
     }

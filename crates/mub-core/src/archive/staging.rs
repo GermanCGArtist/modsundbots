@@ -361,7 +361,13 @@ pub(crate) fn stage_queue_item(
             let _ = remove_dir_all_with_retry(&raw_extract);
         }
     } else if let Some(ref fb) = item.fallback_world_dir {
-        copy_dir_recursive(fb, &world_dest)?;
+        if item.extra_world_dirs.is_empty() {
+            copy_dir_recursive(fb, &world_dest)?;
+        } else {
+            for dir in std::iter::once(fb).chain(&item.extra_world_dirs) {
+                copy_dir_recursive(dir, &world_dest.join(dir.file_name().unwrap_or_default()))?;
+            }
+        }
     }
 
     for (idx, sz) in item.secondary_world_zips.iter().enumerate() {

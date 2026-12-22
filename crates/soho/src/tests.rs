@@ -2,6 +2,14 @@ use super::*;
 use crate::{backup::backup, backup::ranges, restore::restore};
 use zip::ZipArchive;
 
+/// Check one generation, with a problem as the error.
+fn verify_gen(dir: &Path, repair: bool) -> Result<bool> {
+    let (s, manifest) = meta(dir)?;
+    let found = check_gen(dir, &s, &manifest, repair);
+    ensure!(found.problems.is_empty(), "{:?}", found.problems);
+    Ok(found.repaired)
+}
+
 fn region() -> Vec<u8> {
     let mut b = vec![0; 16384];
     b[2] = 2;
@@ -123,7 +131,7 @@ fn end_to_end() -> Result<()> {
     let cancelled = AtomicBool::new(true);
     let result = backup_with_hooks(
         &repo,
-        &src,
+        Input::Path(&src),
         "two".into(),
         "zstd",
         &mut st,
@@ -367,5 +375,267 @@ fn read_only_repo_api_reads_files_and_chunks() -> Result<()> {
     drop(snap);
     drop(repo);
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Temporary folder, removed at the end of the test.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("soho-{name}-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// A repository, and a world folder with two files that differ per `seed`.
+    fn repo(&self) -> PathBuf {
+        let repo = self.0.join("repo");
+        init(&repo).unwrap();
+        repo
+    }
+
+    fn world(&self, name: &str, seed: u8) -> PathBuf {
+        let world = self.0.join(name);
+        fs::create_dir_all(&world).unwrap();
+        fs::write(world.join("level.dat"), vec![seed; 100]).unwrap();
+        // Incompressible, so that the packs hold real content.
+        let mut noise = vec![0; 200_000];
+        blake3::Hasher::new()
+            .update(&[seed])
+            .finalize_xof()
+            .fill(&mut noise);
+        fs::write(world.join("data.bin"), noise).unwrap();
+        world
+    }
+
+    fn leftovers(&self) -> usize {
+        let entries = self.0.read_dir().unwrap().flatten();
+        entries
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".soho-partial"))
+            .count()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn add(repo: &Path, src: &Path, id: &str) -> Result<BackupReport> {
+    let mode = BackupMode::Zstd;
+    backup_snapshot(repo, src, id.into(), mode, None, &mut |_, _| {})
+}
+
+fn get(repo: &Path, id: &str, dst: &Path) -> Result<()> {
+    restore_snapshot(repo, id, dst, false, None, &mut |_, _| {})
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    ["level.dat", "data.bin"]
+        .iter()
+        .all(|n| fs::read(a.join(n)).unwrap() == fs::read(b.join(n)).unwrap())
+}
+
+fn generation(repo: &Path, id: &str) -> PathBuf {
+    let mut dirs = generations(repo).unwrap().into_iter();
+    dirs.find(|d| meta(d).is_ok_and(|(s, _)| s.id == id))
+        .unwrap()
+}
+
+#[test]
+fn lost_manifests_are_reported_and_not_built_upon() -> Result<()> {
+    for indexed in [false, true] {
+        let t = Dir::new("lost-manifests");
+        let repo = t.repo();
+        let (one, other) = (t.world("one", 1), t.world("other", 2));
+        add(&repo, &one, "one")?;
+        add(&repo, &other, "other")?;
+        if indexed {
+            index_repo(&repo)?;
+        }
+        let dir = generation(&repo, "one");
+        fs::remove_file(dir.join("manifest"))?;
+        fs::remove_file(dir.join("mirror"))?;
+
+        let e = verify_repo(&repo).unwrap_err().to_string();
+        assert!(e.contains(&dir_name(&dir)), "{e}");
+        assert_eq!(list(&repo)?.damaged, [dir_name(&dir)]);
+
+        let report = add(&repo, &one, "again")?;
+        assert_eq!(report.damaged_generations, 1);
+        assert!(report.new_bytes > 200_000, "{report:?}");
+        get(&repo, "again", &t.0.join("out"))?;
+        assert!(same(&one, &t.0.join("out")));
+
+        // Also through a new map, which lists the damaged generation.
+        index_repo(&repo)?;
+        get(&repo, "again", &t.0.join("out2"))?;
+        assert!(same(&one, &t.0.join("out2")));
+        let api = Repo::open(&repo)?;
+        assert!(api.is_readable("again") && !api.is_readable("one"));
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_manifests_do_not_lock_out_other_snapshots() -> Result<()> {
+    let t = Dir::new("corrupt-manifests");
+    let repo = t.repo();
+    let (one, two) = (t.world("one", 1), t.world("two", 2));
+    add(&repo, &one, "one")?;
+    add(&repo, &two, "two")?;
+    let dir = generation(&repo, "one");
+    fs::write(dir.join("manifest"), b"x")?;
+    fs::write(dir.join("mirror"), b"y")?;
+
+    let stats = list(&repo)?;
+    assert_eq!(stats.snapshots.len(), 1);
+    assert_eq!(stats.damaged.len(), 1);
+    get(&repo, "two", &t.0.join("out"))?;
+    assert!(same(&two, &t.0.join("out")));
+    let e = get(&repo, "one", &t.0.join("none")).unwrap_err();
+    assert!(e.to_string().contains("1 damaged snapshot"), "{e}");
+    add(&repo, &t.world("three", 3), "three")?;
+    assert!(verify_repo(&repo).is_err());
+    Ok(())
+}
+
+#[test]
+fn verify_reports_snapshots_that_need_lost_objects() -> Result<()> {
+    let t = Dir::new("missing-objects");
+    let repo = t.repo();
+    let one = t.world("one", 1);
+    add(&repo, &one, "one")?;
+    // Shares everything with the first snapshot.
+    assert_eq!(add(&repo, &one, "two")?.new_bytes, 0);
+    fs::remove_dir_all(generation(&repo, "one"))?;
+    let e = verify_repo(&repo).unwrap_err().to_string();
+    assert!(e.contains("two: 2 object(s)"), "{e}");
+
+    // Backing up the same world heals the snapshot that shares its content.
+    add(&repo, &one, "three")?;
+    verify_repo(&repo)?;
+    get(&repo, "two", &t.0.join("out"))?;
+    assert!(same(&one, &t.0.join("out")));
+    Ok(())
+}
+
+#[test]
+fn backup_stores_again_what_a_missing_pack_held() -> Result<()> {
+    let t = Dir::new("missing-pack");
+    let repo = t.repo();
+    let one = t.world("one", 1);
+    add(&repo, &one, "one")?;
+    let dir = generation(&repo, "one");
+    for i in 0..8 {
+        fs::remove_file(shard(&dir, i))?;
+    }
+    let report = add(&repo, &one, "two")?;
+    assert_eq!(report.damaged_generations, 1);
+    // With and without the map, which knows both copies.
+    get(&repo, "two", &t.0.join("out"))?;
+    index_repo(&repo)?;
+    get(&repo, "two", &t.0.join("out2"))?;
+    get(&repo, "one", &t.0.join("out3"))?;
+    for out in ["out", "out2", "out3"] {
+        assert!(same(&one, &t.0.join(out)), "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn repair_ignores_leftovers_and_goes_on_after_a_hopeless_snapshot() -> Result<()> {
+    let t = Dir::new("repair");
+    let repo = t.repo();
+    for i in 1..=3 {
+        add(&repo, &t.world("w", i), &format!("s{i}"))?;
+    }
+    // Damage in the order in which generations are checked.
+    let dirs = generations(&repo)?;
+    for i in [0, 1] {
+        fs::write(shard(&dirs[0], i), b"damaged")?;
+    }
+    for dir in &dirs[1..] {
+        fs::write(shard(dir, 0), b"damaged")?;
+        fs::write(dir.join("recovery"), b"interrupted")?;
+    }
+    let e = verify_repo(&repo).unwrap_err().to_string();
+    assert!(e.matches("damaged pack").count() == 3, "{e}");
+
+    let e = repair_repo(&repo).unwrap_err().to_string();
+    assert!(e.starts_with("repaired 2 generation(s)"), "{e}");
+    for dir in &dirs[1..] {
+        assert!(!dir.join("recovery").exists());
+        assert!(!verify_gen(dir, false)?);
+    }
+    assert!(verify_gen(&dirs[0], false).is_err());
+    Ok(())
+}
+
+#[test]
+fn failed_or_cancelled_restore_leaves_nothing() -> Result<()> {
+    let t = Dir::new("partial-restore");
+    let repo = t.repo();
+    let src = t.world("w", 1);
+    for i in 0..100 {
+        fs::write(src.join(format!("f{i}")), format!("{i}"))?;
+    }
+    add(&repo, &src, "s")?;
+    let out = t.0.join("out");
+    let cancel = AtomicBool::new(false);
+    for zip in [false, true] {
+        let e = restore_snapshot(&repo, "s", &out, zip, Some(&cancel), &mut |_, _| {
+            cancel.store(true, Ordering::Relaxed)
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        cancel.store(false, Ordering::Relaxed);
+        assert!(!out.exists() && t.leftovers() == 0);
+    }
+
+    let dir = generation(&repo, "s");
+    for i in 0..8 {
+        let p = shard(&dir, i);
+        let n = p.metadata()?.len() as usize;
+        fs::write(p, vec![0x5a; n])?;
+    }
+    for zip in [false, true] {
+        assert!(restore_snapshot(&repo, "s", &out, zip, None, &mut |_, _| {}).is_err());
+        assert!(!out.exists() && t.leftovers() == 0);
+    }
+
+    // An existing destination is never touched.
+    fs::create_dir(&out)?;
+    fs::write(out.join("mine"), b"keep")?;
+    assert!(get(&repo, "s", &out).is_err());
+    assert_eq!(fs::read(out.join("mine"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn several_sources_share_one_snapshot() -> Result<()> {
+    let t = Dir::new("sources");
+    let repo = t.repo();
+    let (a, b) = (t.world("a", 1), t.world("b", 2));
+    let sources = [
+        ("world".to_string(), a.clone()),
+        ("world_nether".to_string(), b.clone()),
+        ("notes.dat".to_string(), a.join("level.dat")),
+    ];
+    let mode = BackupMode::Zstd;
+    backup_files(&repo, &sources, "s".into(), mode, None, &mut |_, _| {})?;
+    let out = t.0.join("out");
+    get(&repo, "s", &out)?;
+    assert!(same(&a, &out.join("world")) && same(&b, &out.join("world_nether")));
+    assert_eq!(fs::read(out.join("notes.dat"))?, vec![1; 100]);
+
+    let inside = [("all".to_string(), t.0.clone())];
+    assert!(backup_files(&repo, &inside, "x".into(), mode, None, &mut |_, _| {}).is_err());
     Ok(())
 }

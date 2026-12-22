@@ -223,6 +223,13 @@ pub async fn handle_archive(action: ArchiveAction, paths: &AppPaths) -> Result<(
                 stats.generation_count,
                 stats.total_bytes
             );
+            if !stats.damaged.is_empty() {
+                eprintln!(
+                    "Warning: {} damaged snapshot(s) cannot be read: {}",
+                    stats.damaged.len(),
+                    stats.damaged.join(", ")
+                );
+            }
         }
         ArchiveAction::Stats { repo } => {
             let stats = list_soho_stats(&repo)?;
