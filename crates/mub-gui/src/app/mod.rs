@@ -277,6 +277,7 @@ pub struct MubApp {
     // Accounts state
     pub new_offline_name: String,
     pub new_offline_role: AccountRole,
+    pub fleet_import_server: String,
     pub pending_device_code: Option<(DeviceCodeResponse, AccountRole)>,
     pub pending_live_auth: Option<AccountRole>,
     pub live_auth_code_input: String,
@@ -552,6 +553,7 @@ impl MubApp {
             servers_view,
             new_offline_name: String::new(),
             new_offline_role: AccountRole::Bot,
+            fleet_import_server: String::new(),
             pending_device_code: None,
             pending_live_auth: None,
             live_auth_code_input: String::new(),

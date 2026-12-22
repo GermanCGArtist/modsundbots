@@ -292,7 +292,11 @@ mod tests {
             io.recv().await.unwrap(); // hello
             if challenge {
                 // Asking for the proof on an unencrypted connection must not get one.
-                let body = [vec![0], crate::wire::string("manhattan:bot_login"), vec![1; 33]];
+                let body = [
+                    vec![0],
+                    crate::wire::string("manhattan:bot_login"),
+                    vec![1; 33],
+                ];
                 io.send(4, &body.concat()).await.unwrap();
             } else {
                 io.send(2, &[]).await.unwrap(); // login finished

@@ -2,7 +2,9 @@ use std::io::Write;
 
 use anyhow::Result;
 use clap::Subcommand;
-use mub_core::{Account, AccountStore, AppPaths, LauncherSettings, MsaAuthClient};
+use mub_core::{
+    Account, AccountStore, AppPaths, LauncherSettings, MsaAuthClient, import_fleet_bots,
+};
 
 use super::resolve_account_or_err;
 use crate::CliRole;
@@ -20,6 +22,14 @@ pub enum AccountAction {
         username: String,
         #[arg(long, value_enum, default_value_t = CliRole::Bot)]
         role: CliRole,
+    },
+    /// Import the bots a server admits without Minecraft accounts (`/fleet bots add` writes the file)
+    ImportFleetBots {
+        /// manhattan-fleet-bots-pairing.json, copied from the server's config folder
+        pairing_file: std::path::PathBuf,
+        /// Address of that server, host[:port]; the bots can only join there
+        #[arg(long)]
+        server: String,
     },
     Refresh {
         username_or_id: String,
@@ -41,7 +51,7 @@ pub async fn handle_account(
                 println!("No accounts configured.");
             } else {
                 for a in &store.accounts {
-                    let kind = if a.is_msa() { "MSA" } else { "Offline" };
+                    let kind = a.kind_label();
                     let valid = if a.is_msa() {
                         if a.is_token_valid() {
                             "valid"
@@ -86,6 +96,13 @@ pub async fn handle_account(
             let added = format!("Added offline account {} ({})", acc.username, acc.id);
             AccountStore::update(&paths.accounts_file(), |s| s.upsert(acc))?;
             println!("{added}");
+        }
+        AccountAction::ImportFleetBots {
+            pairing_file,
+            server,
+        } => {
+            let result = import_fleet_bots(&paths.accounts_file(), &pairing_file, &server)?;
+            println!("{result}");
         }
         AccountAction::Refresh { username_or_id } => {
             let acc = resolve_account_or_err(&store, &username_or_id)?.clone();

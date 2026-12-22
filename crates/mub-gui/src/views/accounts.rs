@@ -1,10 +1,36 @@
 use eframe::egui::{self, Color32, RichText};
-use mub_core::{Account, AccountRole, MsaAuthClient};
+use mub_core::{Account, AccountRole, MsaAuthClient, fleet_server_key, import_fleet_bots};
 
 use crate::app::{BgEvent, MubApp, ToastTone};
 use crate::widgets::theme::{self, ButtonTone, Palette};
 
 impl MubApp {
+    fn import_fleet_bots_clicked(&mut self) {
+        let server = self.fleet_import_server.trim().to_string();
+        if let Err(e) = fleet_server_key(&server) {
+            self.push_toast(
+                ToastTone::Danger,
+                format!("Enter the server's address: {e}"),
+            );
+            return;
+        }
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("Fleet bot pairing file")
+            .add_filter("Pairing file", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match import_fleet_bots(&self.paths.accounts_file(), &file, &server) {
+            Ok(result) => {
+                self.update_accounts(|_| {}); // shows what the import wrote
+                self.fleet_import_server.clear();
+                self.push_toast(ToastTone::Bot, result.to_string());
+            }
+            Err(e) => self.push_toast(ToastTone::Danger, format!("Import failed: {e:#}")),
+        }
+    }
+
     pub fn ui_accounts(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -194,6 +220,32 @@ impl MubApp {
                 }
             });
         });
+        ui.add_space(4.0);
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("FLEET BOTS:")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_muted),
+                )
+                .on_hover_text(
+                    "Bots your own server admits without Minecraft accounts. Run /fleet bots add on the server, then copy config/manhattan-fleet-bots-pairing.json to this PC.",
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.fleet_import_server)
+                        .hint_text("server address")
+                        .font(egui::FontId::monospace(12.0))
+                        .desired_width(180.0),
+                );
+                if theme::term_button(ui, palette, "IMPORT PAIRING FILE…", ButtonTone::Cta)
+                    .clicked()
+                {
+                    self.import_fleet_bots_clicked();
+                }
+            });
+        });
         ui.add_space(8.0);
 
         let mut to_remove: Option<String> = None;
@@ -252,6 +304,14 @@ impl MubApp {
                                                 palette.warn_bg,
                                             );
                                         }
+                                    } else if let Some(server) = &acc.fleet_server {
+                                        theme::term_badge_bordered(
+                                            ui,
+                                            &format!("FLEET {server}"),
+                                            palette.meta,
+                                            palette.meta_bg,
+                                            palette.border_hi,
+                                        );
                                     } else {
                                         theme::term_badge_bordered(
                                             ui,

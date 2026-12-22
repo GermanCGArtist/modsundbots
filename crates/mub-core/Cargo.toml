@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 viewer-protocol = { path = "../viewer-protocol" }
 manhattan-engine = { path = "../manhattan-engine" }
 soho = { path = "../soho" }

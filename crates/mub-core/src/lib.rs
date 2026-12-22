@@ -5,6 +5,7 @@ pub mod collection;
 pub mod curseforge;
 pub mod diagnostics;
 pub mod error;
+pub mod fleet_bots;
 pub mod fs_util;
 pub mod github;
 pub mod http;
@@ -64,6 +65,7 @@ pub use curseforge::{
 };
 pub use diagnostics::build_instance_diagnostics;
 pub use error::{MubError, Result};
+pub use fleet_bots::{FleetImport, fleet_server_key, import_fleet_bots};
 pub use github::{
     DEFAULT_GITHUB_OWNER, FEATURED_GITHUB_REPOS, GhAsset, GhRelease, GhRepo, GitHubClient,
     classify_minecraft_mod_repo, parse_repo_spec,
@@ -78,8 +80,8 @@ pub use launcher::{
     prepare_profile_version,
 };
 pub use manhattan::{
-    ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity, manhattan_identity_refresh,
-    start_manhattan_bot_with_account,
+    BOT_START_SPACING, ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity,
+    manhattan_identity_refresh, start_manhattan_bot_with_account,
 };
 pub use manhattan_engine;
 pub use manhattan_source::{

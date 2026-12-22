@@ -62,6 +62,12 @@ impl InstanceManager {
             preserved_logs,
         } = opts;
 
+        if let Some(server) = &account.fleet_server {
+            return Err(MubError::Launch(format!(
+                "{} is a Fleet bot of {server}: it only runs in the Manhattan Engine, not in Minecraft",
+                account.username
+            )));
+        }
         let launch_gen = {
             let mut map = self.inner.write().await;
             let existing = map.get(&profile.id);

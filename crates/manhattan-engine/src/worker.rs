@@ -322,7 +322,9 @@ fn bot_login_answer(
     session_digest: &[u8; 20],
     challenge: &[u8],
 ) -> Result<[u8; 32]> {
-    let (&version, nonce) = challenge.split_first().context("empty bot login challenge")?;
+    let (&version, nonce) = challenge
+        .split_first()
+        .context("empty bot login challenge")?;
     ensure!(
         version == 1,
         "the server uses bot login version {version}; update the launcher"
@@ -466,9 +468,9 @@ async fn connect_play(
                 let channel = text(&mut b)?;
                 let answer = match &cfg.identity {
                     BotIdentity::Fleet { secret, .. } if channel == BOT_LOGIN_CHANNEL => {
-                        let digest = session_digest
-                            .as_ref()
-                            .context("the server asked for the Fleet bot proof without encryption")?;
+                        let digest = session_digest.as_ref().context(
+                            "the server asked for the Fleet bot proof without encryption",
+                        )?;
                         proof_sent = true;
                         let proof = bot_login_answer(secret, username, digest, b)?;
                         [&[1], proof.as_slice()].concat()

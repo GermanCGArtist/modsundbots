@@ -51,7 +51,7 @@ Later updates can be installed directly inside **Config → App updates** or via
 
 ## Getting Started
 
-1. **Accounts (`04 ACCOUNTS`):** Add a Microsoft account (`[+] MSA PLAYER` / `[+] MSA BOT`) or offline bot usernames.
+1. **Accounts (`04 ACCOUNTS`):** Add a Microsoft account (`[+] MSA PLAYER` / `[+] MSA BOT`) or offline bot usernames. On your own server with Manhattan's Fleet mod, bots need no Minecraft account: run `/fleet bots add <count>` and `/fleet bots enable` there, copy `config/manhattan-fleet-bots-pairing.json` to this PC and import it under **FLEET BOTS**.
 2. **Profiles (`01 INSTANCES`):** Click `[+] NEW PROFILE`, import a `.mrpack` / CurseForge `.zip` pack, or drop `.mrpack` / `.zip` / `.jar` files straight onto the window.
 3. **Discover & update mods (`03 DISCOVER` / `01 INSTANCES`):** Search Modrinth, CurseForge, and GitHub releases; sync content to all bots or run one-click **UPDATE BOTS** / **UPDATE ALL MODS**.
 4. **Launch & monitor (`02 COLLECTIONS` / `06 WALL`):** Group bots into staggered collections (`[▶▶] START ALL`) and watch live captures, status pills, and the 2D Fleet Map on **06 WALL**.
@@ -60,6 +60,7 @@ CLI quickstart:
 
 ```bash
 mub account add-offline Bot01 --role bot
+mub account import-fleet-bots manhattan-fleet-bots-pairing.json --server play.example.com
 mub profile create bot01 --kind bot --mc-version 1.21.4 --fabric 0.16.10 --account Bot01 --server play.example.net
 mub mods install fabric-api --profile bot01
 mub launch bot01
@@ -132,7 +133,7 @@ Run `mub <command> --help` for complete flags and options. Profiles and accounts
 
 | Command | Purpose |
 |---|---|
-| `mub account <list \| add-msa \| add-offline \| refresh \| remove>` | Manage Microsoft & offline accounts |
+| `mub account <list \| add-msa \| add-offline \| import-fleet-bots \| refresh \| remove>` | Manage Microsoft & offline accounts |
 | `mub profile <list \| create \| clone [--no-content] \| update \| assign-account \| remove>` | Manage profiles (bulk options & clone with content) |
 | `mub launch <profile>...` / `mub launch-all <bot\|player>` | Launch profiles or all bots/players |
 | `mub stop <profile>...` / `mub stop --all` | Stop specific or all active instances |
