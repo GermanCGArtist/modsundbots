@@ -3,10 +3,12 @@
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use anyhow::{Context, Result, bail, ensure};
+use hmac::{Hmac, Mac};
 use num_bigint::BigUint;
 use rand::RngCore;
 use serde_json::json;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 /// Pure-Rust MD5 (RFC 1321) used solely for Java `UUID.nameUUIDFromBytes("OfflinePlayer:<name>")`.
 fn md5_bytes(input: &[u8]) -> [u8; 16] {
@@ -110,12 +112,54 @@ pub fn minecraft_server_hash(
     shared_secret: &[u8; 16],
     public_key_der: &[u8],
 ) -> String {
+    minecraft_signed_hex_digest(minecraft_session_digest(
+        server_id,
+        shared_secret,
+        public_key_der,
+    ))
+}
+
+/// The raw SHA-1 behind [`minecraft_server_hash`]: it differs for every encrypted connection.
+pub fn minecraft_session_digest(
+    server_id: &str,
+    shared_secret: &[u8; 16],
+    public_key_der: &[u8],
+) -> [u8; 20] {
     let mut hasher = Sha1::new();
     let id_bytes: Vec<u8> = server_id.chars().map(|c| c as u8).collect();
     hasher.update(&id_bytes);
     hasher.update(shared_secret);
     hasher.update(public_key_der);
-    minecraft_signed_hex_digest(hasher.finalize().into())
+    hasher.finalize().into()
+}
+
+/// The secret a server shares with its Fleet bots. Never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FleetSecret(pub [u8; 32]);
+
+impl std::fmt::Debug for FleetSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FleetSecret(hidden)")
+    }
+}
+
+/// A Fleet bot's answer to the server's login challenge. The Java side is `BotProof` in the Fleet
+/// server mod; both are tested against the same vector.
+pub fn fleet_bot_proof(
+    secret: &FleetSecret,
+    name: &str,
+    nonce: &[u8; 32],
+    session_digest: &[u8; 20],
+) -> Result<[u8; 32]> {
+    let name_len = u8::try_from(name.len()).context("bot name too long")?;
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&secret.0)
+        .expect("HMAC takes keys of any length");
+    mac.update(b"manhattan-bot-v1");
+    mac.update(&[name_len]);
+    mac.update(name.as_bytes());
+    mac.update(nonce);
+    mac.update(session_digest);
+    Ok(mac.finalize().into_bytes().into())
 }
 
 fn minecraft_signed_hex_digest(mut digest: [u8; 20]) -> String {
@@ -312,6 +356,20 @@ mod tests {
                 0x36, 0x41
             ]
         );
+    }
+
+    #[test]
+    fn fleet_bot_proof_matches_the_server_mod() {
+        let bytes = |from: u8| -> [u8; 32] { std::array::from_fn(|i| from + i as u8) };
+        let hash: [u8; 20] = std::array::from_fn(|i| 64 + i as u8);
+        let secret = FleetSecret(bytes(0));
+        let proof = fleet_bot_proof(&secret, "+bot001", &bytes(32), &hash).unwrap();
+        let hex: String = proof.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "ab28aace1ec0a72640b1259b875535c525528f44e449bdef4f92def043be07f7"
+        );
+        assert_eq!(format!("{secret:?}"), "FleetSecret(hidden)");
     }
 
     #[test]
