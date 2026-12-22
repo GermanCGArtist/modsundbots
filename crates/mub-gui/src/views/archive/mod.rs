@@ -17,10 +17,10 @@ use map_view::MapViewState;
 use mub_core::{
     AppPaths, ArchiveEngine, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
     ArchiveRepoStore, ArchiveSnapshot, ImportedRepoInfo, IngestProgress, MapIngestSummary,
-    QuickMap, RebuildScope, RepoSource, SohoBackupMode, SohoIndexReport, SohoVerifyReport,
-    ToolHealth, add_quick_map, check_repo, check_tool_health, index_soho_repo, install_rclone_tool,
-    install_restic_tool, list_snapshots, measure_local_repo_bytes, repair_soho_repo,
-    scan_dropped_paths, sync_repo_to_gdrive,
+    NOT_ARCHIVED_NOTE, QuickMap, RebuildScope, RepoSource, SohoBackupMode, SohoIndexReport,
+    SohoVerifyReport, ToolHealth, add_quick_map, check_repo, check_tool_health, index_soho_repo,
+    install_rclone_tool, install_restic_tool, list_snapshots, mark_archived_items,
+    measure_local_repo_bytes, repair_soho_repo, scan_dropped_paths, sync_repo_to_gdrive,
 };
 use tokio::sync::mpsc;
 
@@ -218,6 +218,8 @@ pub struct ArchiveViewState {
     pub restic_active: Option<(String, f32, String)>,
     pub unzip_active: BTreeMap<String, (f32, String)>,
     pub upload_pending_after_job: bool,
+    /// Items of the running job that failed.
+    job_failed_items: usize,
     pub console_drawer_open: bool,
     pub job_logs: VecDeque<String>,
     pause_flag: Option<Arc<AtomicBool>>,
@@ -338,6 +340,7 @@ impl ArchiveViewState {
             restic_active: None,
             unzip_active: BTreeMap::new(),
             upload_pending_after_job: false,
+            job_failed_items: 0,
             console_drawer_open: false,
             job_logs: VecDeque::with_capacity(500),
             pause_flag: None,
@@ -502,12 +505,8 @@ impl ArchiveViewState {
 
     fn refresh_existing_flags_in_queue(&mut self) {
         let existing = self.existing_day_tags();
-        for item in &mut self.queue {
-            let was_in_repo = item.already_in_repo;
-            item.already_in_repo = existing.contains(&item.label);
-            if !was_in_repo && item.already_in_repo {
-                item.selected = false;
-            }
+        if let Some(engine) = self.active_repo().map(|r| r.engine) {
+            mark_archived_items(&mut self.queue, engine, &existing);
         }
     }
 
@@ -540,6 +539,7 @@ impl ArchiveViewState {
         }
         self.scanning = true;
         let existing = self.existing_day_tags();
+        let engine = self.active_repo().map(|r| r.engine);
         let summary = if paths.len() == 1 {
             paths[0].display().to_string()
         } else {
@@ -548,9 +548,15 @@ impl ArchiveViewState {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rt.spawn(async move {
-            let items = tokio::task::spawn_blocking(move || scan_dropped_paths(&paths, &existing))
-                .await
-                .unwrap_or_default();
+            let items = tokio::task::spawn_blocking(move || {
+                let mut items = scan_dropped_paths(&paths, &existing);
+                if let Some(engine) = engine {
+                    mark_archived_items(&mut items, engine, &existing);
+                }
+                items
+            })
+            .await
+            .unwrap_or_default();
             let _ = tx.send(ArchiveBgEvent::ScanFinished {
                 items,
                 source_summary: summary,
@@ -943,6 +949,19 @@ impl ArchiveViewState {
                         "Scanned {source_summary}: {count} item(s) found ({new_count} selected new)."
                     );
                     self.push_log(self.queue_status_msg.clone());
+                    let left_out: Vec<String> = self
+                        .queue
+                        .iter()
+                        .flat_map(|i| i.notes.iter().map(move |n| (&i.label, n)))
+                        .filter(|(_, n)| n.starts_with(NOT_ARCHIVED_NOTE))
+                        .map(|(label, n)| format!("{label}: {n}"))
+                        .collect();
+                    if let Some(first) = left_out.first() {
+                        self.push_log(format!(
+                            "Warning: {} item(s) have folders that will not be archived, e.g. {first}",
+                            left_out.len()
+                        ));
+                    }
                 }
                 ArchiveBgEvent::CheckFinished(res) => {
                     self.job_running = false;
@@ -1425,6 +1444,19 @@ impl ArchiveViewState {
                         self.job_total_items = total;
                         self.push_log(format!("[{index}/{total}] {label} SKIPPED ({reason})"));
                     }
+                    ArchiveProgressEvent::ItemFailed {
+                        index,
+                        total,
+                        label,
+                        error,
+                    } => {
+                        // The queue goes on, so the job and a planned upload do as well.
+                        self.unzip_active.remove(&label);
+                        self.job_failed_items += 1;
+                        self.job_done_items = self.job_done_items.max(index);
+                        self.job_total_items = total;
+                        self.push_log(format!("[{index}/{total}] {label} FAILED: {error}"));
+                    }
                     ArchiveProgressEvent::SyncProgress { line } => {
                         self.job_label = format!("GDrive: {line}");
                         self.restic_active = Some(("RCLONE SYNC".to_string(), 0.5, line));
@@ -1451,7 +1483,7 @@ impl ArchiveViewState {
                         } else {
                             0.0
                         };
-                        let msg = if cancelled {
+                        let mut msg = if cancelled {
                             format!(
                                 "Archive stopped after {processed} item(s): {} -> {} ({saved:.1}% saved).",
                                 fmt_bytes(total_raw),
@@ -1464,6 +1496,11 @@ impl ArchiveViewState {
                                 fmt_bytes(total_packed_added)
                             )
                         };
+                        let failed = std::mem::take(&mut self.job_failed_items);
+                        if failed > 0 {
+                            msg.push_str(&format!(" {failed} item(s) FAILED, see the log."));
+                            actions.push(ArchiveAction::Toast(ToastTone::Danger, msg.clone()));
+                        }
                         self.push_log(msg.clone());
                         self.restic_active = None;
                         self.unzip_active.clear();
@@ -1489,7 +1526,9 @@ impl ArchiveViewState {
                         self.job_paused = false;
                         self.job_progress = 1.0;
 
-                        actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                        if failed == 0 {
+                            actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
+                        }
                     }
                     ArchiveProgressEvent::SyncCompleted { cancelled } => {
                         self.job_running = false;
@@ -1522,6 +1561,7 @@ impl ArchiveViewState {
                         actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
                     }
                     ArchiveProgressEvent::Error(err) => {
+                        self.job_failed_items = 0;
                         self.upload_pending_after_job = false;
                         self.job_running = false;
                         self.job_paused = false;
@@ -2334,5 +2374,55 @@ impl ArchiveViewState {
             ui.label(RichText::new(msg).monospace().size(11.0).color(col));
         }
         matches
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_item_does_not_end_the_job() {
+        let root = std::env::temp_dir().join(format!("mub_gui_item_{}", std::process::id()));
+        let paths = AppPaths::from_root(root.clone());
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let ctx = egui::Context::default();
+        let mut view = ArchiveViewState::new(&paths);
+        view.job_running = true;
+        view.upload_pending_after_job = true;
+
+        let send = |view: &ArchiveViewState, ev| {
+            let _ = view.tx.send(ArchiveBgEvent::Progress(ev));
+        };
+        send(
+            &view,
+            ArchiveProgressEvent::ItemFailed {
+                index: 1,
+                total: 2,
+                label: "Day_01".into(),
+                error: "locked".into(),
+            },
+        );
+        let mut actions = Vec::new();
+        view.drain_events(&rt, &ctx, &paths, &mut actions);
+        assert!(actions.is_empty());
+        assert!(view.job_running && view.upload_pending_after_job);
+
+        send(
+            &view,
+            ArchiveProgressEvent::Completed {
+                processed: 1,
+                total_raw: 0,
+                total_packed_added: 0,
+                cancelled: false,
+            },
+        );
+        view.drain_events(&rt, &ctx, &paths, &mut actions);
+        assert!(!view.job_running);
+        assert!(matches!(
+            &actions[..],
+            [ArchiveAction::Toast(ToastTone::Danger, msg)] if msg.contains("1 item(s) FAILED")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

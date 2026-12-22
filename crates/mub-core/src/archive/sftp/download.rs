@@ -16,6 +16,7 @@ use crate::error::{MubError, Result};
 use crate::fs_util::{sanitize_filename, sanitize_rel_path};
 
 use super::super::scanner::{fmt_bytes_short, inspect_zip_is_world, scan_dropped_paths};
+use super::super::soho::mark_archived_items;
 use super::super::staging::{remove_dir_all_with_retry_async, unwrap_single_dir};
 use super::super::{
     ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig, run_archive_queue,
@@ -1024,6 +1025,7 @@ fn build_single_snapshot_item(label: &str, snapshot_dir: &Path) -> ArchiveQueueI
             secondary_world_zips: Vec::new(),
             non_world_zips: Vec::new(),
             fallback_world_dir: None,
+            extra_world_dirs: Vec::new(),
             renders: pngs,
             other_files,
             total_source_bytes: total,
@@ -1044,6 +1046,7 @@ fn build_single_snapshot_item(label: &str, snapshot_dir: &Path) -> ArchiveQueueI
         secondary_world_zips: Vec::new(),
         non_world_zips: Vec::new(),
         fallback_world_dir: Some(world_root),
+        extra_world_dirs: Vec::new(),
         renders: pngs,
         other_files,
         total_source_bytes: total,
@@ -1238,6 +1241,7 @@ pub async fn download_and_archive_from_sftp(
                 }
                 Ok(downloaded_top_paths) => {
                     let mut items = scan_dropped_paths(&downloaded_top_paths, &existing_day_tags);
+                    mark_archived_items(&mut items, cfg.engine, &existing_day_tags);
                     for it in &mut items {
                         if let Some(label) = &dated_label {
                             it.label = label.clone();
@@ -1264,6 +1268,7 @@ pub async fn download_and_archive_from_sftp(
                         let mut sub_packed = 0u64;
                         let mut sub_cancelled = false;
                         let mut sub_err: Option<String> = None;
+                        let mut sub_failed: Option<String> = None;
                         let mut finished_labels: Vec<String> = Vec::new();
 
                         while let Some(ev) = sub_rx.recv().await {
@@ -1331,6 +1336,25 @@ pub async fn download_and_archive_from_sftp(
                                         reason,
                                     });
                                 }
+                                ArchiveProgressEvent::ItemFailed {
+                                    index,
+                                    total,
+                                    label,
+                                    error,
+                                } => {
+                                    sub_failed = Some(format!("{label}: {error}"));
+                                    let (mapped_idx, mapped_tot) = if total == 1 {
+                                        (outer_idx, total_remote)
+                                    } else {
+                                        (index, total)
+                                    };
+                                    let _ = outer_tx.send(ArchiveProgressEvent::ItemFailed {
+                                        index: mapped_idx,
+                                        total: mapped_tot,
+                                        label,
+                                        error,
+                                    });
+                                }
                                 ArchiveProgressEvent::Completed {
                                     processed,
                                     total_raw,
@@ -1350,6 +1374,17 @@ pub async fn download_and_archive_from_sftp(
                                     let _ = outer_tx.send(other);
                                 }
                             }
+                        }
+
+                        // Do not download the rest while backups fail. The queue is done
+                        // now, so this can end the job.
+                        if sub_err.is_none()
+                            && !sub_cancelled
+                            && let Some(failed) = sub_failed
+                        {
+                            let msg = format!("SFTP archive stopped after a failed item: {failed}");
+                            sub_err = Some(msg.clone());
+                            let _ = outer_tx.send(ArchiveProgressEvent::Error(msg));
                         }
 
                         (
@@ -1498,6 +1533,7 @@ pub async fn download_and_archive_from_sftp(
                 vec![build_single_snapshot_item(&label, &download_dest)]
             } else {
                 let mut scanned = scan_dropped_paths(&downloaded_top_paths, &existing_day_tags);
+                mark_archived_items(&mut scanned, cfg.engine, &existing_day_tags);
                 for it in &mut scanned {
                     if !it.already_in_repo && it.mode != ArchiveItemMode::EmptySkip {
                         it.selected = true;

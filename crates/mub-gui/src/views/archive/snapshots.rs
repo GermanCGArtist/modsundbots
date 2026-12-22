@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use eframe::egui::{self, RichText};
 use mub_core::{
@@ -440,7 +442,8 @@ impl ArchiveViewState {
                             };
                             if let Some(target) = target_opt {
                                 self.pause_flag = None;
-                                self.cancel_flag = None;
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                self.cancel_flag = Some(Arc::clone(&cancel));
                                 self.job_paused = false;
                                 self.job_running = true;
                                 self.job_done_items = 0;
@@ -482,6 +485,7 @@ impl ArchiveViewState {
                                             scope,
                                             target,
                                             default_staging: staging,
+                                            cancel,
                                         },
                                         ptx,
                                     )

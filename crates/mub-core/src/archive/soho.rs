@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -181,6 +182,104 @@ pub async fn repair_soho_repo(cfg: &ArchiveRepoConfig) -> Result<SohoVerifyRepor
         .map_err(|e| MubError::Soho(format!("Soho repair failed: {e}")))
 }
 
+/// What one snapshot of a queue item is made from. Soho reads it in place, without staging.
+enum SnapshotInput {
+    /// A world folder or `.zip`.
+    World(PathBuf),
+    /// Files and folders with their names in the snapshot.
+    Files(Vec<(String, PathBuf)>),
+}
+
+impl SnapshotInput {
+    fn describe(&self) -> String {
+        match self {
+            Self::World(path) => path.display().to_string(),
+            Self::Files(files) => format!("{} file(s) or folder(s)", files.len()),
+        }
+    }
+}
+
+fn named(prefix: &str, path: &Path) -> Option<(String, PathBuf)> {
+    let name = path.file_name()?.to_str()?;
+    Some((format!("{prefix}{name}"), path.to_path_buf()))
+}
+
+/// The snapshots that make up `item`, the world first. The ids are the same on every run, so
+/// that a repeated run adds only what is missing.
+fn snapshot_inputs(item: &ArchiveQueueItem) -> Vec<(String, SnapshotInput)> {
+    let base = sanitize_filename(&item.label);
+    let mut inputs = Vec::new();
+    if let Some(zip) = &item.primary_zip {
+        inputs.push((base.clone(), SnapshotInput::World(zip.clone())));
+        for zip in &item.secondary_world_zips {
+            let stem = zip
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "extra".into());
+            // Different names can look the same once sanitized.
+            let wanted = format!("{base}__{stem}");
+            let mut id = wanted.clone();
+            let mut n = 2;
+            while inputs.iter().any(|(other, _)| *other == id) {
+                id = format!("{wanted}_{n}");
+                n += 1;
+            }
+            inputs.push((id, SnapshotInput::World(zip.clone())));
+        }
+    } else if let Some(dir) = &item.fallback_world_dir {
+        let input = if item.extra_world_dirs.is_empty() {
+            SnapshotInput::World(dir.clone())
+        } else {
+            let dirs = std::iter::once(dir).chain(&item.extra_world_dirs);
+            SnapshotInput::Files(dirs.filter_map(|d| named("", d)).collect())
+        };
+        inputs.push((base.clone(), input));
+    }
+
+    // Same layout as a staged restic snapshot.
+    let in_world = |f: &Path| {
+        item.primary_zip.is_none()
+            && item
+                .fallback_world_dir
+                .as_ref()
+                .is_some_and(|w| f.starts_with(w))
+    };
+    let renders = item.renders.iter().map(|f| ("renders/", f));
+    let extras = item.non_world_zips.iter().chain(&item.other_files);
+    let files: Vec<_> = renders
+        .chain(extras.map(|f| ("extras/", f)))
+        .filter(|(_, f)| !in_world(f))
+        .filter_map(|(prefix, f)| named(prefix, f))
+        .collect();
+    if !files.is_empty() {
+        let id = format!("{base}{}", soho::EXTRAS_SUFFIX);
+        inputs.push((id, SnapshotInput::Files(files)));
+    }
+    inputs
+}
+
+/// Set `already_in_repo` from the snapshots in the repository, and deselect items that just
+/// turned out to be archived. A Soho item is archived once all of its snapshots exist.
+pub fn mark_archived_items(
+    items: &mut [ArchiveQueueItem],
+    engine: ArchiveEngine,
+    existing: &HashSet<String>,
+) {
+    for item in items {
+        let archived = if engine == ArchiveEngine::Soho {
+            let inputs = snapshot_inputs(item);
+            !inputs.is_empty() && inputs.iter().all(|(id, _)| existing.contains(id))
+        } else {
+            existing.contains(&item.label)
+        };
+        if archived != item.already_in_repo {
+            item.selected = !archived && item.mode != ArchiveItemMode::EmptySkip;
+            item.already_in_repo = archived;
+        }
+    }
+}
+
 pub(crate) async fn run_soho_archive_queue(
     cfg: ArchiveRepoConfig,
     map_store: Option<PathBuf>,
@@ -225,6 +324,7 @@ pub(crate) async fn run_soho_archive_queue(
     let mut total_raw = 0u64;
     let mut total_packed_added = 0u64;
     let mut was_cancelled = false;
+    let mut damage_reported = false;
 
     for (idx_zero, item) in selected.into_iter().enumerate() {
         let index = idx_zero + 1;
@@ -256,28 +356,13 @@ pub(crate) async fn run_soho_archive_queue(
             continue;
         }
 
-        // Collect (snapshot_id, input_path) pairs for this item.
-        // Soho reads .zip files and world folders directly without staging!
-        let mut inputs: Vec<(String, PathBuf)> = Vec::new();
-        let base_id = sanitize_filename(&item.label);
-        if let Some(p) = &item.primary_zip {
-            inputs.push((base_id.clone(), p.clone()));
-            for sec in &item.secondary_world_zips {
-                let stem = sec
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(sanitize_filename)
-                    .unwrap_or_else(|| "extra".into());
-                inputs.push((format!("{base_id}__{stem}"), sec.clone()));
-            }
-        } else if let Some(dir) = &item.fallback_world_dir {
-            inputs.push((base_id.clone(), dir.clone()));
-        } else {
+        let inputs = snapshot_inputs(&item);
+        if inputs.is_empty() {
             let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
                 index,
                 total,
                 label: item.label,
-                reason: "no world folder or .zip found for Soho".into(),
+                reason: "nothing to archive".into(),
             });
             continue;
         }
@@ -296,45 +381,51 @@ pub(crate) async fn run_soho_archive_queue(
         let mut item_raw = 0u64;
         let mut item_packed = 0u64;
         let mut item_secs = 0.0f64;
-        let mut last_snap_id = String::new();
-        let mut item_failed = false;
+        // The first one stored, which is the world unless that existed before.
+        let mut stored_id = None;
+        let mut existing_ids = Vec::new();
+        let mut errors = Vec::new();
         let mut primary_snapshot = None;
 
+        // Each input is tried, whatever becomes of the others.
         let sub_total = inputs.len().max(1);
-        for (sub_idx, (snap_id, src_path)) in inputs.into_iter().enumerate() {
+        for (sub_idx, (snap_id, input)) in inputs.into_iter().enumerate() {
             let repo_clone = local_repo.clone();
             let cancel_clone = Arc::clone(&cancel);
             let ptx = progress_tx.clone();
             let label_clone = item.label.clone();
             let mode = cfg.soho_mode;
             let snap_id_clone = snap_id.clone();
+            let source = input.describe();
 
             let res = tokio::task::spawn_blocking(move || {
                 let mut last_pct = -1.0f32;
-                soho::backup_snapshot(
-                    &repo_clone,
-                    &src_path,
-                    snap_id_clone,
-                    mode,
-                    Some(&cancel_clone),
-                    &mut |done, count| {
-                        let sub_frac = if count == 0 {
-                            1.0
-                        } else {
-                            done as f32 / count as f32
-                        };
-                        let pct = ((sub_idx as f32 + sub_frac) / sub_total as f32).clamp(0.0, 1.0);
-                        if (pct - last_pct).abs() >= 0.02 || done == count {
-                            last_pct = pct;
-                            let _ = ptx.send(ArchiveProgressEvent::ItemProgress {
-                                label: label_clone.clone(),
-                                phase: "SOHO".to_string(),
-                                percent: pct,
-                                detail: format!("{done}/{count} files"),
-                            });
-                        }
-                    },
-                )
+                let mut on_progress = |done: usize, count: usize| {
+                    let sub_frac = if count == 0 {
+                        1.0
+                    } else {
+                        done as f32 / count as f32
+                    };
+                    let pct = ((sub_idx as f32 + sub_frac) / sub_total as f32).clamp(0.0, 1.0);
+                    if (pct - last_pct).abs() >= 0.02 || done == count {
+                        last_pct = pct;
+                        let _ = ptx.send(ArchiveProgressEvent::ItemProgress {
+                            label: label_clone.clone(),
+                            phase: "SOHO".to_string(),
+                            percent: pct,
+                            detail: format!("{done}/{count} files"),
+                        });
+                    }
+                };
+                let (id, cancel) = (snap_id_clone, Some(&*cancel_clone));
+                match &input {
+                    SnapshotInput::World(path) => {
+                        soho::backup_snapshot(&repo_clone, path, id, mode, cancel, &mut on_progress)
+                    }
+                    SnapshotInput::Files(files) => {
+                        soho::backup_files(&repo_clone, files, id, mode, cancel, &mut on_progress)
+                    }
+                }
             })
             .await;
 
@@ -344,8 +435,16 @@ pub(crate) async fn run_soho_archive_queue(
                     item_packed =
                         item_packed.saturating_add(report.new_bytes + report.parity_bytes);
                     item_secs += report.seconds;
-                    last_snap_id = report.id.clone();
-                    if sub_idx == 0 {
+                    stored_id.get_or_insert_with(|| report.id.clone());
+                    if report.damaged_generations > 0 && !damage_reported {
+                        damage_reported = true;
+                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                            "Warning: {} older snapshot(s) in this repository are damaged. \
+                             New backups do not rely on them. Run REPAIR for details.",
+                            report.damaged_generations
+                        )));
+                    }
+                    if sub_idx == 0 && !soho::is_extras(&report.id) {
                         primary_snapshot = Some(report.id.clone());
                     }
                     let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
@@ -364,54 +463,53 @@ pub(crate) async fn run_soho_archive_queue(
                     let msg = format!("{e:#}");
                     if msg.contains("cancelled") {
                         was_cancelled = true;
+                        break;
                     } else if msg.contains("duplicate snapshot") {
-                        let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
-                            index,
-                            total,
-                            label: item.label.clone(),
-                            reason: format!("snapshot '{snap_id}' already exists"),
-                        });
-                    } else {
-                        let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                            "Soho backup failed for {}: {msg}",
-                            item.label
+                        let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                            "[soho] '{snap_id}' already exists, so {source} was not stored"
                         )));
+                        existing_ids.push(snap_id);
+                    } else {
+                        errors.push(format!("{snap_id}: {msg}"));
                     }
-                    item_failed = true;
-                    break;
                 }
-                Err(e) => {
-                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                        "Soho worker panicked for {}: {e}",
-                        item.label
-                    )));
-                    item_failed = true;
-                    break;
-                }
+                Err(e) => errors.push(format!("{snap_id}: worker panicked: {e}")),
             }
         }
 
+        total_raw = total_raw.saturating_add(item_raw);
+        total_packed_added = total_packed_added.saturating_add(item_packed);
         if was_cancelled {
             break;
         }
-        if item_failed {
-            continue;
+
+        if !errors.is_empty() {
+            let _ = progress_tx.send(ArchiveProgressEvent::ItemFailed {
+                index,
+                total,
+                label: item.label,
+                error: errors.join("; "),
+            });
+        } else if let Some(snapshot_id) = stored_id {
+            processed += 1;
+            let _ = progress_tx.send(ArchiveProgressEvent::ItemFinished {
+                index,
+                total,
+                label: item.label,
+                mode: item.mode,
+                snapshot_id,
+                raw_bytes: item_raw,
+                packed_added: item_packed,
+                elapsed_secs: item_secs,
+            });
+        } else {
+            let _ = progress_tx.send(ArchiveProgressEvent::ItemSkipped {
+                index,
+                total,
+                label: item.label,
+                reason: format!("already in the repository: {}", existing_ids.join(", ")),
+            });
         }
-
-        processed += 1;
-        total_raw = total_raw.saturating_add(item_raw);
-        total_packed_added = total_packed_added.saturating_add(item_packed);
-
-        let _ = progress_tx.send(ArchiveProgressEvent::ItemFinished {
-            index,
-            total,
-            label: item.label,
-            mode: item.mode,
-            snapshot_id: last_snap_id,
-            raw_bytes: item_raw,
-            packed_added: item_packed,
-            elapsed_secs: item_secs,
-        });
 
         // Right after the backup, so a long queue can be watched on the map. The repository
         // lock is free here.
@@ -469,6 +567,7 @@ pub(crate) async fn rebuild_soho_snapshots(
     source: RepoSource,
     snapshots: Vec<ArchiveSnapshot>,
     target: RebuildTarget,
+    cancel: Arc<AtomicBool>,
     progress_tx: mpsc::UnboundedSender<ArchiveProgressEvent>,
 ) {
     if source == RepoSource::GoogleDrive {
@@ -488,6 +587,17 @@ pub(crate) async fn rebuild_soho_snapshots(
     let mut output_paths: Vec<PathBuf> = Vec::new();
 
     for (idx_zero, snap) in snapshots.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log("Restore stopped.".into()));
+            break;
+        }
+        if soho::is_extras(&snap.id) && matches!(target, RebuildTarget::IntoInstanceSaves { .. }) {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "Skipped {}: it holds renders and loose files, not a world.",
+                snap.id
+            )));
+            continue;
+        }
         let index = idx_zero + 1;
         let label = sanitize_filename(snap.display_label());
         let _ = progress_tx.send(ArchiveProgressEvent::Stage {
@@ -548,6 +658,7 @@ pub(crate) async fn rebuild_soho_snapshots(
         let dst_clone = dst.clone();
         let ptx = progress_tx.clone();
         let label_clone = label.clone();
+        let cancel_clone = Arc::clone(&cancel);
 
         let res = tokio::task::spawn_blocking(move || {
             let mut last_pct = -1.0f32;
@@ -556,7 +667,7 @@ pub(crate) async fn rebuild_soho_snapshots(
                 &snap_id,
                 &dst_clone,
                 zip_out,
-                None,
+                Some(&cancel_clone),
                 &mut |done, count| {
                     let pct = if count == 0 {
                         1.0
@@ -598,9 +709,13 @@ pub(crate) async fn rebuild_soho_snapshots(
                 )));
                 output_paths.push(dst);
             }
+            Ok(Err(_)) if cancel.load(Ordering::Relaxed) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Log("Restore stopped.".into()));
+                break;
+            }
             Ok(Err(e)) => {
                 let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                    "Soho restore failed for {}: {e}",
+                    "Soho restore failed for {}: {e:#}",
                     snap.id
                 )));
                 return;

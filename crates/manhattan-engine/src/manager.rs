@@ -1,6 +1,7 @@
 //! Thread-safe manager tracking live Manhattan Rust bot workers for GUI and CLI.
 
-use crate::worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode, run_bot_for};
+use crate::reconnect::{IdentityRefresh, run_with_reconnect};
+use crate::worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode};
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,8 @@ pub enum BotRunState {
     Connected,
     Working,
     Idle,
+    /// The connection dropped; the bot joins again by itself.
+    Reconnecting,
     Stopped,
     Error,
 }
@@ -24,7 +27,12 @@ impl BotRunState {
     pub fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Starting | Self::Authenticating | Self::Connected | Self::Working | Self::Idle
+            Self::Starting
+                | Self::Authenticating
+                | Self::Connected
+                | Self::Working
+                | Self::Idle
+                | Self::Reconnecting
         )
     }
 
@@ -35,6 +43,7 @@ impl BotRunState {
             Self::Connected => "READY",
             Self::Working => "WORKING",
             Self::Idle => "IDLE",
+            Self::Reconnecting => "RECONNECTING",
             Self::Stopped => "STOPPED",
             Self::Error => "ERROR",
         }
@@ -100,6 +109,18 @@ impl ManhattanManager {
         cfg: BotRunConfig,
         rt: &tokio::runtime::Handle,
     ) -> Result<()> {
+        self.start_bot_with_refresh(account_id, cfg, None, rt)
+    }
+
+    /// Like [`Self::start_bot`]; `refresh` supplies a valid login before each reconnect, because
+    /// Minecraft tokens expire while a bot runs.
+    pub fn start_bot_with_refresh(
+        &self,
+        account_id: impl Into<String>,
+        cfg: BotRunConfig,
+        refresh: Option<IdentityRefresh>,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<()> {
         let account_id = account_id.into();
         let username = cfg.identity.username().to_owned();
         let is_online_auth = matches!(cfg.identity, BotIdentity::Online { .. });
@@ -150,6 +171,8 @@ impl ManhattanManager {
         let id_for_events = account_id.clone();
 
         rt.spawn(async move {
+            // Each connection counts its sections from zero.
+            let mut completed_before = 0;
             while let Some(ev) = ev_rx.recv().await {
                 let mut guard = state_map.lock().unwrap();
                 let Some(entry) = guard.get_mut(&id_for_events) else {
@@ -194,6 +217,7 @@ impl ManhattanManager {
                         chunk_key,
                         completed,
                     } => {
+                        let completed = completed_before + completed;
                         entry.snapshot.completed_chunks = completed;
                         entry.snapshot.active_chunk = None;
                         entry.push_log(format!("Completed {chunk_key} (total {completed})"));
@@ -205,6 +229,21 @@ impl ManhattanManager {
                     }
                     BotEvent::Log(msg) => {
                         entry.push_log(msg);
+                    }
+                    BotEvent::Reconnecting {
+                        reason,
+                        attempt,
+                        delay_secs,
+                    } => {
+                        completed_before = entry.snapshot.completed_chunks;
+                        entry.snapshot.active_chunk = None;
+                        // stop_bot() may have won the race; its Stopped state stays.
+                        if entry.cancel_tx.is_some() {
+                            entry.snapshot.state = BotRunState::Reconnecting;
+                        }
+                        entry.push_log(format!(
+                            "Connection lost ({reason}); reconnecting in {delay_secs}s (attempt {attempt})"
+                        ));
                     }
                     BotEvent::Disconnected(reason) => {
                         entry.snapshot.active_chunk = None;
@@ -222,7 +261,7 @@ impl ManhattanManager {
         let id_for_task = account_id;
         let ev_tx_err = ev_tx.clone();
         rt.spawn(async move {
-            let res = run_bot_for(&id_for_task, cfg, cancel_rx, ev_tx).await;
+            let res = run_with_reconnect(&id_for_task, cfg, refresh, cancel_rx, ev_tx).await;
             let mut guard = state_map.lock().unwrap();
             if let Some(entry) = guard.get_mut(&id_for_task) {
                 entry.cancel_tx = None;

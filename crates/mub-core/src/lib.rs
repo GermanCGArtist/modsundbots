@@ -30,22 +30,22 @@ pub use archive::{
     ArchiveEngine, ArchiveItemMode, ArchiveProgressEvent, ArchiveQueueItem, ArchiveRepoConfig,
     ArchiveRepoStore, ArchiveSnapshot, DayReport, DimBounds, HostKeyPolicy, ImportedRepoInfo,
     ImportedResticInfo, IngestProgress, KnownHostEntry, MapCell, MapIngestSummary, MapRenderer,
-    MapStoreStatus, MapTileOutcome, MapView, MapWebServer, ProbeHit, QuickMap, RebuildRequest,
-    RebuildScope, RebuildTarget, RepoSource, SftpArchiveMode, SftpAuthKind, SftpClient,
-    SftpCredentials, SftpEntry, SftpKnownHostsStore, SftpProgressEvent, SftpServerConfig,
-    SftpServerStore, SohoBackupMode, SohoBackupReport, SohoIndexReport, SohoRepoStats,
-    SohoVerifyReport, StoreDay, ToolHealth, add_quick_map, available_disk_bytes,
+    MapStoreStatus, MapTileOutcome, MapView, MapWebServer, NOT_ARCHIVED_NOTE, ProbeHit, QuickMap,
+    RebuildRequest, RebuildScope, RebuildTarget, RepoSource, SftpArchiveMode, SftpAuthKind,
+    SftpClient, SftpCredentials, SftpEntry, SftpKnownHostsStore, SftpProgressEvent,
+    SftpServerConfig, SftpServerStore, SohoBackupMode, SohoBackupReport, SohoIndexReport,
+    SohoRepoStats, SohoVerifyReport, StoreDay, ToolHealth, add_quick_map, available_disk_bytes,
     backup_soho_snapshot, check_repo, check_tool_health, clear_map_tile_cache, compare_day_labels,
     connect_google_drive, detect_archive_mode, download_and_archive_from_sftp,
     download_remote_entries, import_existing_restic_repo, import_existing_soho_repo,
     index_soho_repo, index_soho_repo_path, ingest_soho_to_map, ingest_soho_to_map_with_progress,
     init_local_repo, init_local_soho_repo, inspect_map_store, install_rclone_tool,
     install_restic_tool, join_remote_path, list_quick_maps, list_snapshots, list_soho_stats,
-    measure_local_repo_bytes, normalize_sftp_host_and_port, open_map_renderer, parent_remote_path,
-    parse_day_spec, rebuild_snapshots, remove_quick_map, repair_soho_repo, repair_soho_repo_path,
-    resolve_client_jar, resolve_tool_binary, restore_soho_snapshot, run_archive_queue,
-    scan_dropped_paths, serve_map_web_blocking, start_map_web_server, suggest_next_snapshot_label,
-    sweep_map_thumbs, sync_repo_to_gdrive, verify_soho_repo,
+    mark_archived_items, measure_local_repo_bytes, normalize_sftp_host_and_port, open_map_renderer,
+    parent_remote_path, parse_day_spec, rebuild_snapshots, remove_quick_map, repair_soho_repo,
+    repair_soho_repo_path, resolve_client_jar, resolve_tool_binary, restore_soho_snapshot,
+    run_archive_queue, scan_dropped_paths, serve_map_web_blocking, start_map_web_server,
+    suggest_next_snapshot_label, sweep_map_thumbs, sync_repo_to_gdrive, verify_soho_repo,
 };
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
@@ -78,7 +78,7 @@ pub use launcher::{
     prepare_profile_version,
 };
 pub use manhattan::{
-    ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity,
+    ManhattanBotLaunch, ManhattanSettings, account_to_bot_identity, manhattan_identity_refresh,
     start_manhattan_bot_with_account,
 };
 pub use manhattan_engine;

@@ -6,7 +6,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{H, Loc, Store, generations, mapped::compile_map, mapped::mapped_open, meta, space};
+use crate::{
+    H, Loc, Store, generations, mapped::compile_map, mapped::mapped_open, meta, pack_sizes, space,
+};
 
 // Disposable per-generation lookup tables. Only a verified manifest supplies file
 // paths and hashes. The cache key is the hash of the immutable source manifest.
@@ -20,7 +22,8 @@ pub(crate) fn build_index(root: &Path) -> Result<()> {
         if read_lookup(&dir).is_ok() {
             continue;
         }
-        let (s, _) = meta(&dir)?;
+        // The map lists a damaged generation without objects.
+        let Ok((s, _)) = meta(&dir) else { continue };
         let mut bytes = bincode::serialize(&(s.id, s.new))?;
         let dir_name = dir
             .file_name()
@@ -57,6 +60,11 @@ pub(crate) fn read_lookup(dir: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Snapshot id and objects of a generation from its lookup file, if that is intact.
+pub(crate) fn lookup_entries(dir: &Path) -> Option<(String, Vec<(H, Loc)>)> {
+    bincode::deserialize(&read_lookup(dir).ok()?).ok()
+}
+
 pub(crate) fn open_restore(root: &Path, id: &str) -> Result<Store> {
     if let Ok(st) = mapped_open(root, id) {
         return Ok(st);
@@ -71,13 +79,18 @@ pub(crate) fn open_restore(root: &Path, id: &str) -> Result<Store> {
     }
     st.index.try_reserve(objects.min(20_000_000) as usize)?;
     for dir in dirs {
-        let cached = read_lookup(&dir)
-            .ok()
-            .and_then(|b| bincode::deserialize::<(String, Vec<(H, Loc)>)>(&b).ok());
-        let new = match cached {
+        let new = match lookup_entries(&dir) {
             Some((name, entries)) if name != id => entries,
-            _ => {
-                let (mut snap, _) = meta(&dir)?;
+            cached => {
+                let mut snap = match meta(&dir) {
+                    Ok((snap, _)) => snap,
+                    // The wanted snapshot itself is lost.
+                    Err(e) if cached.is_some() => return Err(e),
+                    Err(_) => {
+                        st.damaged += 1;
+                        continue;
+                    }
+                };
                 let entries = std::mem::take(&mut snap.new);
                 if snap.id == id {
                     st.snaps.push(snap);
@@ -86,7 +99,14 @@ pub(crate) fn open_restore(root: &Path, id: &str) -> Result<Store> {
             }
         };
         let p = st.paths.len();
-        st.index.extend(new.into_iter().map(|(h, l)| (h, (p, l))));
+        // Another generation may hold an intact copy of what a damaged pack lost.
+        let sizes = pack_sizes(&dir);
+        let present = |l: &Loc| {
+            let size = sizes.get(usize::from(l.shard)).copied().flatten();
+            size.is_some_and(|n| l.off.saturating_add(u64::from(l.len)) <= n)
+        };
+        let new = new.into_iter().filter(|(_, l)| present(l));
+        st.index.extend(new.map(|(h, l)| (h, (p, l))));
         st.paths.push(dir);
     }
     Ok(st)

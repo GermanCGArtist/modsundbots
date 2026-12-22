@@ -510,7 +510,9 @@ fn pending_days<'a>(
     let mapped = used_days.len();
     let mut candidates: Vec<&str> = repo
         .ids()
-        .filter(|id| !existing_snapshots.contains(*id))
+        .filter(|id| !existing_snapshots.contains(*id) && !soho::is_extras(id))
+        // One damaged snapshot must not keep the others off the map.
+        .filter(|id| repo.is_readable(id))
         .collect();
     candidates.sort_by(|a, b| {
         let da = day_of(a);

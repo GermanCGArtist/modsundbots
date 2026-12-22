@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     H, Loc, Store, hash,
-    index::{lookup_file, read_lookup},
+    index::{lookup_entries, lookup_file},
     is_generation_dir, meta, space,
 };
 
@@ -47,7 +47,7 @@ pub(crate) fn compile_map(root: &Path) -> Result<()> {
     let dirs = generations(root)?;
     let mut count = 0usize;
     for dir in &dirs {
-        count += lookup_file(dir).metadata()?.len() as usize / 49;
+        count += lookup_file(dir).metadata().map_or(0, |m| m.len()) as usize / 49;
     }
     ensure!(
         count < u32::MAX as usize && dirs.len() < u32::MAX as usize,
@@ -59,7 +59,8 @@ pub(crate) fn compile_map(root: &Path) -> Result<()> {
     let mut rows = Vec::with_capacity(count * ROW);
     let mut names = vec![];
     for (p, dir) in dirs.iter().enumerate() {
-        let (id, entries): (String, Vec<(H, Loc)>) = bincode::deserialize(&read_lookup(dir)?)?;
+        // A damaged generation may have no lookup file. Its id stays empty then.
+        let (id, entries) = lookup_entries(dir).unwrap_or_default();
         let dir_name = dir
             .file_name()
             .with_context(|| format!("missing generation directory name: {}", dir.display()))?
@@ -112,7 +113,7 @@ pub(crate) fn map_load(root: &Path) -> Result<(Store, Vec<(String, String)>)> {
             && names
                 .iter()
                 .zip(&paths)
-                .all(|((name, _), p)| p.ends_with(name)),
+                .all(|((name, id), p)| p.ends_with(name) && (!id.is_empty() || meta(p).is_err())),
         "stale index"
     );
     let offset = cursor.position() as usize;
@@ -147,8 +148,15 @@ pub(crate) fn mapped_open(root: &Path, id: &str) -> Result<Store> {
 
 impl Store {
     pub(crate) fn locate(&self, h: &H) -> Result<(usize, Loc)> {
+        self.locate_copy(h, 0)
+    }
+
+    /// Copy number `skip` of an object. There is more than one if a backup stored it again
+    /// because the first was damaged.
+    pub(crate) fn locate_copy(&self, h: &H, mut skip: usize) -> Result<(usize, Loc)> {
         let Some(m) = &self.mapped else {
-            return self.index.get(h).copied().context("missing object");
+            let found = self.index.get(h).filter(|_| skip == 0);
+            return found.copied().context("missing object");
         };
         let b = &m.bytes[m.offset..m.bytes.len() - 32];
         let mut j = bucket(h, m.slots)?;
@@ -159,7 +167,9 @@ impl Store {
             }
             let i = m.slots * 4 + (row - 1) * ROW;
             let r = b.get(i..i + ROW).context("bad index row")?;
-            if &r[..32] == h {
+            if &r[..32] == h && skip != 0 {
+                skip -= 1;
+            } else if &r[..32] == h {
                 let p = le32(&r[32..])?;
                 ensure!(p < self.paths.len(), "invalid generation");
                 return Ok((

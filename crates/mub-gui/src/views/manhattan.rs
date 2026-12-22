@@ -11,7 +11,7 @@ use mub_core::{
     Account, AccountRole, AppPaths, ManhattanCommitRef, ManhattanInstalledBuild, ManhattanSettings,
     MsaAuthClient, account_to_bot_identity, build_manhattan_from_github, delete_manhattan_build,
     detect_local_cargo, list_installed_manhattan_builds, list_manhattan_branches,
-    list_manhattan_commits, resolve_manhattan_build,
+    list_manhattan_commits, manhattan_identity_refresh, resolve_manhattan_build,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -837,9 +837,9 @@ impl MubApp {
                                     let st_col = match s.state {
                                         BotRunState::Working => palette.mr,
                                         BotRunState::Idle | BotRunState::Connected => palette.focus,
-                                        BotRunState::Starting | BotRunState::Authenticating => {
-                                            palette.warn
-                                        }
+                                        BotRunState::Starting
+                                        | BotRunState::Authenticating
+                                        | BotRunState::Reconnecting => palette.warn,
                                         BotRunState::Stopped => palette.ink_muted,
                                         BotRunState::Error => palette.danger,
                                     };
@@ -1214,6 +1214,7 @@ impl MubApp {
         let tags = self.manhattan_view.settings.parsed_tags();
         let mgr = self.manhattan_mgr.clone();
         let msa_client_id = self.settings.msa_client_id.clone();
+        let accounts_path = self.paths.accounts_file();
         let tx = self.tx.clone();
         let ctx_ref = ctx.clone();
 
@@ -1262,7 +1263,18 @@ impl MubApp {
                     mode,
                     tags: tags.clone(),
                 };
-                if let Err(e) = mgr.start_bot(&fresh_acc.id, cfg, &rt_handle) {
+                let tx_refresh = tx.clone();
+                let refresh = manhattan_identity_refresh(
+                    fresh_acc.clone(),
+                    msa_client_id.clone(),
+                    accounts_path.clone(),
+                    move |acc| {
+                        let _ = tx_refresh.send(BgEvent::AccountRefreshed(acc));
+                    },
+                );
+                if let Err(e) =
+                    mgr.start_bot_with_refresh(&fresh_acc.id, cfg, Some(refresh), &rt_handle)
+                {
                     let _ = tx.send(BgEvent::Toast(ToastTone::Danger, e.to_string()));
                 }
                 ctx_ref.request_repaint();

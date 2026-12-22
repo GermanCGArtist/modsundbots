@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufWriter, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -193,6 +193,8 @@ fn prepare(
 ) -> Result<Work> {
     let mut raw = None;
     let mut crc = 0;
+    // The earlier snapshot may refer to objects that have since been lost.
+    let old = old.filter(|o| o.parts.iter().all(&contains));
     let reused = |o: &Entry| Work {
         entry: o.clone(),
         objects: vec![],
@@ -302,7 +304,7 @@ pub(crate) fn backup(
     mode: &str,
     st: &mut Store,
 ) -> Result<()> {
-    backup_with_hooks(root, src, id, mode, st, None, &mut |_, _| {})?;
+    backup_with_hooks(root, Input::Path(src), id, mode, st, None, &mut |_, _| {})?;
     Ok(())
 }
 
@@ -342,9 +344,44 @@ fn start_pending(dir: &Path) -> Result<PendingBackup<'_>> {
     Ok(PendingBackup(dir))
 }
 
+pub(crate) enum Input<'a> {
+    /// A world folder or `.zip`.
+    Path(&'a Path),
+    /// Files and folders, with their names in the snapshot.
+    Named(&'a [(String, PathBuf)]),
+}
+
+/// Add `src` and, for a folder, everything in it. `name` is empty for the snapshot's root.
+fn collect(root: &Path, name: &str, src: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    if !src.is_dir() {
+        files.push((name.to_owned(), src.to_owned()));
+        return Ok(());
+    }
+    ensure!(
+        !root.canonicalize()?.starts_with(src.canonicalize()?),
+        "repo inside input"
+    );
+    let mut prefix = name.to_owned();
+    if !name.is_empty() {
+        prefix.push('/');
+        files.push((prefix.clone(), src.to_owned()));
+    }
+    for p in walkdir::WalkDir::new(src).min_depth(1) {
+        let p = p?;
+        ensure!(!p.file_type().is_symlink(), "symlink");
+        let rel = p.path().strip_prefix(src)?.to_str();
+        let mut n = prefix.clone() + &rel.context("non UTF-8")?.replace('\\', "/");
+        if p.file_type().is_dir() {
+            n.push('/')
+        }
+        files.push((n, p.into_path()))
+    }
+    Ok(())
+}
+
 pub(crate) fn backup_with_hooks(
     root: &Path,
-    src: &Path,
+    input: Input<'_>,
     id: String,
     mode: &str,
     st: &mut Store,
@@ -358,27 +395,14 @@ pub(crate) fn backup_with_hooks(
     ensure!(!id.contains('/'), "bad snapshot id");
     let mut files = vec![];
     let mut archive = None;
-    if src.is_dir() {
-        ensure!(
-            !root.canonicalize()?.starts_with(src.canonicalize()?),
-            "repo inside input"
-        );
-        for p in walkdir::WalkDir::new(src).min_depth(1) {
-            let p = p?;
-            ensure!(!p.file_type().is_symlink(), "symlink");
-            let mut n = p
-                .path()
-                .strip_prefix(src)?
-                .to_str()
-                .context("non UTF-8")?
-                .replace('\\', "/");
-            if p.file_type().is_dir() {
-                n.push('/')
+    match input {
+        Input::Path(src) if src.is_dir() => collect(root, "", src, &mut files)?,
+        Input::Path(src) => archive = Some(ZipArchive::new(File::open(src)?)?),
+        Input::Named(sources) => {
+            for (name, src) in sources {
+                collect(root, name, src, &mut files)?;
             }
-            files.push(n)
         }
-    } else {
-        archive = Some(ZipArchive::new(File::open(src)?)?)
     }
     let count = archive.as_ref().map_or(files.len(), |a| a.len());
     let dir = root.join("pending");
@@ -473,11 +497,10 @@ pub(crate) fn backup_with_hooks(
                     )
                 }
             } else {
-                let n = files.get(i).context("missing input")?.clone();
+                let (n, path) = files.get(i).context("missing input")?.clone();
                 let b = if n.ends_with('/') {
                     vec![]
                 } else {
-                    let path = src.join(&n);
                     let size = path.metadata()?.len();
                     if size >= STREAM_THRESHOLD {
                         if !batch.is_empty() {
@@ -583,7 +606,10 @@ pub(crate) fn backup_with_hooks(
     let total_repo_bytes = usage(root)?;
     let report = BackupReport {
         id: s.id.clone(),
-        input_bytes: src.metadata()?.len(),
+        input_bytes: match input {
+            Input::Path(src) => src.metadata()?.len(),
+            Input::Named(_) => world_bytes,
+        },
         world_bytes,
         new_bytes,
         parity_bytes: lens[8],
@@ -593,6 +619,7 @@ pub(crate) fn backup_with_hooks(
         objects: s.new.len(),
         reused_files: reused,
         scanned_chunks: chunks,
+        damaged_generations: st.damaged,
     };
     for (hash, loc) in s.new.drain(..) {
         st.index.insert(hash, (st.paths.len(), loc));
