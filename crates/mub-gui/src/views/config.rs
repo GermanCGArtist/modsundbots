@@ -1,6 +1,6 @@
 use eframe::egui::{self, RichText};
 use mub_core::{
-    APP_VERSION, CurseForgeClient, detect_java_installations, open_in_file_manager,
+    CurseForgeClient, app_version, detect_java_installations, open_in_file_manager,
     spawn_updated_relaunch_at,
 };
 
@@ -623,7 +623,12 @@ impl MubApp {
             ui.horizontal(|ui| {
                 theme::section_header(ui, palette, "APP UPDATES (GITHUB RELEASES)", palette.focus);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::term_badge(ui, &format!("v{APP_VERSION}"), palette.ink, palette.surface);
+                    theme::term_badge(
+                        ui,
+                        &format!("v{}", app_version()),
+                        palette.ink,
+                        palette.surface,
+                    );
                     if let Some(installed) = &self.app_update_installed {
                         theme::term_badge(
                             ui,

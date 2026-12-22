@@ -3,6 +3,7 @@ pub mod bg;
 pub mod chrome;
 mod fleet;
 
+pub use mub_ui::{AppCtx, ToastTone};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -14,9 +15,11 @@ use mub_core::{
     Account, AccountRole, AccountStore, AppPaths, BotCollectionStore, ContentKind,
     DeviceCodeResponse, FleetUpdateReport, InstalledUpdateResult, InstanceManager, InstanceState,
     InstanceStatus, JavaInstallation, LauncherSettings, ModpackImportResult, ProfileKind,
-    ProfileStore, ReplayWorkspaceScan, SpliceProgress, SpliceResult, SplicedReplayRecord,
-    UpdateCheckResult, check_for_updates, cleanup_old_update_files, detect_java_installations,
-    list_installed_content, load_or_recover, scan_replay_workspace,
+    ProfileStore, UpdateCheckResult, check_for_updates, cleanup_old_update_files,
+    detect_java_installations, list_installed_content, load_or_recover,
+};
+use mub_replay::{
+    ReplayWorkspaceScan, SpliceProgress, SpliceResult, SplicedReplayRecord, scan_replay_workspace,
 };
 use tokio::sync::mpsc;
 
@@ -29,37 +32,6 @@ use crate::views::servers::ServersView;
 use crate::views::wall::WallState;
 use crate::widgets::theme::{self, Palette, ThemePreset};
 use crate::widgets::version_picker::{LoaderChoice, VersionPickerCache};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToastTone {
-    Focus,
-    Mr,
-    Cf,
-    Bot,
-    Player,
-    Warn,
-    Meta,
-    Danger,
-}
-
-impl ToastTone {
-    pub fn color(self, p: &Palette) -> Color32 {
-        match self {
-            ToastTone::Focus => p.focus,
-            ToastTone::Mr => p.mr,
-            ToastTone::Cf => p.cf,
-            ToastTone::Bot => p.bot,
-            ToastTone::Player => p.player,
-            ToastTone::Warn => p.warn,
-            ToastTone::Meta => p.meta,
-            ToastTone::Danger => p.danger,
-        }
-    }
-
-    pub fn is_sticky(self) -> bool {
-        matches!(self, ToastTone::Danger)
-    }
-}
 
 pub struct ToastItem {
     pub id: u64,
@@ -147,19 +119,6 @@ pub enum BgEvent {
     ReplayRecovered(Result<String, String>),
     TaskProgress(Option<(f32, String)>),
     Toast(ToastTone, String),
-}
-
-/// Shared read/borrow bundle passed into extracted view modules to avoid long argument lists.
-pub struct AppCtx<'a> {
-    pub rt: &'a Arc<tokio::runtime::Runtime>,
-    pub paths: &'a AppPaths,
-    pub palette: &'a Palette,
-    pub settings: &'a LauncherSettings,
-    pub accounts: &'a AccountStore,
-    pub profiles: &'a ProfileStore,
-    pub statuses: &'a HashMap<String, InstanceStatus>,
-    pub detected_javas: &'a [JavaInstallation],
-    pub version_cache: &'a mut VersionPickerCache,
 }
 
 /// Which stores hold what is really in their file. One that could not be read must not be saved,

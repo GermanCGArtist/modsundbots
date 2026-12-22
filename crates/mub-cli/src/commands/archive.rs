@@ -5,16 +5,16 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use mub_core::{
-    AppPaths, ArchiveProgressEvent, ArchiveRepoConfig, ArchiveRepoStore, HostKeyPolicy,
-    SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials, SftpKnownHostsStore,
-    SftpProgressEvent, SftpServerStore, add_quick_map, backup_soho_snapshot,
-    download_and_archive_from_sftp, download_remote_entries, index_soho_repo_path,
-    ingest_soho_to_map, init_local_soho_repo, list_installed_client_jars, list_quick_maps,
-    list_soho_stats, open_url_in_browser, parse_day_spec, remove_quick_map, repair_soho_repo_path,
+use mub_archive::{
+    ArchiveProgressEvent, ArchiveRepoConfig, ArchiveRepoStore, HostKeyPolicy, SftpArchiveMode,
+    SftpAuthKind, SftpClient, SftpCredentials, SftpKnownHostsStore, SftpProgressEvent,
+    SftpServerStore, add_quick_map, backup_soho_snapshot, download_and_archive_from_sftp,
+    download_remote_entries, index_soho_repo_path, ingest_soho_to_map, init_local_soho_repo,
+    list_quick_maps, list_soho_stats, parse_day_spec, remove_quick_map, repair_soho_repo_path,
     restore_soho_snapshot, serve_map_web_blocking, suggest_next_snapshot_label, sweep_map_thumbs,
     verify_soho_repo,
 };
+use mub_core::{AppPaths, list_installed_client_jars, open_url_in_browser};
 use tokio::sync::mpsc;
 
 use crate::CliSohoMode;

@@ -3,9 +3,9 @@ pub mod protocol;
 pub mod tools;
 
 use anyhow::Result;
+use mub_archive::ArchiveRepoStore;
 use mub_core::{
-    AccountStore, AppPaths, ArchiveRepoStore, BotCollectionStore, InstanceManager,
-    LauncherSettings, ProfileStore,
+    AccountStore, AppPaths, BotCollectionStore, InstanceManager, LauncherSettings, ProfileStore,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};

@@ -187,9 +187,9 @@ impl InstanceManager {
         cmd.arg(format!("-Xmx{}M", profile.memory_max_mb));
         cmd.arg(format!("-Djava.library.path={}", natives_dir.display()));
         cmd.arg("-Dminecraft.launcher.brand=ModsUndBots");
-        cmd.arg(concat!(
-            "-Dminecraft.launcher.version=",
-            env!("CARGO_PKG_VERSION")
+        cmd.arg(format!(
+            "-Dminecraft.launcher.version={}",
+            crate::app_version()
         ));
         cmd.arg(format!("-Dmodsundbots.profileId={}", profile.id));
         cmd.arg(format!(

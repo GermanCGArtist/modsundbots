@@ -3,9 +3,8 @@ mod mcp;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use mub_core::{
-    AccountRole, AppPaths, ContentKind, LauncherSettings, ProfileKind, SohoBackupMode, SourceFilter,
-};
+use mub_archive::SohoBackupMode;
+use mub_core::{AccountRole, AppPaths, ContentKind, LauncherSettings, ProfileKind, SourceFilter};
 
 use commands::{
     account::{AccountAction, handle_account},
@@ -219,6 +218,7 @@ impl From<CliKind> for ProfileKind {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mub_core::set_app_version(env!("CARGO_PKG_VERSION"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();

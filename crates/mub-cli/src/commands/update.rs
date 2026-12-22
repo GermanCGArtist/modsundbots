@@ -39,7 +39,7 @@ pub async fn handle_update(
         .or_else(|| settings.effective_github_update_token());
     let token_ref = effective_token.as_deref();
 
-    println!("Current version: v{}", mub_core::APP_VERSION);
+    println!("Current version: v{}", mub_core::app_version());
     println!("Checking GitHub Releases...");
     let info = mub_core::check_for_updates(token_ref).await?;
     println!("Latest release:  {} ({})", info.tag_name, info.html_url);
