@@ -49,11 +49,10 @@ fn material(name: &str, pal: Option<&BlockPalette>) -> Material {
         .into_iter()
         .enumerate()
         {
-            if let Some(face) = p.face_look(name, d) {
-                if face.slot < 16383 {
+            if let Some(face) = p.face_look(name, d)
+                && face.slot < 16383 {
                     tiles[i] = face.slot + 1;
                 }
-            }
         }
     }
     let rgb = if name.contains("water") {

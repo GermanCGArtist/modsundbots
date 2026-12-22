@@ -829,11 +829,10 @@ impl MubApp {
                                 if is_active && ui.button("Show instance").clicked(){
                                     self.viewers.show(&acc.id,&acc.username,false,&self.manhattan_view.settings,&self.paths);
                                 }
-                                if let Some(enabled)=self.viewers.supports(&acc.username){
-                                    if ui.add_enabled(enabled,egui::Button::new(if is_active{"Show external"}else{"Show instance"})).on_disabled_hover_text("This worker needs an updated Manhattan viewer interface.").clicked(){
+                                if let Some(enabled)=self.viewers.supports(&acc.username)
+                                    && ui.add_enabled(enabled,egui::Button::new(if is_active{"Show external"}else{"Show instance"})).on_disabled_hover_text("This worker needs an updated Manhattan viewer interface.").clicked(){
                                         self.viewers.show(&acc.id,&acc.username,true,&self.manhattan_view.settings,&self.paths);
                                     }
-                                }
                                 if let Some(s) = snap {
                                     let st_col = match s.state {
                                         BotRunState::Working => palette.mr,

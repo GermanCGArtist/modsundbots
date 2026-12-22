@@ -651,7 +651,7 @@ impl MubApp {
             if label.is_empty() {
                 out.push("Archive / SFTP transfer job".to_string());
             } else {
-                out.push(format!("{label}"));
+                out.push(label.to_string());
             }
         }
         if self.importing_pack {
