@@ -30,7 +30,7 @@ A fast, low-overhead Minecraft launcher written in Rust for orchestrating player
 
 ## Workspace Architecture
 
-ModsUndBots is organized as 12 Rust crates in one workspace:
+ModsUndBots is organized as 25 Rust crates in one workspace:
 
 | Crate | Purpose |
 |---|---|
