@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 const BLOCKS_TSV: &str = include_str!("../data/mc26_3_blocks.tsv");
+const STATES_TSV: &str = include_str!("../data/mc26_3_states.tsv");
 const ITEMS_TSV: &str = include_str!("../data/mc26_3_items.tsv");
 const ENTITIES_TSV: &str = include_str!("../data/mc26_3_entities.tsv");
 
@@ -247,6 +248,95 @@ fn entities() -> &'static [Option<EntityInfo>] {
 #[inline]
 pub fn entity_info(id: u32) -> Option<&'static EntityInfo> {
     entities().get(id as usize).and_then(|o| o.as_ref())
+}
+
+/// The properties of one block, in the order its state ids count them (the last one fastest).
+struct StateProps {
+    default_offset: u32,
+    props: Vec<(&'static str, Vec<&'static str>)>,
+}
+
+fn state_props(name: &str) -> Option<&'static StateProps> {
+    static TABLE: OnceLock<std::collections::HashMap<&'static str, StateProps>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            STATES_TSV
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    let mut cols = l.split('\t');
+                    let name = cols.next().unwrap();
+                    let default_offset = cols.next().unwrap().parse().unwrap();
+                    let props = cols
+                        .map(|c| {
+                            let (k, v) = c.split_once('=').unwrap();
+                            (k, v.split(',').collect())
+                        })
+                        .collect();
+                    (
+                        name,
+                        StateProps {
+                            default_offset,
+                            props,
+                        },
+                    )
+                })
+                .collect()
+        })
+        .get(name)
+}
+
+/// The state id of a block's default state with `props` set; unknown properties and values are left out, as the
+/// client does. None for a block this version does not know.
+pub fn state_id<'a>(
+    name: &str,
+    props: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<u32> {
+    let info = find_block_by_name(name)?;
+    let Some(sp) = state_props(info.name) else {
+        return Some(info.start_id);
+    };
+    let mut digits = Vec::with_capacity(sp.props.len());
+    let mut rest = sp.default_offset;
+    for (_, vals) in sp.props.iter().rev() {
+        digits.push(rest % vals.len() as u32);
+        rest /= vals.len() as u32;
+    }
+    digits.reverse();
+    for (k, v) in props {
+        if let Some(i) = sp.props.iter().position(|p| p.0 == k) {
+            if let Some(d) = sp.props[i].1.iter().position(|x| *x == v) {
+                digits[i] = d as u32;
+            }
+        }
+    }
+    let off = sp
+        .props
+        .iter()
+        .zip(&digits)
+        .fold(0, |acc, (p, d)| acc * p.1.len() as u32 + d);
+    Some(info.start_id + off)
+}
+
+/// The properties of a state as (name, value) pairs.
+pub fn state_values(state: u32) -> Vec<(&'static str, &'static str)> {
+    let info = block_info(state);
+    let Some(sp) = state_props(info.name) else {
+        return Vec::new();
+    };
+    let mut rest = state - info.start_id;
+    let mut out: Vec<_> = sp
+        .props
+        .iter()
+        .rev()
+        .map(|(k, vals)| {
+            let v = vals[(rest % vals.len() as u32) as usize];
+            rest /= vals.len() as u32;
+            (*k, v)
+        })
+        .collect();
+    out.reverse();
+    out
 }
 
 pub fn find_block_by_name(name: &str) -> Option<&'static BlockInfo> {
