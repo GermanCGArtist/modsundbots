@@ -84,6 +84,12 @@ pub struct VersionPickerCache {
     rx: mpsc::UnboundedReceiver<VersionBgEvent>,
 }
 
+impl Default for VersionPickerCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VersionPickerCache {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
