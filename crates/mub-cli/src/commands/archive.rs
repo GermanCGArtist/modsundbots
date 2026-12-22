@@ -571,6 +571,9 @@ async fn handle_sftp(action: SftpAction, paths: &AppPaths) -> Result<()> {
                         } => {
                             println!("Completed: {processed} snapshot(s), cancelled={cancelled}");
                         }
+                        ArchiveProgressEvent::ItemFailed { label, error, .. } => {
+                            eprintln!("FAILED '{label}': {error}");
+                        }
                         ArchiveProgressEvent::Error(e) => eprintln!("ERROR: {e}"),
                         _ => {}
                     }

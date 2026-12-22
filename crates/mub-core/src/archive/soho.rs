@@ -484,11 +484,12 @@ pub(crate) async fn run_soho_archive_queue(
         }
 
         if !errors.is_empty() {
-            let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                "Soho backup failed for {}: {}",
-                item.label,
-                errors.join("; ")
-            )));
+            let _ = progress_tx.send(ArchiveProgressEvent::ItemFailed {
+                index,
+                total,
+                label: item.label,
+                error: errors.join("; "),
+            });
         } else if let Some(snapshot_id) = stored_id {
             processed += 1;
             let _ = progress_tx.send(ArchiveProgressEvent::ItemFinished {
