@@ -8,16 +8,16 @@ mod restore;
 mod tests;
 
 pub use api::{ChunkRef, FileInfo, Hash, Repo, Snapshot};
-pub(crate) use backup::backup_with_hooks;
-pub(crate) use index::{build_index, open_restore};
+pub(crate) use backup::{Input, backup_with_hooks};
+pub(crate) use index::{build_index, lookup_entries, open_restore};
 pub(crate) use mapped::{MAP_NAME, MappedIndex, generations};
 pub(crate) use restore::restore_with_hooks;
 
 use anyhow::{Context, Result, bail, ensure};
-use rayon::prelude::*;
+use rayon::{iter::Either, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -67,14 +67,43 @@ pub(crate) struct Store {
     pub(crate) index: HashMap<H, (usize, Loc)>,
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) snaps: Vec<Snap>,
+    /// Generations that lost both manifests or have missing or truncated packs.
+    pub(crate) damaged: usize,
 }
 
 pub(crate) const BLOCK: usize = 1048576;
 
+/// Ends the id of a snapshot that holds the renders and loose files next to a world,
+/// rather than a world.
+pub const EXTRAS_SUFFIX: &str = "__mub-extras";
+
+/// Whether snapshot `id` holds files that belong to a world, but no world.
+pub fn is_extras(id: &str) -> bool {
+    id.ends_with(EXTRAS_SUFFIX)
+}
+
+/// A generation is named after the hash of its manifest. The name alone identifies it, so
+/// that one without manifests counts as damaged instead of being overlooked.
 pub(crate) fn is_generation_dir(dir: &Path) -> bool {
     dir.is_dir()
-        && dir.file_name().is_some_and(|n| n != "pending")
-        && (dir.join("manifest").is_file() || dir.join("mirror").is_file())
+        && dir.file_name().is_some_and(|n| {
+            n != "pending"
+                && (n.len() == 64 && n.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+                    || dir.join("manifest").is_file()
+                    || dir.join("mirror").is_file())
+        })
+}
+
+pub(crate) fn dir_name(dir: &Path) -> String {
+    dir.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Sizes of the eight data packs, `None` for a missing one.
+pub(crate) fn pack_sizes(dir: &Path) -> [Option<u64>; 8] {
+    std::array::from_fn(|i| shard(dir, i).metadata().ok().map(|m| m.len()))
 }
 
 pub(crate) fn meta(dir: &Path) -> Result<(Snap, Vec<u8>)> {
@@ -88,12 +117,23 @@ pub(crate) fn meta(dir: &Path) -> Result<(Snap, Vec<u8>)> {
     bail!("lost both manifests: {}", dir.display())
 }
 
+/// Load every readable snapshot. Objects in a missing or truncated pack are left out of the
+/// index, so that a backup stores them again instead of referring to them.
 pub(crate) fn open(root: &Path) -> Result<Store> {
     let mut st = Store::default();
     for dir in generations(root)? {
-        let (mut s, _) = meta(&dir)?;
+        let Ok((mut s, _)) = meta(&dir) else {
+            st.damaged += 1;
+            continue;
+        };
+        let sizes = pack_sizes(&dir);
+        let intact: [bool; 8] =
+            std::array::from_fn(|i| s.checks.get(i).is_some_and(|c| sizes[i] == Some(c.0)));
+        st.damaged += usize::from(intact.contains(&false));
         for (h, l) in std::mem::take(&mut s.new) {
-            st.index.insert(h, (st.paths.len(), l));
+            if intact.get(usize::from(l.shard)) == Some(&true) {
+                st.index.insert(h, (st.paths.len(), l));
+            }
         }
         st.paths.push(dir);
         st.snaps.push(s);
@@ -157,36 +197,153 @@ pub(crate) fn xor(dir: &Path, lens: &[u64], target: usize, out: &Path) -> Result
     Ok(())
 }
 
-pub(crate) fn verify_gen(dir: &Path, repair: bool) -> Result<bool> {
-    let (s, b) = meta(dir)?;
-    let mut repaired = false;
+/// What checking one generation found.
+#[derive(Default)]
+struct GenCheck {
+    repaired: bool,
+    problems: Vec<String>,
+    /// Packs whose content is gone. A single damaged pack counts only once repairing it failed.
+    lost: Vec<usize>,
+}
+
+fn rebuild_pack(dir: &Path, s: &Snap, i: usize) -> Result<()> {
+    let tmp = dir.join("recovery");
+    // Left behind by an interrupted repair. It was never part of the snapshot.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("removing {}", tmp.display()));
+        }
+        _ => {}
+    }
+    let lens: Vec<u64> = s.checks.iter().map(|x| x.0).collect();
+    let result = xor(dir, &lens, i, &tmp).and_then(|()| {
+        ensure!(check(&tmp)? == s.checks[i], "repair mismatch");
+        fs::rename(&tmp, shard(dir, i))?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn check_gen(dir: &Path, s: &Snap, manifest: &[u8], repair: bool) -> GenCheck {
+    let mut out = GenCheck::default();
+    if s.checks.len() != 9 {
+        out.problems.push(format!("{}: invalid manifest", s.id));
+        out.lost = (0..8).collect();
+        return out;
+    }
     for name in ["manifest", "mirror"] {
         let p = dir.join(name);
-        if fs::read(&p).ok().as_ref() != Some(&b) {
-            ensure!(repair, "bad {name}");
-            fs::write(p, &b)?;
-            repaired = true;
+        if fs::read(&p).is_ok_and(|b| b == manifest) {
+            continue;
+        }
+        if !repair {
+            out.problems
+                .push(format!("{}: bad {name} (repairable)", s.id));
+        } else if let Err(e) = fs::write(p, manifest) {
+            out.problems
+                .push(format!("{}: {name} not repaired: {e}", s.id));
+        } else {
+            out.repaired = true;
         }
     }
     let bad: Vec<_> = (0..9usize)
         .into_par_iter()
         .filter(|&i| check(&shard(dir, i)).ok() != Some(s.checks[i]))
         .collect();
-    if !bad.is_empty() {
-        ensure!(repair && bad.len() == 1, "{} damaged packs {:?}", s.id, bad);
-        let i = bad[0];
-        let tmp = dir.join("recovery");
-        xor(
-            dir,
-            &s.checks.iter().map(|x| x.0).collect::<Vec<_>>(),
-            i,
-            &tmp,
-        )?;
-        ensure!(check(&tmp)? == s.checks[i], "repair mismatch");
-        fs::rename(tmp, shard(dir, i))?;
-        repaired = true;
+    match bad[..] {
+        [] => {}
+        [i] if repair => match rebuild_pack(dir, s, i) {
+            Ok(()) => out.repaired = true,
+            Err(e) => {
+                out.problems
+                    .push(format!("{}: pack {i} not repaired: {e:#}", s.id));
+                out.lost = bad;
+            }
+        },
+        [i] => out
+            .problems
+            .push(format!("{}: damaged pack {i} (repairable)", s.id)),
+        _ => {
+            out.problems.push(format!(
+                "{}: damaged packs {bad:?} (more than one, not repairable)",
+                s.id
+            ));
+            out.lost = bad;
+        }
     }
-    Ok(repaired)
+    out
+}
+
+/// Check every generation, and that each snapshot's objects exist somewhere. Goes on after a
+/// problem, so that all of them are repaired or reported.
+fn check_repo(root: &Path, repair: bool) -> Result<VerifyReport> {
+    let dirs = generations(root)?;
+    let mut problems = vec![];
+    let mut repaired = 0usize;
+    let mut have: HashSet<H> = HashSet::new();
+    for dir in &dirs {
+        match meta(dir) {
+            Ok((s, manifest)) => {
+                let found = check_gen(dir, &s, &manifest, repair);
+                repaired += usize::from(found.repaired);
+                problems.extend(found.problems);
+                have.extend(
+                    s.new
+                        .iter()
+                        .filter(|(_, l)| !found.lost.contains(&usize::from(l.shard)))
+                        .map(|(h, _)| *h),
+                );
+            }
+            Err(e) => {
+                let name = dir_name(dir);
+                match lookup_entries(dir) {
+                    Some((id, objects)) => {
+                        problems.push(format!("{id} ({name}): cannot be restored: {e:#}"));
+                        have.extend(objects.into_iter().map(|(h, _)| h));
+                    }
+                    None => problems.push(format!("{name}: cannot be restored: {e:#}")),
+                }
+            }
+        }
+    }
+    for dir in &dirs {
+        let Ok((s, _)) = meta(dir) else { continue };
+        let missing: HashSet<&H> = s
+            .files
+            .iter()
+            .flat_map(|e| &e.parts)
+            .filter(|h| !have.contains(*h))
+            .collect();
+        if !missing.is_empty() {
+            problems.push(format!(
+                "{}: {} object(s) it needs are missing or damaged",
+                s.id,
+                missing.len()
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        const SHOWN: usize = 50;
+        let mut msg = format!("{} problem(s) found", problems.len());
+        if repair {
+            msg = format!("repaired {repaired} generation(s), {msg}");
+        }
+        for p in problems.iter().take(SHOWN) {
+            msg.push_str("\n- ");
+            msg.push_str(p);
+        }
+        if problems.len() > SHOWN {
+            msg.push_str(&format!("\n- and {} more", problems.len() - SHOWN));
+        }
+        bail!(msg);
+    }
+    Ok(VerifyReport {
+        generations_checked: dirs.len(),
+        repaired_generations: repaired,
+    })
 }
 
 pub(crate) fn safe(n: &str) -> Result<()> {
@@ -262,6 +419,9 @@ pub struct RepoStats {
     pub snapshots: Vec<SnapSummary>,
     pub total_bytes: u64,
     pub generation_count: usize,
+    /// Folders of snapshots that are unreadable because both manifests are lost.
+    #[serde(default)]
+    pub damaged: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +437,9 @@ pub struct BackupReport {
     pub objects: usize,
     pub reused_files: usize,
     pub scanned_chunks: usize,
+    /// Damaged generations noticed while opening the repository. `verify_repo` has the details.
+    #[serde(default)]
+    pub damaged_generations: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,24 +567,22 @@ pub fn list(root: &Path) -> Result<RepoStats> {
     let _lock = lock_repo(root, false, Duration::from_secs(5), None)?;
     let dirs = generations(root)?;
     let generation_count = dirs.len();
-    let mut snapshots: Vec<SnapSummary> = dirs
-        .par_iter()
-        .map(|dir| {
-            let (s, _) = meta(dir)?;
-            let total_bytes = s.files.iter().map(|e| e.size).sum();
-            Ok(SnapSummary {
-                id: s.id,
+    let (mut snapshots, damaged): (Vec<SnapSummary>, Vec<String>) =
+        dirs.par_iter().partition_map(|dir| match meta(dir) {
+            Ok((s, _)) => Either::Left(SnapSummary {
+                total_bytes: s.files.iter().map(|e| e.size).sum(),
                 file_count: s.files.len(),
-                total_bytes,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+                id: s.id,
+            }),
+            Err(_) => Either::Right(dir_name(dir)),
+        });
     snapshots.sort_by(|a, b| a.id.cmp(&b.id));
     let total_bytes = usage(root)?;
     Ok(RepoStats {
         snapshots,
         total_bytes,
         generation_count,
+        damaged,
     })
 }
 
@@ -436,10 +597,27 @@ pub fn backup_snapshot(
 ) -> Result<BackupReport> {
     let _lock = lock_repo(root, false, Duration::from_secs(60), cancel)?;
     let mut st = open(root)?;
-    backup_with_hooks(root, src, id, mode.as_str(), &mut st, cancel, on_progress)
+    let input = Input::Path(src);
+    backup_with_hooks(root, input, id, mode.as_str(), &mut st, cancel, on_progress)
+}
+
+/// Back up several files and folders into one snapshot, each under its own name in it.
+pub fn backup_files(
+    root: &Path,
+    sources: &[(String, PathBuf)],
+    id: String,
+    mode: BackupMode,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<BackupReport> {
+    let _lock = lock_repo(root, false, Duration::from_secs(60), cancel)?;
+    let mut st = open(root)?;
+    let input = Input::Named(sources);
+    backup_with_hooks(root, input, id, mode.as_str(), &mut st, cancel, on_progress)
 }
 
 /// Restore a snapshot from a Soho repository into a new directory or `.zip` file.
+/// `dst` appears only once the restore is complete.
 pub fn restore_snapshot(
     root: &Path,
     id: &str,
@@ -454,7 +632,10 @@ pub fn restore_snapshot(
         .snaps
         .iter()
         .find(|s| s.id == id)
-        .with_context(|| format!("unknown Soho snapshot '{id}'"))?;
+        .with_context(|| match st.damaged {
+            0 => format!("unknown Soho snapshot '{id}'"),
+            n => format!("unknown Soho snapshot '{id}' ({n} damaged snapshot(s), see verify)"),
+        })?;
     restore_with_hooks(&st, snap, dst, zip_out, cancel, on_progress)
 }
 
@@ -470,31 +651,16 @@ pub fn index_repo(root: &Path) -> Result<IndexReport> {
     })
 }
 
-/// Verify all manifests and packs in a Soho repository.
+/// Verify all manifests and packs in a Soho repository, and that every snapshot can be
+/// restored from them. The error lists all problems.
 pub fn verify_repo(root: &Path) -> Result<VerifyReport> {
     let _lock = lock_repo(root, false, Duration::from_secs(60), None)?;
-    let dirs = generations(root)?;
-    for p in &dirs {
-        verify_gen(p, false)?;
-    }
-    Ok(VerifyReport {
-        generations_checked: dirs.len(),
-        repaired_generations: 0,
-    })
+    check_repo(root, false)
 }
 
 /// Verify and repair single-pack or single-manifest corruption (or missing SOHO marker).
+/// Repairs what it can; the error lists what is left.
 pub fn repair_repo(root: &Path) -> Result<VerifyReport> {
     let _lock = lock_repo(root, true, Duration::from_secs(60), None)?;
-    let dirs = generations(root)?;
-    let mut repaired = 0usize;
-    for p in &dirs {
-        if verify_gen(p, true)? {
-            repaired += 1;
-        }
-    }
-    Ok(VerifyReport {
-        generations_checked: dirs.len(),
-        repaired_generations: repaired,
-    })
+    check_repo(root, true)
 }

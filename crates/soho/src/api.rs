@@ -151,6 +151,8 @@ impl Repo {
             .into_iter()
             .enumerate()
             .map(|(p, (_, id))| (id, p))
+            // A damaged snapshot whose id is lost as well.
+            .filter(|(id, _)| !id.is_empty())
             .collect();
         Ok(Self {
             st,
@@ -162,6 +164,13 @@ impl Repo {
     /// Ids of all snapshots, in no particular order.
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.ids.iter().map(|(id, _)| id.as_str())
+    }
+
+    /// Whether snapshot `id` still has an intact manifest.
+    pub fn is_readable(&self, id: &str) -> bool {
+        self.ids
+            .iter()
+            .any(|(i, p)| i == id && meta(&self.st.paths[*p]).is_ok())
     }
 
     pub fn snapshot(&self, id: &str) -> Result<Snapshot<'_>> {
