@@ -162,7 +162,7 @@ pub struct InstanceDetailState {
     // Content update tracking for current profile
     checking_updates: bool,
     updating_items: HashSet<(ContentKind, String)>,
-    pub(crate) update_progress: HashMap<(ContentKind, String), DownloadProgress>,
+    pub update_progress: HashMap<(ContentKind, String), DownloadProgress>,
     updates: HashMap<(ContentKind, String), ContentUpdateInfo>,
 
     // Cached content / worlds (avoids scanning disk on every frame)

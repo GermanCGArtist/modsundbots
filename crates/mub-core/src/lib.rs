@@ -81,7 +81,6 @@ pub use servers::{
     ServerProviderSummary, ServerResources, ServerState, join_panel_path, normalize_panel_url,
     parent_panel_path, strip_ansi_codes,
 };
-pub use soho;
 pub use telemetry::{
     BotActivity, BotPosition, BotTelemetry, BotTelemetryFile, LogSummary, TelemetrySource,
     extract_log_telemetry, merge_bot_telemetry, read_all_inprogress_replay_sidecars,

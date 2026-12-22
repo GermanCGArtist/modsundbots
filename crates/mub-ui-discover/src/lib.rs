@@ -150,7 +150,7 @@ pub struct ModsViewState {
 
     // Per-item installing state & live download progress
     installing_keys: HashSet<String>,
-    pub(crate) install_progress: HashMap<String, DownloadProgress>,
+    pub install_progress: HashMap<String, DownloadProgress>,
 
     // GitHub installer view filters & custom repo input
     gh_only_mc_mods: bool,
