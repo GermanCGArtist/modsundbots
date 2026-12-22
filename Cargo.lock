@@ -1023,7 +1023,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claudius-assets"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "png 0.17.16",
  "serde_json",
@@ -1032,14 +1032,14 @@ dependencies = [
 
 [[package]]
 name = "claudius-core"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "claudius-extract"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "claudius-core",
  "claudius-world",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-render"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "claudius-assets",
  "claudius-core",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-store"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-view"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "blake3",
  "claudius-assets",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-world"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "claudius-core",
  "flate2",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "manhattan-engine"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "aes",
  "anyhow",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "manhattan-viewer"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "mub-cli"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "mub-core"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3753,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "mub-gui"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3774,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "mub-webview"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "clap",
  "tao",
@@ -6000,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "soho"
-version = "0.10.19"
+version = "0.10.20"
 dependencies = [
  "anyhow",
  "bincode",

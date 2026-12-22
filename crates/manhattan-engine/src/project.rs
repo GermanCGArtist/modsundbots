@@ -38,6 +38,9 @@ pub struct Places {
     /// Boxes whose chests hold the bots' tools and food.
     #[serde(default)]
     pub supply_areas: Vec<[i32; 6]>,
+    /// The main tool and food chest (the extra ones are its overflow).
+    #[serde(default)]
+    pub tool_chest: Option<[i32; 3]>,
     #[serde(default)]
     pub extra_tool_chests: Vec<[i32; 3]>,
     /// Where worn tools go back.
@@ -56,6 +59,8 @@ pub struct Places {
     pub dump_areas: Vec<[i32; 6]>,
     /// Blocks for pillars and plugs.
     #[serde(default)]
+    pub scaffold_chest: Option<[i32; 3]>,
+    #[serde(default)]
     pub extra_scaffold_chests: Vec<[i32; 3]>,
     #[serde(default)]
     pub scaffold_areas: Vec<[i32; 6]>,
@@ -65,6 +70,8 @@ pub struct Places {
     pub material_areas: Vec<[i32; 6]>,
     #[serde(default)]
     pub bed: Option<[i32; 3]>,
+    #[serde(default)]
+    pub extra_beds: Vec<[i32; 3]>,
     #[serde(default)]
     pub bed_pool: Vec<[i32; 3]>,
 }
@@ -87,6 +94,31 @@ pub struct Survival {
     pub dump_free_slots_below: u32,
     #[serde(default = "yes")]
     pub batch_base_trips: bool,
+    /// Sleep through the night in a base bed (the project's `sleepEnabled`).
+    #[serde(default = "yes")]
+    pub sleep_enabled: bool,
+    /// Return worn tools to return chests.
+    #[serde(default = "yes")]
+    pub return_tools: bool,
+    /// Automatically equip best armor from inventory.
+    #[serde(default = "yes")]
+    pub auto_armor: bool,
+    /// Walk over dropped items after breaking/mining blocks.
+    #[serde(default = "yes")]
+    pub pickup_drops: bool,
+    /// Escape 1x1 pits, lava, and drowning shafts automatically.
+    #[serde(default = "yes")]
+    pub escape_enabled: bool,
+    /// Route long trips along Harlem named roads when available.
+    #[serde(default = "yes")]
+    pub use_harlem_roads: bool,
+    /// Minimum remaining tool durability before swapping/returning.
+    #[serde(default = "default_min_durability")]
+    pub min_tool_durability: u32,
+}
+
+fn default_min_durability() -> u32 {
+    12
 }
 
 fn yes() -> bool {
@@ -106,6 +138,13 @@ impl Default for Survival {
             dump_enabled: true,
             dump_free_slots_below: 1,
             batch_base_trips: true,
+            sleep_enabled: true,
+            return_tools: true,
+            auto_armor: true,
+            pickup_drops: true,
+            escape_enabled: true,
+            use_harlem_roads: true,
+            min_tool_durability: default_min_durability(),
         }
     }
 }
@@ -125,7 +164,45 @@ pub struct TaskSpec {
     #[serde(default)]
     pub expand: i32,
     #[serde(default)]
+    pub block: Option<String>,
+    #[serde(default = "default_layers")]
+    pub layers: i32,
+    #[serde(default)]
+    pub placement: Option<String>,
+    #[serde(default = "default_schem_mode")]
+    pub schem_mode: String,
+    #[serde(default = "default_schem_missing")]
+    pub schem_missing: String,
+    #[serde(default)]
     pub preserve: Vec<String>,
+    #[serde(default)]
+    pub mine_blocks: Vec<String>,
+    #[serde(default)]
+    pub collect_scaffold_after: bool,
+    #[serde(default)]
+    pub pickup_after: bool,
+    #[serde(default)]
+    pub dump_after: bool,
+    #[serde(default)]
+    pub tree_zone_diameter: Option<i32>,
+    #[serde(default)]
+    pub script_path: Option<String>,
+    #[serde(default)]
+    pub inline_script: Option<String>,
+    #[serde(default)]
+    pub params: HashMap<String, Value>,
+}
+
+fn default_layers() -> i32 {
+    3
+}
+
+fn default_schem_mode() -> String {
+    "add".into()
+}
+
+fn default_schem_missing() -> String {
+    "skip".into()
 }
 
 fn default_kind() -> String {
@@ -134,6 +211,51 @@ fn default_kind() -> String {
 
 fn default_enabled() -> bool {
     true
+}
+
+fn none_transform() -> String {
+    "NONE".into()
+}
+
+/// One sub-region's own place and turn inside an embedded schematic.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedSubRegion {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub pos: [i32; 3],
+    #[serde(default = "none_transform")]
+    pub rotation: String,
+    #[serde(default = "none_transform")]
+    pub mirror: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// A Litematica placement sent along with a Fleet job (`Project.EmbeddedSchematic` in the client).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedSchematic {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// Key into `Project::embedded_schematic_files`.
+    #[serde(default)]
+    pub file_hash: Option<String>,
+    #[serde(default)]
+    pub origin: [i32; 3],
+    #[serde(default = "none_transform")]
+    pub rotation: String,
+    #[serde(default = "none_transform")]
+    pub mirror: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub subs: Vec<EmbeddedSubRegion>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -157,18 +279,38 @@ pub struct Project {
     pub tasks: Vec<TaskSpec>,
     #[serde(default)]
     pub survival: Survival,
+    #[serde(default)]
+    pub embedded_schematics: Vec<EmbeddedSchematic>,
+    /// Base64 `.litematic` files by content hash, each sent once.
+    #[serde(default)]
+    pub embedded_schematic_files: HashMap<String, String>,
 }
 
 fn default_version() -> i32 {
     1
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SectionWork {
     pub task_id: String,
     pub kind: String,
     pub boxes: Vec<Box3>,
+    /// The task's whole area, not cut to the section: what lies beside the section but still in the job.
+    pub area_boxes: Vec<Box3>,
     pub preserve: Vec<String>,
+    pub block: Option<String>,
+    pub layers: i32,
+    pub placement: Option<String>,
+    pub schem_mode: String,
+    pub schem_missing: String,
+    pub mine_blocks: Vec<String>,
+    pub collect_scaffold_after: bool,
+    pub pickup_after: bool,
+    pub dump_after: bool,
+    pub tree_zone_diameter: Option<i32>,
+    pub script_path: Option<String>,
+    pub inline_script: Option<String>,
+    pub params: HashMap<String, Value>,
 }
 
 /// Splits one inclusive box into horizontal XZ sections matching `ChunkGrid.split`.
@@ -232,63 +374,101 @@ pub fn resolve_section_work(project: &Project, chunk_key: &str) -> Result<Sectio
         .iter()
         .find(|t| t.id == task_id)
         .with_context(|| format!("unknown task '{task_id}' in project '{}'", project.id))?;
-    let area_name = task
-        .area_name
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .with_context(|| format!("task '{task_id}' has no areaName"))?;
-    let raw_boxes = project
-        .places
-        .areas
-        .get(area_name)
-        .with_context(|| format!("missing area '{area_name}' for task '{task_id}'"))?;
-
-    let size = if task_id.starts_with("phase_") {
-        16
-    } else if project.chunk_size > 0 {
-        project.chunk_size
+    let kind_upper = task.kind.to_ascii_uppercase();
+    let needs_area = !matches!(kind_upper.as_str(), "DUMP" | "RESTOCK" | "SCRIPT");
+    let mut area_boxes: Vec<Box3> = Vec::new();
+    let boxes = if kind_upper == "SCHEM_BUILD" {
+        // a schematic's bounds come from its placement, not from an area: the section's whole column
+        let size = if project.chunk_size > 0 {
+            project.chunk_size
+        } else {
+            16
+        };
+        vec![Box3::new(
+            ax,
+            i32::MIN,
+            az,
+            ax.saturating_add(size - 1),
+            i32::MAX,
+            az.saturating_add(size - 1),
+        )?]
+    } else if !needs_area && task.area_name.as_deref().is_none_or(|s| s.is_empty()) {
+        Vec::new()
     } else {
-        16
-    };
-    let (y0, y1) = match (ay, project.chunk_size_y > 0) {
-        (Some(y), true) => (y, y.saturating_add(project.chunk_size_y - 1)),
-        _ => (i32::MIN, i32::MAX),
-    };
-    let col = Box3::new(
-        ax,
-        y0,
-        az,
-        ax.saturating_add(size - 1),
-        y1,
-        az.saturating_add(size - 1),
-    )?;
+        let area_name = task
+            .area_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("task '{task_id}' has no areaName"))?;
+        let raw_boxes = project
+            .places
+            .areas
+            .get(area_name)
+            .with_context(|| format!("missing area '{area_name}' for task '{task_id}'"))?;
 
-    let mut boxes = Vec::new();
-    for raw in raw_boxes {
-        let mut b = Box3::from_bounds(*raw);
-        if task.expand != 0 {
-            b = Box3::from_bounds([
-                b.x - task.expand,
-                b.y,
-                b.z - task.expand,
-                b.east + task.expand,
-                b.top,
-                b.south + task.expand,
-            ]);
+        let size = if task_id.starts_with("phase_") {
+            16
+        } else if project.chunk_size > 0 {
+            project.chunk_size
+        } else {
+            16
+        };
+        let (y0, y1) = match (ay, project.chunk_size_y > 0) {
+            (Some(y), true) => (y, y.saturating_add(project.chunk_size_y - 1)),
+            _ => (i32::MIN, i32::MAX),
+        };
+        let col = Box3::new(
+            ax,
+            y0,
+            az,
+            ax.saturating_add(size - 1),
+            y1,
+            az.saturating_add(size - 1),
+        )?;
+
+        let mut out = Vec::new();
+        for raw in raw_boxes {
+            let mut b = Box3::from_bounds(*raw);
+            if task.expand != 0 {
+                b = Box3::from_bounds([
+                    b.x - task.expand,
+                    b.y,
+                    b.z - task.expand,
+                    b.east + task.expand,
+                    b.top,
+                    b.south + task.expand,
+                ]);
+            }
+            area_boxes.push(b);
+            if let Some(clipped) = b.intersect(&col) {
+                out.push(clipped);
+            }
         }
-        if let Some(clipped) = b.intersect(&col) {
-            boxes.push(clipped);
-        }
-    }
-    ensure!(
-        !boxes.is_empty(),
-        "chunkKey '{chunk_key}' does not overlap area '{area_name}'"
-    );
+        ensure!(
+            !out.is_empty(),
+            "chunkKey '{chunk_key}' does not overlap area '{area_name}'"
+        );
+        out
+    };
     Ok(SectionWork {
         task_id: task.id.clone(),
         kind: task.kind.clone(),
         boxes,
+        area_boxes,
         preserve: task.preserve.clone(),
+        block: task.block.clone(),
+        layers: task.layers,
+        placement: task.placement.clone(),
+        schem_mode: task.schem_mode.clone(),
+        schem_missing: task.schem_missing.clone(),
+        mine_blocks: task.mine_blocks.clone(),
+        collect_scaffold_after: task.collect_scaffold_after,
+        pickup_after: task.pickup_after,
+        dump_after: task.dump_after,
+        tree_zone_diameter: task.tree_zone_diameter,
+        script_path: task.script_path.clone(),
+        inline_script: task.inline_script.clone(),
+        params: task.params.clone(),
     })
 }
 
@@ -308,6 +488,34 @@ mod tests {
         assert_eq!(p.survival.keep["dirt"], 128);
         assert_eq!(p.survival.dump_free_slots_below, 2);
         assert!(p.survival.restock_enabled && p.survival.batch_base_trips);
+    }
+
+    #[test]
+    fn reads_the_main_chests_and_a_schematic_section() {
+        let p: super::Project = serde_json::from_str(r#"{"chunkSize":32,"places":{"toolChest":[1,2,3],"scaffoldChest":[4,5,6],
+            "extraBeds":[[7,8,9]]},"tasks":[{"id":"b","kind":"SCHEM_BUILD","placement":"hut"}],
+            "embeddedSchematics":[{"name":"hut","fileHash":"h","origin":[10,64,-10],"rotation":"CLOCKWISE_90"}],
+            "embeddedSchematicFiles":{"h":"AAAA"}}"#).unwrap();
+        assert_eq!(
+            (p.places.tool_chest, p.places.scaffold_chest),
+            (Some([1, 2, 3]), Some([4, 5, 6]))
+        );
+        assert_eq!(p.places.extra_beds, vec![[7, 8, 9]]);
+        let w = super::resolve_section_work(&p, "b/0,-32").unwrap();
+        assert_eq!(
+            (
+                w.boxes[0].x,
+                w.boxes[0].east,
+                w.boxes[0].z,
+                w.boxes[0].south
+            ),
+            (0, 31, -32, -1)
+        );
+        let s = &p.embedded_schematics[0];
+        assert_eq!(
+            (s.rotation.as_str(), s.mirror.as_str(), s.enabled),
+            ("CLOCKWISE_90", "NONE", true)
+        );
     }
 
     use super::*;

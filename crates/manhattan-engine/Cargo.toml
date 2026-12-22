@@ -22,6 +22,7 @@ uuid.workspace = true
 # This crate is a copy of the Engine in the Manhattan repository. Style lints are switched off here
 # rather than fixed in the sources, because every re-import would bring them back.
 [lints.clippy]
+chunks_exact_to_as_chunks = "allow"
 collapsible_if = "allow"
 collapsible_match = "allow"
 field_reassign_with_default = "allow"
@@ -36,3 +37,4 @@ too_many_arguments = "allow"
 type_complexity = "allow"
 unnecessary_cast = "allow"
 unnecessary_map_or = "allow"
+useless_conversion = "allow"
