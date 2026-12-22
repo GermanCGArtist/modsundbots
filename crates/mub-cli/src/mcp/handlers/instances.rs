@@ -28,10 +28,10 @@ pub async fn launch_profiles(state: &McpState, args: Value) -> Result<Value> {
             .get(acc_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Assigned account missing for '{}'", prof.name))?;
-        let acc = refresh_if_needed(&settings, &mut accounts, acc, prof.auto_restart).await?;
+        let acc =
+            refresh_if_needed(state, &settings, &mut accounts, acc, prof.auto_restart).await?;
         items.push((prof, acc));
     }
-    state.save_accounts(&accounts)?;
 
     let results = state
         .manager

@@ -34,7 +34,7 @@ pub async fn handle_account(
     paths: &AppPaths,
     settings: &LauncherSettings,
 ) -> Result<()> {
-    let mut store = AccountStore::load(&paths.accounts_file())?;
+    let store = AccountStore::load(&paths.accounts_file())?;
     match action {
         AccountAction::List => {
             if store.accounts.is_empty() {
@@ -79,27 +79,24 @@ pub async fn handle_account(
                 client.poll_device_code(&dev, role.into()).await?
             };
             println!("Signed in as {} ({})", acc.username, acc.mc_uuid);
-            store.upsert(acc);
-            store.save(&paths.accounts_file())?;
+            AccountStore::update(&paths.accounts_file(), |s| s.upsert(acc))?;
         }
         AccountAction::AddOffline { username, role } => {
             let acc = Account::new_offline(username, role.into());
-            println!("Added offline account {} ({})", acc.username, acc.id);
-            store.upsert(acc);
-            store.save(&paths.accounts_file())?;
+            let added = format!("Added offline account {} ({})", acc.username, acc.id);
+            AccountStore::update(&paths.accounts_file(), |s| s.upsert(acc))?;
+            println!("{added}");
         }
         AccountAction::Refresh { username_or_id } => {
             let acc = resolve_account_or_err(&store, &username_or_id)?.clone();
             let client = MsaAuthClient::new(&settings.msa_client_id);
             let refreshed = client.refresh_account(&acc).await?;
+            AccountStore::save_refreshed(&paths.accounts_file(), &refreshed)?;
             println!("Refreshed token for {}", refreshed.username);
-            store.upsert(refreshed);
-            store.save(&paths.accounts_file())?;
         }
         AccountAction::Remove { username_or_id } => {
             let id = resolve_account_or_err(&store, &username_or_id)?.id.clone();
-            store.remove(&id);
-            store.save(&paths.accounts_file())?;
+            AccountStore::update(&paths.accounts_file(), |s| s.remove(&id))?;
             println!("Removed account {id}");
         }
     }

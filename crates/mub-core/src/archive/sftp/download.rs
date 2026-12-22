@@ -450,6 +450,7 @@ fn sftp_job_dir_name(
     format!("sftp_job_{}", &hex_str[..12])
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_single_file(
     client: &SftpClient,
     remote_path: &str,
@@ -646,6 +647,7 @@ async fn download_single_file(
             let mut f = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
+                .truncate(false) // resuming: keep what is already on disk
                 .open(&part_path)
                 .await?;
             f.set_len(disk_offset).await?;
@@ -1446,13 +1448,11 @@ pub async fn download_and_archive_from_sftp(
             }
         }
 
-        if !was_cancelled {
-            if let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
-                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                    "Warning: failed to clean SFTP staging {}: {e}",
-                    batch_dir.display()
-                )));
-            }
+        if !was_cancelled && let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "Warning: failed to clean SFTP staging {}: {e}",
+                batch_dir.display()
+            )));
         }
 
         let _ = progress_tx.send(ArchiveProgressEvent::Completed {

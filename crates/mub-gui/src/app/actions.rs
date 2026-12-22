@@ -619,10 +619,9 @@ impl MubApp {
                 ReplaysAction::Rescan => self.trigger_replay_scan(ctx),
                 ReplaysAction::ToggleAutoSplice => {
                     self.settings.replay_auto_splice = !self.settings.replay_auto_splice;
-                    if let Err(e) = self.settings.save(&self.paths.settings_file()) {
+                    if let Err(e) = self.try_save_settings() {
                         self.push_toast(ToastTone::Danger, format!("Failed to save settings: {e}"));
                     } else {
-                        self.refresh_settings_mtime();
                         self.push_toast(
                             ToastTone::Focus,
                             if self.settings.replay_auto_splice {

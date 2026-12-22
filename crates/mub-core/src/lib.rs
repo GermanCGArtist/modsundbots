@@ -20,6 +20,7 @@ pub mod profile;
 pub mod replay;
 pub mod running;
 pub mod servers;
+pub mod store_file;
 pub mod telemetry;
 pub mod updater;
 pub mod window;
@@ -120,6 +121,7 @@ pub use servers::{
     parent_panel_path, strip_ansi_codes,
 };
 pub use soho;
+pub use store_file::{Recovered, load_or_recover};
 pub use telemetry::{
     BotActivity, BotPosition, BotTelemetry, BotTelemetryFile, LogSummary, TelemetrySource,
     extract_log_telemetry, merge_bot_telemetry, read_all_inprogress_replay_sidecars,

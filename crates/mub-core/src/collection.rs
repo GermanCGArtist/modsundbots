@@ -66,15 +66,11 @@ pub struct BotCollectionStore {
 
 impl BotCollectionStore {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        crate::store_file::load(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        crate::fs_util::atomic_write_json(path, self)
+        crate::store_file::save(path, self)
     }
 
     pub fn get(&self, id: &str) -> Option<&BotCollection> {

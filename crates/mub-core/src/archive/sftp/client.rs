@@ -446,8 +446,8 @@ impl SftpClient {
             let guard = self.conn.read().await;
             Arc::clone(&guard.disconnect_reason)
         };
-        let reason = reason_lock.lock().ok().and_then(|g| g.clone());
-        reason
+
+        reason_lock.lock().ok().and_then(|g| g.clone())
     }
 
     /// Re-establish the SSH/SFTP session if no other caller has already rotated past `failed_generation`.

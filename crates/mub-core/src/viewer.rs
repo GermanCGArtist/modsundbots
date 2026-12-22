@@ -137,10 +137,10 @@ impl Viewers {
         self.open.insert(key, o);
     }
     fn command(&mut self, cmd: Action) {
-        if let Some(r) = &self.renderer {
-            if r.commands.try_send(cmd).is_err() {
-                self.fail("Renderer control connection lost");
-            }
+        if let Some(r) = &self.renderer
+            && r.commands.try_send(cmd).is_err()
+        {
+            self.fail("Renderer control connection lost");
         }
     }
     fn fail(&mut self, msg: &str) {
@@ -176,16 +176,16 @@ impl Viewers {
             if let Some(key) = msg.strip_prefix("closed ") {
                 self.open.remove(key);
             }
-            if let Some(key) = msg.strip_prefix("failed ") {
-                if let Some(o) = self.open.remove(key) {
-                    let detail = key
-                        .strip_prefix("bot-")
-                        .and_then(|id| mgr.snapshot(id))
-                        .map(|s| s.last_message)
-                        .unwrap_or_default();
-                    self.errors
-                        .push(format!("{} lost the viewer connection. {detail}", o.name));
-                }
+            if let Some(key) = msg.strip_prefix("failed ")
+                && let Some(o) = self.open.remove(key)
+            {
+                let detail = key
+                    .strip_prefix("bot-")
+                    .and_then(|id| mgr.snapshot(id))
+                    .map(|s| s.last_message)
+                    .unwrap_or_default();
+                self.errors
+                    .push(format!("{} lost the viewer connection. {detail}", o.name));
             }
         }
         if self.open.is_empty() {
@@ -236,14 +236,14 @@ impl Viewers {
                 if mgr.is_running(id) {
                     continue;
                 }
-                if let Some(s) = mgr.snapshot(id) {
-                    if !s.state.is_active() {
-                        if matches!(s.state, manhattan_engine::BotRunState::Error) {
-                            self.errors
-                                .push(format!("{} stopped. {}", s.username, s.last_message));
-                        }
-                        self.close(key);
+                if let Some(s) = mgr.snapshot(id)
+                    && !s.state.is_active()
+                {
+                    if matches!(s.state, manhattan_engine::BotRunState::Error) {
+                        self.errors
+                            .push(format!("{} stopped. {}", s.username, s.last_message));
                     }
+                    self.close(key);
                 }
             }
         }

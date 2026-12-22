@@ -23,7 +23,9 @@ pub fn auto_restart_backoff_secs(attempt: u32) -> u64 {
 /// Detect Minecraft log lines indicating an invalid/expired session or client-restart auth error.
 pub fn detect_session_restart_error(line: &str) -> Option<&'static str> {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with("[MUB]") {
+    // Chat is logged as "... [CHAT] <Player> text" (newlines escaped). Players must not be able to
+    // trigger a restart by writing one of the phrases below.
+    if trimmed.is_empty() || trimmed.starts_with("[MUB]") || trimmed.contains("[CHAT]") {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -46,16 +48,16 @@ pub fn detect_session_restart_error(line: &str) -> Option<&'static str> {
     }
 }
 
-struct ScheduledRestart {
-    restart_gen: u64,
-    attempt: u32,
-    ctx: AutoRestartContext,
-    old_pid: Option<u32>,
+pub(super) struct ScheduledRestart {
+    pub restart_gen: u64,
+    pub attempt: u32,
+    pub ctx: AutoRestartContext,
+    pub old_pid: Option<u32>,
     old_child: Option<Child>,
 }
 
 /// Shared auto-restart transition helper (used by both log-line session triggers and exit/wait failures).
-fn transition_to_restart(
+pub(super) fn transition_to_restart(
     entry: &mut RunningEntry,
     reason: String,
     log_action: &str,
@@ -162,7 +164,7 @@ impl InstanceManager {
                         let rf = running_file.clone();
                         let pid_str = profile_id.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            RunningStore::remove(&rf, &pid_str, p);
+                            RunningStore::remove(&rf, &pid_str, p)
                         })
                         .await;
                     }
@@ -265,10 +267,9 @@ impl InstanceManager {
                 if let Some(p) = pid {
                     let rf = running_file.clone();
                     let pid_str = profile_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        RunningStore::remove(&rf, &pid_str, p);
-                    })
-                    .await;
+                    let _ =
+                        tokio::task::spawn_blocking(move || RunningStore::remove(&rf, &pid_str, p))
+                            .await;
                 }
                 if let Some(sched) = restart_task {
                     mgr.spawn_auto_restart(
@@ -319,11 +320,12 @@ impl InstanceManager {
                     let prof = ProfileStore::load(&paths_for_load.profiles_file())
                         .ok()
                         .and_then(|s| s.get(&pid_for_load).cloned());
-                    let accs = AccountStore::load(&paths_for_load.accounts_file()).ok();
+                    let accs = AccountStore::load(&paths_for_load.accounts_file())
+                        .map_err(|e| e.to_string());
                     (prof, accs)
                 })
                 .await
-                .unwrap_or((None, None));
+                .unwrap_or_else(|e| (None, Err(e.to_string())));
 
                 if let Some(p) = fresh_prof {
                     ctx.profile = p;
@@ -344,11 +346,27 @@ impl InstanceManager {
                     return;
                 }
 
-                if let Some(acc_store) = &fresh_acc_store
-                    && let Some(acc_id) = ctx.profile.account_id.as_deref()
-                    && let Some(fresh_acc) = acc_store.get(acc_id)
-                {
-                    ctx.account = fresh_acc.clone();
+                match &fresh_acc_store {
+                    Ok(acc_store) => {
+                        if let Some(acc_id) = ctx.profile.account_id.as_deref()
+                            && let Some(fresh_acc) = acc_store.get(acc_id)
+                        {
+                            ctx.account = fresh_acc.clone();
+                        }
+                    }
+                    Err(e) => {
+                        let mut map = mgr.inner.write().await;
+                        if let Some(entry) = map.get_mut(&profile_id)
+                            && entry.generation == restart_gen
+                        {
+                            push_log(
+                                &mut entry.status,
+                                format!(
+                                    "[MUB] Warning: could not read the accounts file ({e}); using the login from the last launch."
+                                ),
+                            );
+                        }
+                    }
                 }
 
                 if ctx.account.is_msa()
@@ -373,49 +391,30 @@ impl InstanceManager {
                         }
                     }
 
-                    let mut acc_store = fresh_acc_store.unwrap_or_default();
-                    let acc_id = ctx.account.id.clone();
-                    if acc_store.get(&acc_id).is_none() {
-                        acc_store.upsert(ctx.account.clone());
-                    }
-                    let refresh_res = if force_refresh {
+                    let refresh_res =
                         crate::account::MsaAuthClient::new(&ctx.settings.msa_client_id)
                             .refresh_account(&ctx.account)
-                            .await
-                            .map(|r| {
-                                acc_store.upsert(r.clone());
-                                (r, true)
-                            })
-                    } else {
-                        acc_store
-                            .ensure_fresh_account(
-                                &acc_id,
-                                &ctx.settings.msa_client_id,
-                                Some(AUTO_RESTART_PROACTIVE_REFRESH_HOURS),
-                            )
-                            .await
-                    };
+                            .await;
 
                     match refresh_res {
-                        Ok((refreshed, changed)) => {
-                            ctx.account = refreshed;
-                            if changed {
-                                let acc_path = ctx.paths.accounts_file();
-                                let save_res =
-                                    tokio::task::spawn_blocking(move || acc_store.save(&acc_path))
-                                        .await;
-                                if let Ok(Err(e)) = save_res {
-                                    let mut map = mgr.inner.write().await;
-                                    if let Some(e_entry) = map.get_mut(&profile_id)
-                                        && e_entry.generation == restart_gen
-                                    {
-                                        push_log(
-                                            &mut e_entry.status,
-                                            format!(
-                                                "[MUB] Warning: failed to persist refreshed token: {e}"
-                                            ),
-                                        );
-                                    }
+                        Ok(refreshed) => {
+                            ctx.account = refreshed.clone();
+                            let acc_path = ctx.paths.accounts_file();
+                            let save_res = tokio::task::spawn_blocking(move || {
+                                AccountStore::save_refreshed(&acc_path, &refreshed)
+                            })
+                            .await;
+                            if let Ok(Err(e)) = save_res {
+                                let mut map = mgr.inner.write().await;
+                                if let Some(entry) = map.get_mut(&profile_id)
+                                    && entry.generation == restart_gen
+                                {
+                                    push_log(
+                                        &mut entry.status,
+                                        format!(
+                                            "[MUB] Warning: failed to persist refreshed token: {e}"
+                                        ),
+                                    );
                                 }
                             }
                         }

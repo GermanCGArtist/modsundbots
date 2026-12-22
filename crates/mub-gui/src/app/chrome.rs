@@ -661,7 +661,8 @@ impl MubApp {
                         "type command or profile name...",
                         496.0,
                     );
-                    let already_focused = ctx.data(|d| d.get_temp::<bool>(cmd_focus_id).unwrap_or(false));
+                    let already_focused =
+                        ctx.data(|d| d.get_temp::<bool>(cmd_focus_id).unwrap_or(false));
                     if !already_focused {
                         resp.request_focus();
                         ctx.data_mut(|d| d.insert_temp(cmd_focus_id, true));

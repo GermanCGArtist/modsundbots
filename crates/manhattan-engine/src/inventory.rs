@@ -1,9 +1,9 @@
 //! Live player inventory, enchantment/mob-effect tracking, tool selection, and block supply lookup.
 
 use crate::protocol::{MOB_EFFECT_HASTE, MOB_EFFECT_MINING_FATIGUE};
-use crate::registry::{break_ticks, item_info, ToolKind};
+use crate::registry::{ToolKind, break_ticks, item_info};
 use crate::wire::{num, read_i16, read_u8};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 const COMP_MAX_STACK_SIZE: usize = 1;
 const COMP_MAX_DAMAGE: usize = 2;
@@ -101,7 +101,11 @@ impl Inventory {
 
     pub fn apply_container_close(&mut self, mut data: &[u8]) -> Result<()> {
         let cid = num(&mut data)?;
-        if self.open_container.as_ref().is_some_and(|c| c.id == cid || cid == 0) {
+        if self
+            .open_container
+            .as_ref()
+            .is_some_and(|c| c.id == cid || cid == 0)
+        {
             self.open_container = None;
         }
         Ok(())
@@ -174,7 +178,8 @@ impl Inventory {
                 if slot >= 0 {
                     let u = slot as usize;
                     if u < oc.slots.len() {
-                        let (stack, _patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+                        let (stack, _patch_ok) =
+                            decode_item_stack(&mut data, self.efficiency_ench_id)?;
                         oc.slots[u] = stack;
                         if u >= oc.slot_count {
                             let pk = u - oc.slot_count;
@@ -487,12 +492,17 @@ impl Inventory {
 
     /// Items in the main inventory, hotbar and offhand.
     pub fn count_player_items(&self) -> u32 {
-        (9..=45).filter_map(|i| self.slots.get(i).and_then(|s| s.as_ref())).map(|s| s.count).sum()
+        (9..=45)
+            .filter_map(|i| self.slots.get(i).and_then(|s| s.as_ref()))
+            .map(|s| s.count)
+            .sum()
     }
 
     /// Empty slots of the main inventory and hotbar.
     pub fn free_player_slots(&self) -> u32 {
-        (9..=44).filter(|&i| self.slots.get(i).is_none_or(|s| s.is_none())).count() as u32
+        (9..=44)
+            .filter(|&i| self.slots.get(i).is_none_or(|s| s.is_none()))
+            .count() as u32
     }
 
     /// The best item in the open container for one of `kinds` (see count_kind): the highest tier of a tool
@@ -502,7 +512,9 @@ impl Inventory {
         let mut best: Option<(u32, i16, &'static str)> = None;
         for (idx, slot) in oc.slots.iter().take(oc.slot_count).enumerate() {
             let Some(st) = slot else { continue };
-            let Some(info) = item_info(st.item_id) else { continue };
+            let Some(info) = item_info(st.item_id) else {
+                continue;
+            };
             let cat = tool_category(info.name);
             let score = kinds.iter().find_map(|k| {
                 let k = k.strip_prefix("minecraft:").unwrap_or(k);
@@ -534,10 +546,14 @@ impl Inventory {
                 .and_then(|s| s.as_ref())
                 .or_else(|| self.slots.get(9 + pk).and_then(|s| s.as_ref()));
             let Some(st) = st_opt else { continue };
-            let Some(info) = item_info(st.item_id) else { continue };
+            let Some(info) = item_info(st.item_id) else {
+                continue;
+            };
             if !is_dumpable_item(st)
                 || matches!(info.name, "bow" | "crossbow" | "arrow" | "spectral_arrow")
-                || keep.iter().any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == info.name)
+                || keep
+                    .iter()
+                    .any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == info.name)
             {
                 continue;
             }
@@ -556,7 +572,9 @@ impl Inventory {
                 is_dumpable_item(st)
                     && item_info(st.item_id).is_some_and(|i| {
                         !matches!(i.name, "bow" | "crossbow" | "arrow" | "spectral_arrow")
-                            && !keep.iter().any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == i.name)
+                            && !keep
+                                .iter()
+                                .any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == i.name)
                     })
             })
     }
@@ -652,8 +670,7 @@ impl Inventory {
 
     fn find_matching_slot(&self, pred: impl Fn(&str) -> bool) -> Option<SlotChoice> {
         let is_ok = |st: &SlotItem| {
-            item_info(st.item_id)
-                .is_some_and(|info| info.is_solid_placeable && pred(info.name))
+            item_info(st.item_id).is_some_and(|info| info.is_solid_placeable && pred(info.name))
         };
         let held = self.held_hotbar.min(8);
         if self.hotbar_item(held).is_some_and(is_ok) {
@@ -804,7 +821,11 @@ pub fn tool_tier(name: &str) -> u32 {
 }
 
 fn good_food(name: &str, is_food: bool) -> bool {
-    is_food && !matches!(name, "rotten_flesh" | "spider_eye" | "poisonous_potato" | "pufferfish" | "chorus_fruit")
+    is_food
+        && !matches!(
+            name,
+            "rotten_flesh" | "spider_eye" | "poisonous_potato" | "pufferfish" | "chorus_fruit"
+        )
 }
 
 #[cfg(test)]
@@ -883,8 +904,16 @@ mod tests {
     fn counts_kinds_at_any_tier_and_takes_the_best_tier_there_is() {
         let mut inv = Inventory::default();
         let id = |n: &str| find_item_by_name(n).unwrap().id;
-        inv.slots[36] = Some(SlotItem { item_id: id("stone_pickaxe"), count: 1, efficiency: 0 });
-        inv.slots[10] = Some(SlotItem { item_id: id("bread"), count: 5, efficiency: 0 });
+        inv.slots[36] = Some(SlotItem {
+            item_id: id("stone_pickaxe"),
+            count: 1,
+            efficiency: 0,
+        });
+        inv.slots[10] = Some(SlotItem {
+            item_id: id("bread"),
+            count: 5,
+            efficiency: 0,
+        });
         assert_eq!(inv.count_kind("diamond_pickaxe"), 1);
         assert_eq!(inv.count_kind("diamond_sword"), 0);
         assert_eq!(inv.count_kind("food"), 5);
@@ -906,13 +935,36 @@ mod tests {
         let tuff = find_item_by_name("tuff").unwrap().id;
         let sapling = find_item_by_name("oak_sapling").unwrap().id;
 
-        inv.slots[36] = Some(SlotItem { item_id: dpick, count: 1, efficiency: 0 });
-        inv.slots[10] = Some(SlotItem { item_id: isword, count: 1, efficiency: 0 });
-        inv.slots[11] = Some(SlotItem { item_id: gapple, count: 2, efficiency: 0 });
-        inv.slots[37] = Some(SlotItem { item_id: bread, count: 12, efficiency: 0 });
-        inv.slots[12] = Some(SlotItem { item_id: tuff, count: 64, efficiency: 0 });
+        inv.slots[36] = Some(SlotItem {
+            item_id: dpick,
+            count: 1,
+            efficiency: 0,
+        });
+        inv.slots[10] = Some(SlotItem {
+            item_id: isword,
+            count: 1,
+            efficiency: 0,
+        });
+        inv.slots[11] = Some(SlotItem {
+            item_id: gapple,
+            count: 2,
+            efficiency: 0,
+        });
+        inv.slots[37] = Some(SlotItem {
+            item_id: bread,
+            count: 12,
+            efficiency: 0,
+        });
+        inv.slots[12] = Some(SlotItem {
+            item_id: tuff,
+            count: 64,
+            efficiency: 0,
+        });
 
-        assert!(matches!(inv.best_weapon(), Some(SlotChoice::SwapFromInv { inv_slot: 10, .. })));
+        assert!(matches!(
+            inv.best_weapon(),
+            Some(SlotChoice::SwapFromInv { inv_slot: 10, .. })
+        ));
         assert_eq!(inv.find_food(20.0), Some((SlotChoice::Hotbar(1), false)));
 
         // Open generic_9x3 chest (cid=3, menu=2 => 27 slots + 36 player slots)
@@ -924,7 +976,11 @@ mod tests {
 
         // Populate chest with 1 sapling in slot 0 and 1 tuff in slot 26; slot 1..=25 empty.
         let oc = inv.open_container.as_mut().unwrap();
-        oc.slots[0] = Some(SlotItem { item_id: sapling, count: 64, efficiency: 0 });
+        oc.slots[0] = Some(SlotItem {
+            item_id: sapling,
+            count: 64,
+            efficiency: 0,
+        });
         oc.slots[27 + (12 - 9)] = inv.slots[12];
         assert!(inv.has_dumpable_player_items());
         let dump_choice = inv.find_dumpable_player_slot_in_container().unwrap();

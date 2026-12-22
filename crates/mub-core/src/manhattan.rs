@@ -151,8 +151,8 @@ pub async fn start_manhattan_bot_with_account(
     let (fresh, refreshed) = accounts
         .ensure_fresh_account(launch.account_id, launch.msa_client_id, Some(1))
         .await?;
-    if refreshed {
-        let _ = accounts.save(accounts_path);
+    if refreshed && let Err(e) = AccountStore::save_refreshed(accounts_path, &fresh) {
+        tracing::warn!(error = %e, account = %fresh.username, "Failed saving refreshed token");
     }
     let identity = account_to_bot_identity(&fresh)?;
     let cfg = BotRunConfig {

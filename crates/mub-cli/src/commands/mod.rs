@@ -63,7 +63,7 @@ pub async fn resolve_account_for_launch(
         .await?;
     if refreshed {
         println!("Refreshed MSA token for {}...", acc.username);
-        acc_store.save(&paths.accounts_file())?;
+        AccountStore::save_refreshed(&paths.accounts_file(), &acc)?;
     }
     Ok(acc)
 }

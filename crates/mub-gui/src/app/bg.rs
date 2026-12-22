@@ -32,16 +32,14 @@ impl MubApp {
                         ToastTone::Player
                     };
                     self.push_toast(tone, format!("Signed in as {}", acc.username));
-                    self.accounts.upsert(acc);
-                    self.save_accounts();
+                    self.update_accounts(|s| s.upsert(acc.clone()));
                 }
                 BgEvent::AccountRefreshed(acc) => {
                     self.push_toast(
                         ToastTone::Mr,
                         format!("Refreshed token for {}", acc.username),
                     );
-                    self.accounts.upsert(acc);
-                    self.save_accounts();
+                    self.save_refreshed_account(acc);
                 }
                 BgEvent::StatusSnapshot(list) => {
                     self.statuses.clear();
@@ -403,31 +401,51 @@ impl MubApp {
         self.last_store_check = Instant::now();
 
         let acc_m = file_mtime(&self.paths.accounts_file());
-        if acc_m != self.accounts_mtime {
+        if acc_m != self.accounts_mtime || !self.can_save.accounts {
             self.accounts_mtime = acc_m;
-            if let Ok(loaded) = AccountStore::load(&self.paths.accounts_file()) {
+            let loaded = AccountStore::load(&self.paths.accounts_file());
+            let was_ok = std::mem::replace(&mut self.can_save.accounts, loaded.is_ok());
+            if was_ok && let Err(e) = &loaded {
+                self.report_load_error("accounts", e);
+            }
+            if let Ok(loaded) = loaded {
                 self.accounts = loaded;
             }
         }
         let prof_m = file_mtime(&self.paths.profiles_file());
-        if prof_m != self.profiles_mtime {
+        if prof_m != self.profiles_mtime || !self.can_save.profiles {
             self.profiles_mtime = prof_m;
-            if let Ok(loaded) = ProfileStore::load(&self.paths.profiles_file()) {
+            let loaded = ProfileStore::load(&self.paths.profiles_file());
+            let was_ok = std::mem::replace(&mut self.can_save.profiles, loaded.is_ok());
+            if was_ok && let Err(e) = &loaded {
+                self.report_load_error("profiles", e);
+            }
+            if let Ok(loaded) = loaded {
                 self.profiles = loaded;
                 self.mod_count_cache.clear();
             }
         }
         let col_m = file_mtime(&self.paths.collections_file());
-        if col_m != self.collections_mtime {
+        if col_m != self.collections_mtime || !self.can_save.collections {
             self.collections_mtime = col_m;
-            if let Ok(loaded) = BotCollectionStore::load(&self.paths.collections_file()) {
+            let loaded = BotCollectionStore::load(&self.paths.collections_file());
+            let was_ok = std::mem::replace(&mut self.can_save.collections, loaded.is_ok());
+            if was_ok && let Err(e) = &loaded {
+                self.report_load_error("collections", e);
+            }
+            if let Ok(loaded) = loaded {
                 self.collections = loaded;
             }
         }
         let set_m = file_mtime(&self.paths.settings_file());
-        if set_m != self.settings_mtime {
+        if set_m != self.settings_mtime || !self.can_save.settings {
             self.settings_mtime = set_m;
-            if let Ok(loaded) = LauncherSettings::load(&self.paths.settings_file()) {
+            let loaded = LauncherSettings::load(&self.paths.settings_file());
+            let was_ok = std::mem::replace(&mut self.can_save.settings, loaded.is_ok());
+            if was_ok && let Err(e) = &loaded {
+                self.report_load_error("settings", e);
+            }
+            if let Ok(loaded) = loaded {
                 let next_theme = ThemePreset::from_id(&loaded.theme_palette);
                 self.theme_preset = next_theme;
                 theme::apply_appearance(ctx, next_theme, &loaded);
@@ -440,6 +458,15 @@ impl MubApp {
                 self.mods_view.invalidate_catalog();
             }
         }
+    }
+
+    fn report_load_error(&mut self, what: &str, error: &mub_core::MubError) {
+        self.push_toast(
+            ToastTone::Danger,
+            format!(
+                "The {what} file can no longer be read ({error}). Changes are not saved until it is fixed."
+            ),
+        );
     }
 
     pub fn spawn_check_all_updates(&mut self, ctx: &egui::Context) {

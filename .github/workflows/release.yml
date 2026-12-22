@@ -14,7 +14,24 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      os: '["windows-latest", "ubuntu-latest"]'
+
+  # On its own, because GitHub often has no free macOS runner and cancels the job. That must not hold up the
+  # Windows and Linux release; rerun the failed jobs to add the macOS builds later.
+  checks-macos:
+    name: Checks (macOS)
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      os: '["macos-latest"]'
+
   build-windows:
+    needs: checks
     # These Windows release assets are built and published locally.
     if: ${{ (inputs.tag || github.ref_name) != 'v0.10.9' && (inputs.tag || github.ref_name) != 'v0.10.11' && (inputs.tag || github.ref_name) != 'v0.10.12' && (inputs.tag || github.ref_name) != 'v0.10.13' && (inputs.tag || github.ref_name) != 'v0.10.14' && (inputs.tag || github.ref_name) != 'v0.10.16' }}
     name: Build Windows (x86_64)
@@ -71,6 +88,7 @@ jobs:
           }
 
   build-macos:
+    needs: checks-macos
     name: Build macOS (${{ matrix.target }})
     runs-on: macos-latest
     strategy:
@@ -166,6 +184,7 @@ jobs:
           fi
 
   build-linux:
+    needs: checks
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
     steps:

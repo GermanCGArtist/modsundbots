@@ -131,12 +131,13 @@ impl View {
                 ..
             } => self.drag = state == ElementState::Pressed,
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some((x, y)) = self.cursor {
-                    if self.free && self.drag {
-                        self.angles[0] += (position.x - x) as f32 * 0.18;
-                        self.angles[1] =
-                            (self.angles[1] + (position.y - y) as f32 * 0.18).clamp(-89., 89.);
-                    }
+                if let Some((x, y)) = self.cursor
+                    && self.free
+                    && self.drag
+                {
+                    self.angles[0] += (position.x - x) as f32 * 0.18;
+                    self.angles[1] =
+                        (self.angles[1] + (position.y - y) as f32 * 0.18).clamp(-89., 89.);
                 }
                 self.cursor = Some((position.x, position.y));
             }
@@ -183,16 +184,17 @@ impl View {
         true
     }
     pub fn pause(&mut self) {
-        if !self.waiting && !self.paused {
-            if let Some(tx) = &self.link {
-                self.paused = tx
-                    .try_send(Request {
-                        center: None,
-                        radius: 0,
-                    })
-                    .is_ok();
-                self.waiting = self.paused;
-            }
+        if !self.waiting
+            && !self.paused
+            && let Some(tx) = &self.link
+        {
+            self.paused = tx
+                .try_send(Request {
+                    center: None,
+                    radius: 0,
+                })
+                .is_ok();
+            self.waiting = self.paused;
         }
     }
     pub fn draw(&mut self, g: &Gpu) {
@@ -223,15 +225,15 @@ impl View {
             self.eye = self.interpolated() + Vec3::Y * 1.62;
             self.angles = self.frame.angles;
         }
-        if let Some(tx) = &self.link {
-            if !self.waiting {
-                self.waiting = tx
-                    .try_send(Request {
-                        center: self.free.then(|| column(self.eye)),
-                        radius: self.options.radius,
-                    })
-                    .is_ok();
-            }
+        if let Some(tx) = &self.link
+            && !self.waiting
+        {
+            self.waiting = tx
+                .try_send(Request {
+                    center: self.free.then(|| column(self.eye)),
+                    radius: self.options.radius,
+                })
+                .is_ok();
         }
         self.terrain.pump(&g.device);
         let size = self.win.inner_size();

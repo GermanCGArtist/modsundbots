@@ -206,10 +206,10 @@ pub async fn start_bot_collection(state: &McpState, args: Value) -> Result<Value
             skipped.push(json!({ "profile": prof.name, "reason": "assigned account missing" }));
             continue;
         };
-        let acc = refresh_if_needed(&settings, &mut accounts, acc, prof.auto_restart).await?;
+        let acc =
+            refresh_if_needed(state, &settings, &mut accounts, acc, prof.auto_restart).await?;
         items.push((prof.clone(), acc));
     }
-    state.save_accounts(&accounts)?;
 
     if let Some(c) = cols.get_mut(&col.id) {
         c.last_started_at = Some(chrono::Utc::now());

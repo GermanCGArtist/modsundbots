@@ -1,9 +1,9 @@
 //! 20 Hz physics stepper, collision guard, and 3D A* pathfinder.
 
+use crate::fasthash::FxHashMap;
 use crate::protocol::Pose;
 use crate::world::World;
 use std::cmp::Ordering;
-use crate::fasthash::FxHashMap;
 use std::collections::{BinaryHeap, VecDeque};
 
 /// Half the player box width (0.6), less a hair so a box exactly touching a block face does not collide. A
@@ -109,7 +109,11 @@ where
 
     let start_h = heuristic(start.0, start.1, start.2);
     nodes.insert(start, (0, start));
-    open.push(Node { f: start_h, g: 0, pos: start });
+    open.push(Node {
+        f: start_h,
+        g: 0,
+        pos: start,
+    });
 
     let mut best_partial = start;
     let mut best_partial_h = start_h;
@@ -279,7 +283,11 @@ fn push_neighbor<H: Fn(i32, i32, i32) -> i32>(
     if cand_g < slot.0 {
         *slot = (cand_g, cur);
         let f = cand_g + heuristic(next.0, next.1, next.2);
-        open.push(Node { f, g: cand_g, pos: next });
+        open.push(Node {
+            f,
+            g: cand_g,
+            pos: next,
+        });
     }
 }
 
@@ -431,7 +439,11 @@ impl Stepper {
                 let y = pose.xyz[1];
                 let x_first = (nx - pose.xyz[0]).abs() >= (nz - pose.xyz[2]).abs();
                 let (mut cx, mut cz) = (pose.xyz[0], pose.xyz[2]);
-                for axis_x in if x_first { [true, false] } else { [false, true] } {
+                for axis_x in if x_first {
+                    [true, false]
+                } else {
+                    [false, true]
+                } {
                     if axis_x {
                         if aabb_clear(world, nx, y, cz) {
                             cx = nx;
@@ -518,7 +530,8 @@ impl Stepper {
             let tx = f64::from(wx) + 0.5;
             let tz = f64::from(wz) + 0.5;
             let dist = ((tx - pose.xyz[0]).powi(2) + (tz - pose.xyz[2]).powi(2)).sqrt();
-            let y_ok = (pose.xyz[1] - f64::from(wy)).abs() <= if self.in_water { 0.45 } else { 0.15 };
+            let y_ok =
+                (pose.xyz[1] - f64::from(wy)).abs() <= if self.in_water { 0.45 } else { 0.15 };
             if dist <= 0.22 && y_ok && (self.on_ground || self.in_water) {
                 if self.on_ground {
                     pose.xyz[1] = f64::from(wy);
@@ -584,7 +597,13 @@ mod tests {
                     }
                 }
                 sections[0] = SectionStorage::Blocks(arr);
-                world.chunks.insert((cx, cz), ChunkColumn { min_y: -64, sections });
+                world.chunks.insert(
+                    (cx, cz),
+                    ChunkColumn {
+                        min_y: -64,
+                        sections,
+                    },
+                );
             }
         }
         world
@@ -605,7 +624,13 @@ mod tests {
                     }
                 }
                 sections[0] = SectionStorage::Blocks(arr);
-                world.chunks.insert((cx, cz), ChunkColumn { min_y: -64, sections });
+                world.chunks.insert(
+                    (cx, cz),
+                    ChunkColumn {
+                        min_y: -64,
+                        sections,
+                    },
+                );
             }
         }
         // a wall across the way with a gap at the far end
@@ -626,7 +651,10 @@ mod tests {
             );
             len = p.map_or(0, |p| p.len());
         }
-        println!("find_path: {:.2} ms per search, path {len}", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+        println!(
+            "find_path: {:.2} ms per search, path {len}",
+            t.elapsed().as_secs_f64() * 1000.0 / 50.0
+        );
     }
 
     #[test]
@@ -649,9 +677,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(path.last().copied(), Some((5, -59, 0)));
-        assert!(!path.iter().any(|&(x, _, z)| x == 3 && (-2..=2).contains(&z)));
+        assert!(
+            !path
+                .iter()
+                .any(|&(x, _, z)| x == 3 && (-2..=2).contains(&z))
+        );
 
-        let mut pose = Pose { xyz: [0.5, -60.0, 0.5], angles: [0.0, 0.0] };
+        let mut pose = Pose {
+            xyz: [0.5, -60.0, 0.5],
+            angles: [0.0, 0.0],
+        };
         let mut stepper = Stepper::default();
         stepper.set_path(path);
         for _ in 0..200 {
@@ -677,8 +712,12 @@ mod tests {
     #[test]
     fn avoids_lava_and_walks_through_torch() {
         let mut world = flat_test_world();
-        let lava = crate::registry::find_block_by_name("lava").unwrap().start_id;
-        let torch = crate::registry::find_block_by_name("wall_torch").unwrap().start_id;
+        let lava = crate::registry::find_block_by_name("lava")
+            .unwrap()
+            .start_id;
+        let torch = crate::registry::find_block_by_name("wall_torch")
+            .unwrap()
+            .start_id;
         world.set_block(1, -60, 0, lava);
         world.set_block(2, -60, 1, torch);
 
@@ -712,7 +751,10 @@ mod tests {
         .unwrap();
         assert_eq!(path.last().copied(), Some((10, -60, 0)));
 
-        let mut pose = Pose { xyz: [0.5, -60.0, 0.5], angles: [0.0, 0.0] };
+        let mut pose = Pose {
+            xyz: [0.5, -60.0, 0.5],
+            angles: [0.0, 0.0],
+        };
         let mut stepper = Stepper::default();
         stepper.set_path(path);
         for _ in 0..200 {
@@ -733,7 +775,10 @@ mod tests {
             for cz in (1096 >> 4)..=(1112 >> 4) {
                 world.chunks.insert(
                     (cx, cz),
-                    ChunkColumn { min_y: -64, sections: (0..24).map(|_| SectionStorage::Uniform(0)).collect() },
+                    ChunkColumn {
+                        min_y: -64,
+                        sections: (0..24).map(|_| SectionStorage::Uniform(0)).collect(),
+                    },
                 );
             }
         }
@@ -751,9 +796,21 @@ mod tests {
     #[test]
     fn climbs_the_trench_hill_steps() {
         let world = trench_hill_world();
-        let path = vec![(3412, 64, 1103), (3411, 65, 1103), (3410, 66, 1103), (3409, 67, 1103)];
-        for start in [[3412.7, 64.0, 1103.8], [3412.5, 64.0, 1103.5], [3412.2, 64.0, 1103.6]] {
-            let mut pose = Pose { xyz: start, angles: [0.0, 0.0] };
+        let path = vec![
+            (3412, 64, 1103),
+            (3411, 65, 1103),
+            (3410, 66, 1103),
+            (3409, 67, 1103),
+        ];
+        for start in [
+            [3412.7, 64.0, 1103.8],
+            [3412.5, 64.0, 1103.5],
+            [3412.2, 64.0, 1103.6],
+        ] {
+            let mut pose = Pose {
+                xyz: start,
+                angles: [0.0, 0.0],
+            };
             let mut stepper = Stepper::default();
             stepper.on_ground = true;
             stepper.set_path(path.clone());
@@ -764,7 +821,11 @@ mod tests {
                 }
             }
             assert!(
-                (pose.xyz[0].floor() as i32, pose.xyz[1].floor() as i32, pose.xyz[2].floor() as i32) == (3409, 67, 1103),
+                (
+                    pose.xyz[0].floor() as i32,
+                    pose.xyz[1].floor() as i32,
+                    pose.xyz[2].floor() as i32
+                ) == (3409, 67, 1103),
                 "from {:?} stuck at {:?}, next {:?}",
                 start,
                 pose.xyz,
@@ -773,11 +834,12 @@ mod tests {
         }
     }
 
-
     #[test]
     fn steps_from_off_centre_into_a_pool() {
         let mut world = flat_test_world();
-        let water = crate::registry::find_block_by_name("water").unwrap().start_id;
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
         for x in -10..=20 {
             for z in -10..=20 {
                 world.set_block(x, -61, z, 9);
@@ -791,7 +853,10 @@ mod tests {
                 }
             }
         }
-        let mut pose = Pose { xyz: [4.5, -60.0, 4.879], angles: [0.0, 0.0] };
+        let mut pose = Pose {
+            xyz: [4.5, -60.0, 4.879],
+            angles: [0.0, 0.0],
+        };
         let mut stepper = Stepper::default();
         stepper.on_ground = true;
         stepper.set_path(vec![(4, -60, 4), (5, -61, 4)]);
@@ -803,7 +868,11 @@ mod tests {
                 break;
             }
         }
-        assert!(!stepper.has_path(), "stuck: {:?}", &trail[trail.len().saturating_sub(5)..]);
+        assert!(
+            !stepper.has_path(),
+            "stuck: {:?}",
+            &trail[trail.len().saturating_sub(5)..]
+        );
     }
 
     #[test]
@@ -824,7 +893,10 @@ mod tests {
             }
             world.set_block(0, -60, 1, 9);
             world.set_block(0, -59, 1, 9);
-            let mut pose = Pose { xyz: [px, -58.0, pz], angles: [0.0, 0.0] };
+            let mut pose = Pose {
+                xyz: [px, -58.0, pz],
+                angles: [0.0, 0.0],
+            };
             let mut stepper = Stepper::default();
             stepper.on_ground = true;
             stepper.set_path(vec![(1, -57, 1)]);
@@ -856,25 +928,39 @@ mod tests {
         for &(x, y, z) in &[(6, 63, 7), (6, 63, 8), (7, 63, 8), (6, 64, 7), (6, 64, 8)] {
             world.set_block(x, y, z, 9);
         }
-        let mut pose = Pose { xyz: [7.5, 63.0, 7.61], angles: [0.0, 0.0] };
+        let mut pose = Pose {
+            xyz: [7.5, 63.0, 7.61],
+            angles: [0.0, 0.0],
+        };
         let mut stepper = Stepper::default();
         stepper.on_ground = true;
         stepper.set_path(vec![(7, 64, 8), (6, 65, 8), (5, 65, 9)]);
         let mut trail = Vec::new();
         for _ in 0..120 {
             stepper.tick(&mut pose, &world);
-            trail.push([(pose.xyz[0] * 100.0).round() / 100.0, (pose.xyz[1] * 100.0).round() / 100.0, (pose.xyz[2] * 100.0).round() / 100.0]);
+            trail.push([
+                (pose.xyz[0] * 100.0).round() / 100.0,
+                (pose.xyz[1] * 100.0).round() / 100.0,
+                (pose.xyz[2] * 100.0).round() / 100.0,
+            ]);
             if !stepper.has_path() {
                 break;
             }
         }
-        assert!(!stepper.has_path(), "stuck at {:?}; trail {:?}", pose.xyz, &trail[..trail.len().min(30)]);
+        assert!(
+            !stepper.has_path(),
+            "stuck at {:?}; trail {:?}",
+            pose.xyz,
+            &trail[..trail.len().min(30)]
+        );
     }
 
     #[test]
     fn walks_along_a_pool_to_reach_its_far_end() {
         let mut world = flat_test_world();
-        let water = crate::registry::find_block_by_name("water").unwrap().start_id;
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
         // floor top at y=-61 everywhere; a pool x 5..=7, z 2..=8, water y -63..=-61 on a floor at -64
         for x in 5..=7 {
             for z in 2..=8 {
@@ -906,7 +992,10 @@ mod tests {
             20_000,
         )
         .expect("a path");
-        let mut pose = Pose { xyz: [4.5, -60.0, 8.5], angles: [0.0, 0.0] };
+        let mut pose = Pose {
+            xyz: [4.5, -60.0, 8.5],
+            angles: [0.0, 0.0],
+        };
         let mut stepper = Stepper::default();
         stepper.on_ground = true;
         stepper.set_path(path.clone());
@@ -918,12 +1007,12 @@ mod tests {
         }
         let end = *path.last().unwrap();
         assert!(
-            (pose.xyz[0] - (f64::from(end.0) + 0.5)).abs() < 0.3 && (pose.xyz[2] - (f64::from(end.2) + 0.5)).abs() < 0.3,
+            (pose.xyz[0] - (f64::from(end.0) + 0.5)).abs() < 0.3
+                && (pose.xyz[2] - (f64::from(end.2) + 0.5)).abs() < 0.3,
             "path {:?} ended at {:?}, next {:?}",
             path,
             pose.xyz,
             stepper.waypoints.front()
         );
     }
-
 }

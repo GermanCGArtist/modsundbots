@@ -18,3 +18,21 @@ sha1.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+# This crate is a copy of the Engine in the Manhattan repository. Style lints are switched off here
+# rather than fixed in the sources, because every re-import would bring them back.
+[lints.clippy]
+collapsible_if = "allow"
+collapsible_match = "allow"
+field_reassign_with_default = "allow"
+identity_op = "allow"
+if_same_then_else = "allow"
+items_after_test_module = "allow"
+manual_find = "allow"
+manual_is_multiple_of = "allow"
+needless_range_loop = "allow"
+redundant_closure = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+unnecessary_cast = "allow"
+unnecessary_map_or = "allow"
