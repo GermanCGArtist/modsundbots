@@ -37,8 +37,8 @@ impl McpState {
         Ok(AccountStore::load(&self.paths.accounts_file())?)
     }
 
-    pub fn save_accounts(&self, store: &AccountStore) -> Result<()> {
-        Ok(store.save(&self.paths.accounts_file())?)
+    pub fn update_accounts<T>(&self, change: impl FnOnce(&mut AccountStore) -> T) -> Result<T> {
+        Ok(AccountStore::update(&self.paths.accounts_file(), change)?.1)
     }
 
     pub fn load_profiles(&self) -> Result<ProfileStore> {

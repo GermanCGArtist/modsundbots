@@ -181,8 +181,7 @@ impl MubApp {
                     let name = self.new_offline_name.trim().to_string();
                     let role = self.new_offline_role;
                     let acc = Account::new_offline(&name, role);
-                    self.accounts.upsert(acc);
-                    self.save_accounts();
+                    self.update_accounts(|s| s.upsert(acc.clone()));
                     self.new_offline_name.clear();
                     self.push_toast(
                         if role == AccountRole::Bot {
@@ -340,10 +339,12 @@ impl MubApp {
             self.confirm_delete_account = None;
             let removed_name = self
                 .accounts
-                .remove(&id)
-                .map(|a| a.username)
+                .get(&id)
+                .map(|a| a.username.clone())
                 .unwrap_or_else(|| id.clone());
-            self.save_accounts();
+            self.update_accounts(|s| {
+                s.remove(&id);
+            });
 
             let mut unassigned = 0usize;
             for p in &mut self.profiles.profiles {

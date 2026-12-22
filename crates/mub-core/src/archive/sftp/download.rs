@@ -1413,13 +1413,12 @@ pub async fn download_and_archive_from_sftp(
             }
         }
 
-        if !was_cancelled
-            && let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
-                let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
-                    "Warning: failed to clean SFTP staging {}: {e}",
-                    batch_dir.display()
-                )));
-            }
+        if !was_cancelled && let Err(e) = remove_dir_all_with_retry_async(&batch_dir).await {
+            let _ = progress_tx.send(ArchiveProgressEvent::Log(format!(
+                "Warning: failed to clean SFTP staging {}: {e}",
+                batch_dir.display()
+            )));
+        }
 
         let _ = progress_tx.send(ArchiveProgressEvent::Completed {
             processed: total_processed,

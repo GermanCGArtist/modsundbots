@@ -116,9 +116,10 @@ impl ApplicationHandler<Message> for App {
             }
             Message::Data(n, f) => {
                 if let Some((&id, v)) = self.windows.iter_mut().find(|(_, v)| v.options.nonce == n)
-                    && !v.accept(self.gpu.as_ref().unwrap(), *f) {
-                        self.close(id, true);
-                    }
+                    && !v.accept(self.gpu.as_ref().unwrap(), *f)
+                {
+                    self.close(id, true);
+                }
             }
             Message::Lost(n) => {
                 if let Some((&id, _)) = self.windows.iter().find(|(_, v)| v.options.nonce == n) {
@@ -190,9 +191,9 @@ fn main() -> anyhow::Result<()> {
                 && proxy
                     .send_event(Message::Connected(n.to_owned(), s))
                     .is_err()
-                {
-                    break;
-                }
+            {
+                break;
+            }
         }
     });
     let _ = rayon::ThreadPoolBuilder::new()

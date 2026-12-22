@@ -14,7 +14,7 @@ use crate::profile::{LauncherSettings, Profile, ProfileKind};
 use crate::running::{RunningRecord, RunningStore};
 use crate::window;
 
-use super::options::{ensure_option, hidden_window_jvm_args, mc_supports_quick_play, read_from};
+use super::options::{ensure_option, hidden_window_jvm_args, mc_supports_quick_play};
 use super::{
     AutoRestartContext, InstanceManager, InstanceState, InstanceStatus, MAX_LOG_LINES,
     RunningEntry, prepare_profile_version_with, push_log,
@@ -104,6 +104,7 @@ impl InstanceManager {
                     manual_stop: false,
                     auto_restart_ctx,
                     restart_attempts: prior_restart_attempts,
+                    running_file: paths.running_file(),
                 },
             );
             next_gen
@@ -334,7 +335,10 @@ impl InstanceManager {
                 pid: p,
                 start_time: 0,
                 started_at: Utc::now(),
-            };
+                owner_pid: 0,
+                owner_start_time: 0,
+            }
+            .owned_by_this_process();
             let _ = tokio::task::spawn_blocking(move || {
                 let mut rec = rec;
                 rec.start_time = window::process_start_time(p).unwrap_or(0);
@@ -411,7 +415,10 @@ impl InstanceManager {
                 && entry.status.adopted
                 && entry.status.state == InstanceState::Running
             {
-                entry.status.pid
+                entry
+                    .status
+                    .pid
+                    .map(|pid| (pid, entry.running_file.clone()))
             } else {
                 None
             };
@@ -435,8 +442,14 @@ impl InstanceManager {
 
         if let Some(mut child) = child_to_kill {
             let _ = child.kill().await;
-        } else if let Some(pid) = adopted_pid {
-            let _ = tokio::task::spawn_blocking(move || window::terminate_process(pid)).await;
+        } else if let Some((pid, running_file)) = adopted_pid {
+            let id = profile_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                // First the record, so a launcher that owns this game does not restart it.
+                RunningStore::remove(&running_file, &id, pid);
+                window::terminate_process(pid)
+            })
+            .await;
         }
         Ok(())
     }
@@ -491,13 +504,13 @@ impl InstanceManager {
                 .flatten()
                 .unwrap_or(false);
 
-            let inserted = {
+            let inserted_gen = {
                 let mut map = self.inner.write().await;
                 if map
                     .get(&rec.profile_id)
                     .is_some_and(|e| e.status.state.is_active())
                 {
-                    false
+                    None
                 } else {
                     let mut status = InstanceStatus {
                         profile_id: rec.profile_id.clone(),
@@ -530,20 +543,17 @@ impl InstanceManager {
                             child: None,
                             generation: next_gen,
                             manual_stop: false,
-                            auto_restart_ctx: None,
+                            auto_restart_ctx: None, // loaded by the watcher when needed
                             restart_attempts: 0,
+                            running_file: file.clone(),
                         },
                     );
-                    true
+                    Some(next_gen)
                 }
             };
-            if inserted {
+            if let Some(generation) = inserted_gen {
                 self.spawn_window_keeper(rec.profile_id.clone(), rec.pid, true);
-                self.spawn_adopted_watcher(
-                    rec.clone(),
-                    paths.logs_dir(&rec.profile_id).join("latest.log"),
-                    file.clone(),
-                );
+                self.spawn_adopted_watcher(rec, generation, paths.clone());
                 adopted += 1;
             }
         }
@@ -603,94 +613,6 @@ impl InstanceManager {
                         }
                     })
                     .await;
-                }
-            }
-        });
-    }
-
-    fn spawn_adopted_watcher(
-        &self,
-        rec: RunningRecord,
-        log_file: std::path::PathBuf,
-        running_file: std::path::PathBuf,
-    ) {
-        let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            let log_init = log_file.clone();
-            let (mut offset, initial_tail) = tokio::task::spawn_blocking(move || {
-                let off = std::fs::metadata(&log_init).map(|m| m.len()).unwrap_or(0);
-                let tail = std::fs::read_to_string(&log_init)
-                    .ok()
-                    .map(|text| {
-                        text.lines()
-                            .rev()
-                            .take(200)
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                (off, tail)
-            })
-            .await
-            .unwrap_or((0, Vec::new()));
-
-            if !initial_tail.is_empty() {
-                let mut map = inner.write().await;
-                if let Some(e) = map.get_mut(&rec.profile_id) {
-                    for l in initial_tail.into_iter().rev() {
-                        push_log(&mut e.status, l);
-                    }
-                }
-            }
-
-            let mut partial = String::new();
-            loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                let rec2 = rec.clone();
-                let lf2 = log_file.clone();
-                let (alive, next_offset, new_text) = tokio::task::spawn_blocking(move || {
-                    let alive = rec2.is_alive();
-                    let mut off = offset;
-                    let text = read_from(&lf2, &mut off);
-                    (alive, off, text)
-                })
-                .await
-                .unwrap_or((false, offset, None));
-                offset = next_offset;
-
-                let should_remove = {
-                    let mut map = inner.write().await;
-                    let Some(e) = map.get_mut(&rec.profile_id) else {
-                        break;
-                    };
-                    if !e.status.adopted {
-                        break;
-                    }
-                    if let Some(t) = new_text {
-                        partial.push_str(&t);
-                        while let Some(i) = partial.find('\n') {
-                            let line: String = partial.drain(..=i).collect();
-                            push_log(&mut e.status, line.trim_end().to_string());
-                        }
-                    }
-                    let stopped_here = e.status.state != InstanceState::Running;
-                    if !alive && !stopped_here {
-                        e.status.state = InstanceState::Stopped { exit_code: None };
-                        e.status.ended_at = Some(Utc::now());
-                        e.status.pid = None;
-                    }
-                    !alive || stopped_here
-                };
-
-                if should_remove {
-                    let rf = running_file.clone();
-                    let pid_str = rec.profile_id.clone();
-                    let pid = rec.pid;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        RunningStore::remove(&rf, &pid_str, pid);
-                    })
-                    .await;
-                    break;
                 }
             }
         });

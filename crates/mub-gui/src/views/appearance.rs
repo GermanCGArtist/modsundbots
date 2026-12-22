@@ -104,12 +104,11 @@ impl MubApp {
 
         if changed {
             theme::apply_appearance(ctx, self.theme_preset, &self.settings);
-            match self.settings.save(&self.paths.settings_file()) {
-                Ok(()) => self.refresh_settings_mtime(),
-                Err(error) => self.push_toast(
+            if let Err(error) = self.try_save_settings() {
+                self.push_toast(
                     ToastTone::Danger,
                     format!("Could not save appearance: {error}"),
-                ),
+                );
             }
         }
     }

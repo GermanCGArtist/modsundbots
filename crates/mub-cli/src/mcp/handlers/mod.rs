@@ -238,16 +238,21 @@ pub async fn resolve_java_async(
     })
 }
 
+/// The account with a valid token, refreshed (and saved) if needed.
 pub async fn refresh_if_needed(
+    state: &McpState,
     settings: &LauncherSettings,
     accounts: &mut AccountStore,
     acc: Account,
     proactive: bool,
 ) -> Result<Account> {
     let hours = proactive.then_some(6);
-    let (fresh, _) = accounts
+    let (fresh, refreshed) = accounts
         .ensure_fresh_account(&acc.id, &settings.msa_client_id, hours)
         .await?;
+    if refreshed {
+        AccountStore::save_refreshed(&state.paths.accounts_file(), &fresh)?;
+    }
     Ok(fresh)
 }
 

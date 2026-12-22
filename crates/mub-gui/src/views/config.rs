@@ -494,9 +494,8 @@ impl MubApp {
                                 .clicked()
                             {
                                 self.settings.theme_palette = self.theme_preset.id().to_string();
-                                match self.settings.save(&self.paths.settings_file()) {
+                                match self.try_save_settings() {
                                     Ok(()) => {
-                                        self.refresh_settings_mtime();
                                         self.mods_view.invalidate_catalog();
                                         self.push_toast(
                                             ToastTone::Focus,

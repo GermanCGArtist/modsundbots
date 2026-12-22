@@ -16,7 +16,7 @@ use mub_core::{
     InstanceStatus, JavaInstallation, LauncherSettings, ModpackImportResult, ProfileKind,
     ProfileStore, ReplayWorkspaceScan, SpliceProgress, SpliceResult, SplicedReplayRecord,
     UpdateCheckResult, check_for_updates, cleanup_old_update_files, detect_java_installations,
-    list_installed_content, scan_replay_workspace,
+    list_installed_content, load_or_recover, scan_replay_workspace,
 };
 use tokio::sync::mpsc;
 
@@ -162,6 +162,16 @@ pub struct AppCtx<'a> {
     pub version_cache: &'a mut VersionPickerCache,
 }
 
+/// Which stores hold what is really in their file. One that could not be read must not be saved,
+/// or the placeholder in memory would replace the user's data.
+#[derive(Debug, Clone, Copy)]
+pub struct CanSave {
+    pub settings: bool,
+    pub accounts: bool,
+    pub profiles: bool,
+    pub collections: bool,
+}
+
 pub struct MubApp {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub paths: AppPaths,
@@ -177,6 +187,7 @@ pub struct MubApp {
     pub profiles_mtime: Option<SystemTime>,
     pub collections_mtime: Option<SystemTime>,
     pub settings_mtime: Option<SystemTime>,
+    pub can_save: CanSave,
 
     // Bot Collections UI state
     pub show_new_collection: bool,
@@ -304,10 +315,24 @@ impl MubApp {
         let _ = paths.ensure_dirs();
         cleanup_old_update_files();
 
-        let settings = LauncherSettings::load(&paths.settings_file()).unwrap_or_default();
-        let accounts = AccountStore::load(&paths.accounts_file()).unwrap_or_default();
-        let profiles = ProfileStore::load(&paths.profiles_file()).unwrap_or_default();
-        let collections = BotCollectionStore::load(&paths.collections_file()).unwrap_or_default();
+        let settings = load_or_recover::<LauncherSettings>(&paths.settings_file());
+        let accounts = load_or_recover::<AccountStore>(&paths.accounts_file());
+        let profiles = load_or_recover::<ProfileStore>(&paths.profiles_file());
+        let collections = load_or_recover::<BotCollectionStore>(&paths.collections_file());
+        let can_save = CanSave {
+            settings: settings.can_save,
+            accounts: accounts.can_save,
+            profiles: profiles.can_save,
+            collections: collections.can_save,
+        };
+        let load_problems = [
+            settings.problem,
+            accounts.problem,
+            profiles.problem,
+            collections.problem,
+        ];
+        let (settings, accounts) = (settings.value, accounts.value);
+        let (profiles, collections) = (profiles.value, collections.value);
 
         let accounts_mtime = file_mtime(&paths.accounts_file());
         let profiles_mtime = file_mtime(&paths.profiles_file());
@@ -320,6 +345,9 @@ impl MubApp {
         let first_profile_id = profiles.profiles.first().map(|p| p.id.clone());
         let manager = InstanceManager::new();
         let (tx, rx) = mpsc::unbounded_channel();
+        for problem in load_problems.into_iter().flatten() {
+            let _ = tx.send(BgEvent::Toast(ToastTone::Danger, problem));
+        }
 
         // Adaptive status poller: 350ms when active, 1500ms when completely idle.
         let mgr_clone = manager.clone();
@@ -448,6 +476,7 @@ impl MubApp {
             profiles_mtime,
             collections_mtime,
             settings_mtime,
+            can_save,
             show_new_collection: false,
             new_col_name: String::new(),
             new_col_desc: String::new(),
@@ -548,32 +577,72 @@ impl MubApp {
         }
     }
 
-    pub fn save_accounts(&mut self) {
+    /// Apply a change to the accounts file and take over the result. The file is re-read under a
+    /// lock, so logins refreshed meanwhile by auto-restart, the CLI or MCP are kept.
+    pub fn update_accounts(&mut self, change: impl Fn(&mut AccountStore)) {
         let p = self.paths.accounts_file();
-        let _ = self.accounts.save(&p);
-        self.accounts_mtime = file_mtime(&p);
+        let result = AccountStore::update(&p, &change).map(|(store, ())| store);
+        self.adopt_accounts(result, change);
+    }
+
+    pub fn save_refreshed_account(&mut self, acc: Account) {
+        let result = AccountStore::save_refreshed(&self.paths.accounts_file(), &acc);
+        self.adopt_accounts(result, |store| store.upsert(acc.clone()));
+    }
+
+    fn adopt_accounts(
+        &mut self,
+        result: mub_core::Result<AccountStore>,
+        change: impl Fn(&mut AccountStore),
+    ) {
+        match result {
+            Ok(store) => {
+                self.accounts = store;
+                self.accounts_mtime = file_mtime(&self.paths.accounts_file());
+                self.can_save.accounts = true;
+            }
+            Err(e) => {
+                // Keep it for this session at least.
+                change(&mut self.accounts);
+                self.report_save_error("accounts", &e.to_string());
+            }
+        }
     }
 
     pub fn save_profiles(&mut self) {
         let p = self.paths.profiles_file();
-        let _ = self.profiles.save(&p);
-        self.profiles_mtime = file_mtime(&p);
+        match guarded_save(self.can_save.profiles, || self.profiles.save(&p)) {
+            Ok(()) => self.profiles_mtime = file_mtime(&p),
+            Err(e) => self.report_save_error("profiles", &e),
+        }
     }
 
     pub fn save_collections(&mut self) {
         let p = self.paths.collections_file();
-        let _ = self.collections.save(&p);
-        self.collections_mtime = file_mtime(&p);
+        match guarded_save(self.can_save.collections, || self.collections.save(&p)) {
+            Ok(()) => self.collections_mtime = file_mtime(&p),
+            Err(e) => self.report_save_error("collections", &e),
+        }
     }
 
-    pub fn refresh_settings_mtime(&mut self) {
-        self.settings_mtime = file_mtime(&self.paths.settings_file());
+    pub fn try_save_settings(&mut self) -> Result<(), String> {
+        let p = self.paths.settings_file();
+        guarded_save(self.can_save.settings, || self.settings.save(&p))?;
+        self.settings_mtime = file_mtime(&p);
+        Ok(())
     }
 
     pub fn save_settings(&mut self) {
-        let p = self.paths.settings_file();
-        let _ = self.settings.save(&p);
-        self.settings_mtime = file_mtime(&p);
+        if let Err(e) = self.try_save_settings() {
+            self.report_save_error("settings", &e);
+        }
+    }
+
+    fn report_save_error(&mut self, what: &str, error: &str) {
+        let message = format!("Could not save {what}: {error}");
+        if !self.toasts.iter().any(|t| t.message == message) {
+            self.push_toast(ToastTone::Danger, message);
+        }
     }
 
     pub fn cached_mod_count(&mut self, profile_id: &str) -> usize {
@@ -615,13 +684,12 @@ impl MubApp {
         self.theme_preset = preset;
         theme::apply_appearance(ctx, preset, &self.settings);
         self.settings.theme_palette = preset.id().to_string();
-        if let Err(e) = self.settings.save(&self.paths.settings_file()) {
+        if let Err(e) = self.try_save_settings() {
             self.push_toast(
                 ToastTone::Danger,
                 format!("Failed to save theme to settings.json: {e}"),
             );
         } else {
-            self.refresh_settings_mtime();
             self.push_toast(
                 ToastTone::Focus,
                 format!("Palette switched -> {}", preset.name()),
@@ -806,4 +874,27 @@ impl MubApp {
 
 pub fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn guarded_save(can_save: bool, save: impl FnOnce() -> mub_core::Result<()>) -> Result<(), String> {
+    if !can_save {
+        return Err("the file could not be read, so it is not being overwritten".into());
+    }
+    save().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod save_guard_tests {
+    use super::guarded_save;
+
+    #[test]
+    fn a_store_that_failed_to_load_is_not_written() {
+        let mut written = false;
+        let blocked = guarded_save(false, || {
+            written = true;
+            Ok(())
+        });
+        assert!(blocked.is_err() && !written);
+        assert!(guarded_save(true, || Ok(())).is_ok());
+    }
 }

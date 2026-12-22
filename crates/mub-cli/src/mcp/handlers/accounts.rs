@@ -38,20 +38,17 @@ pub fn add_offline_account(state: &McpState, args: Value) -> Result<Value> {
         .map(parse_role)
         .transpose()?
         .unwrap_or(AccountRole::Bot);
-    let mut store = state.load_accounts()?;
     let acc = Account::new_offline(&username, role);
     let id = acc.id.clone();
-    store.upsert(acc);
-    state.save_accounts(&store)?;
+    state.update_accounts(|s| s.upsert(acc))?;
     Ok(json!({ "id": id, "username": username, "role": role, "type": "offline" }))
 }
 
 pub fn remove_account(state: &McpState, args: Value) -> Result<Value> {
     let target = req_str(&args, "account")?;
-    let mut store = state.load_accounts()?;
+    let store = state.load_accounts()?;
     let id = resolve_account(&store, &target)?.id.clone();
-    let removed = store.remove(&id);
-    state.save_accounts(&store)?;
+    let removed = state.update_accounts(|s| s.remove(&id))?;
     Ok(json!({ "removed": removed.map(|a| json!({ "id": a.id, "username": a.username })) }))
 }
 
@@ -93,14 +90,12 @@ pub async fn complete_msa_device_login(state: &McpState, args: Value) -> Result<
         message: None,
     };
     let acc = client.poll_device_code(&dev, role).await?;
-    let mut store = state.load_accounts()?;
     let summary = json!({
         "id": acc.id,
         "username": acc.username,
         "mc_uuid": acc.mc_uuid,
         "role": acc.role
     });
-    store.upsert(acc);
-    state.save_accounts(&store)?;
+    state.update_accounts(|s| s.upsert(acc))?;
     Ok(summary)
 }

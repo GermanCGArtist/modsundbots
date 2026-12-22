@@ -1,3 +1,4 @@
+mod adopted;
 mod options;
 mod process;
 mod restart;
@@ -77,6 +78,7 @@ pub(crate) struct RunningEntry {
     pub manual_stop: bool,
     pub auto_restart_ctx: Option<AutoRestartContext>,
     pub restart_attempts: u32,
+    pub running_file: std::path::PathBuf,
 }
 
 pub(crate) fn push_log(status: &mut InstanceStatus, line: String) {
@@ -345,6 +347,13 @@ mod window_option_tests {
             ),
             None
         );
+        for chat in [
+            "[12:00:01] [Render thread/INFO]: [CHAT] <Player> invalid session",
+            "[12:00:01] [Render thread/INFO]: [System] [CHAT] Player whispers: your session has expired",
+            "[12:00:01] [Render thread/INFO] (Minecraft) [Not Secure] [CHAT] <P> Failed to verify username!",
+        ] {
+            assert_eq!(detect_session_restart_error(chat), None, "{chat}");
+        }
         assert_eq!(
             detect_session_restart_error(
                 "[12:00:01] [Render thread/INFO]: Connection lost: Timed out"

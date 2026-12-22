@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{MubError, Result};
+use crate::store_file::FileLock;
 
 /// Default Azure AD public client ID placeholder (users can override in settings).
 pub const DEFAULT_MSA_CLIENT_ID: &str = "00000000402b5328";
@@ -88,15 +89,38 @@ pub struct AccountStore {
 
 impl AccountStore {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        crate::store_file::load(path)
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        crate::fs_util::atomic_write_json(path, self)
+    /// Whole-file write, only for use inside [`AccountStore::update`]: several programs and tasks
+    /// change this file, so writing a copy loaded earlier would undo their changes.
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
+        crate::store_file::save(path, self)
+    }
+
+    /// Change the accounts file: lock it, load the current contents, apply `change`, save.
+    /// Nothing is written if the file cannot be read. Returns the saved store and `change`'s result.
+    pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> T) -> Result<(Self, T)> {
+        let _lock = FileLock::acquire(path)?;
+        let mut store = Self::load(path)?;
+        let out = change(&mut store);
+        store.save(path)?;
+        Ok((store, out))
+    }
+
+    /// Store the new login of an account after a token refresh, leaving everything else as it is
+    /// in the file. An account that was removed in the meantime is not added back.
+    pub fn save_refreshed(path: &Path, refreshed: &Account) -> Result<Self> {
+        let (store, ()) = Self::update(path, |store| {
+            if let Some(acc) = store.get_mut(&refreshed.id) {
+                acc.username = refreshed.username.clone();
+                acc.mc_uuid = refreshed.mc_uuid.clone();
+                acc.msa_refresh_token = refreshed.msa_refresh_token.clone();
+                acc.mc_access_token = refreshed.mc_access_token.clone();
+                acc.mc_token_expires_at = refreshed.mc_token_expires_at;
+            }
+        })?;
+        Ok(store)
     }
 
     pub fn get(&self, id: &str) -> Option<&Account> {
@@ -564,4 +588,89 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn temp_file() -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("mub-accounts-{}", Uuid::new_v4()))
+            .join("accounts.json")
+    }
+
+    fn msa(name: &str) -> Account {
+        let mut acc = Account::new_offline(name, AccountRole::Bot);
+        acc.msa_refresh_token = Some("old".into());
+        acc
+    }
+
+    #[test]
+    fn simultaneous_refreshes_keep_every_new_token() {
+        let file = temp_file();
+        let accounts: Vec<Account> = (0..16).map(|i| msa(&format!("Bot{i}"))).collect();
+        AccountStore::update(&file, |s| s.accounts = accounts.clone()).unwrap();
+
+        std::thread::scope(|scope| {
+            for acc in &accounts {
+                let file = &file;
+                scope.spawn(move || {
+                    let mut fresh = acc.clone();
+                    fresh.msa_refresh_token = Some(format!("new-{}", acc.username));
+                    AccountStore::save_refreshed(file, &fresh).unwrap();
+                });
+            }
+        });
+
+        let stored = AccountStore::load(&file).unwrap();
+        assert_eq!(stored.accounts.len(), accounts.len());
+        for acc in &stored.accounts {
+            assert_eq!(
+                acc.msa_refresh_token,
+                Some(format!("new-{}", acc.username)),
+                "token of {} was overwritten",
+                acc.username
+            );
+        }
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_damaged_accounts_file_is_never_overwritten() {
+        let file = temp_file();
+        let (a, b) = (msa("A"), msa("B"));
+        AccountStore::update(&file, |s| s.accounts = vec![a.clone(), b]).unwrap();
+        let mut damaged = std::fs::read_to_string(&file).unwrap();
+        damaged.truncate(damaged.len() - 5);
+        std::fs::write(&file, &damaged).unwrap();
+
+        assert!(AccountStore::save_refreshed(&file, &a).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn saving_a_refresh_keeps_edits_and_removals_made_meanwhile() {
+        let file = temp_file();
+        let (a, b) = (msa("A"), msa("B"));
+        AccountStore::update(&file, |s| s.accounts = vec![a.clone(), b.clone()]).unwrap();
+        // While both refreshes are under way, A gets a tag and B is removed.
+        AccountStore::update(&file, |s| {
+            s.get_mut(&a.id).unwrap().tags.push("farm".into());
+            s.remove(&b.id);
+        })
+        .unwrap();
+
+        let fresh = |acc: &Account| Account {
+            msa_refresh_token: Some("new".into()),
+            ..acc.clone()
+        };
+        AccountStore::save_refreshed(&file, &fresh(&a)).unwrap();
+        let stored = AccountStore::save_refreshed(&file, &fresh(&b)).unwrap();
+        assert_eq!(stored.accounts.len(), 1);
+        assert_eq!(stored.accounts[0].tags, ["farm"]);
+        assert_eq!(stored.accounts[0].msa_refresh_token.as_deref(), Some("new"));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
 }

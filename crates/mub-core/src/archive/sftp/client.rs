@@ -446,7 +446,7 @@ impl SftpClient {
             let guard = self.conn.read().await;
             Arc::clone(&guard.disconnect_reason)
         };
-        
+
         reason_lock.lock().ok().and_then(|g| g.clone())
     }
 

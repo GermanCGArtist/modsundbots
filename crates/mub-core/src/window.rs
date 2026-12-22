@@ -132,6 +132,21 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
     })
 }
 
+/// Keeps a process that is not our child open, so its exit code can still be read after it ended.
+/// Exit codes are only available on Windows.
+pub struct ProcessWatch(imp::Handle);
+
+impl ProcessWatch {
+    pub fn open(pid: u32) -> Option<Self> {
+        imp::Handle::open(pid).map(Self)
+    }
+
+    /// `None` while the process is running.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.0.exit_code()
+    }
+}
+
 /// Kill a process we have no `Child` handle for (an instance adopted after a mub restart).
 pub fn terminate_process(pid: u32) -> bool {
     imp::terminate(pid)
@@ -514,6 +529,31 @@ mod imp {
         }
     }
 
+    pub struct Handle(*mut c_void);
+
+    // SAFETY: a process handle may be used and closed from any thread.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
+
+    impl Handle {
+        pub fn open(pid: u32) -> Option<Self> {
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            (!h.is_null()).then_some(Self(h))
+        }
+
+        pub fn exit_code(&self) -> Option<i32> {
+            let mut code = 0u32;
+            let ok = unsafe { GetExitCodeProcess(self.0, &mut code) } != 0;
+            (ok && code != STILL_ACTIVE).then_some(code as i32)
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
     pub fn process_alive(pid: u32) -> bool {
         with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
             let mut code = 0u32;
@@ -581,6 +621,17 @@ mod imp {
     #[cfg(target_os = "linux")]
     unsafe extern "C" {
         fn sysconf(name: std::os::raw::c_int) -> std::os::raw::c_long;
+    }
+
+    pub struct Handle;
+
+    impl Handle {
+        pub fn open(_pid: u32) -> Option<Self> {
+            None
+        }
+        pub fn exit_code(&self) -> Option<i32> {
+            None
+        }
     }
 
     pub fn all_top_windows() -> Vec<(Hwnd, u32)> {
