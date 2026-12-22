@@ -608,7 +608,7 @@ mod tests {
             let mut f = ar.by_index(i).unwrap();
             let mut buf = Vec::new();
             f.read_to_end(&mut buf).unwrap();
-            out.insert(f.name().to_string(), buf);
+            out.insert(f.name().unwrap().into_owned(), buf);
         }
         out
     }

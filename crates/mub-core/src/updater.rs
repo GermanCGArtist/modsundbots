@@ -443,7 +443,7 @@ fn extract_binaries_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<(St
             if entry.is_dir() {
                 continue;
             }
-            let file_name = Path::new(entry.name())
+            let file_name = Path::new(entry.name().unwrap_or_default().as_ref())
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")

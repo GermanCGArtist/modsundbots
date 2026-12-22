@@ -395,7 +395,10 @@ fn scan_clip_for_splice(zip_path: &Path, want_icon: bool) -> Result<ClipScan> {
 
     let mut cache_entries: Vec<(bool, u32, String)> = Vec::new();
     for i in 0..archive.len() {
-        let name = archive.name_for_index(i).unwrap_or("").to_string();
+        let Some(Ok(name)) = archive.name_for_index(i) else {
+            continue;
+        };
+        let name = name.into_owned();
         if name == "level_chunk_cache" {
             cache_entries.push((true, 0, name));
         } else if let Some(rest) = name.strip_prefix("level_chunk_caches/")

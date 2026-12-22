@@ -14,8 +14,8 @@ mod window;
 
 pub use cache::Cache;
 pub use ingest::{
-    ingest, ingest_with_cancel, ingest_with_progress, ingest_world_dir, Control, DayReport,
-    IngestOptions, IngestProgress, MapCell,
+    forget_damaged, ingest, ingest_with_cancel, ingest_with_progress, ingest_world_dir,
+    snapshot_names, Control, DayReport, IngestOptions, IngestProgress, MapCell,
 };
 pub use source::{compare_region, SharedStore, StoreDay, StoreSource};
 pub use window::Window;

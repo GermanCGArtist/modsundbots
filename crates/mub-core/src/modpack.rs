@@ -621,7 +621,7 @@ fn extract_mrpack_overrides(mrpack_path: &Path, instance_dir: &Path) -> Result<u
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name().replace('\\', "/");
+            let name = entry.name()?.replace('\\', "/");
             if let Some(rest) = name.strip_prefix(prefix)
                 && !rest.is_empty()
             {
@@ -666,7 +666,7 @@ fn extract_cf_overrides(
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name()?.replace('\\', "/");
         if let Some(rest) = name.strip_prefix(&overrides_prefix)
             && !rest.is_empty()
         {

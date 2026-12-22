@@ -415,23 +415,24 @@ pub(crate) fn backup_with_hooks(
             let i = next;
             let (name, b, codec) = if let Some(ar) = archive.as_mut() {
                 let mut f = ar.by_index_raw(i)?;
+                let entry_name = String::from_utf8_lossy(f.name_raw()).into_owned();
                 ensure!(
-                    f.name_raw() == f.name().as_bytes()
+                    f.name().is_ok_and(|n| n == entry_name)
+                        && f.name_raw() == entry_name.as_bytes()
                         && !f.encrypted()
                         && !f.is_symlink()
                         && (!f.is_dir() || f.size() == 0 || f.compressed_size() == 0),
-                    "encrypted, linked, malformed directory or non UTF-8 entry: {}",
-                    f.name()
+                    "encrypted, linked, malformed directory or non UTF-8 entry: {entry_name}"
                 );
                 // Some world exporters record filesystem directory sizes and a
                 // dummy CRC despite writing no bytes for the directory.
                 if f.is_dir() && f.compressed_size() == 0 {
-                    (f.name().to_owned(), Vec::new(), None)
+                    (entry_name, Vec::new(), None)
                 } else if f.size() >= STREAM_THRESHOLD || f.compressed_size() >= STREAM_THRESHOLD {
                     if !batch.is_empty() {
                         break;
                     }
-                    let name = f.name().to_owned();
+                    let name = entry_name;
                     let size = f.size();
                     let crc = f.crc32();
                     ensure!(
@@ -466,11 +467,7 @@ pub(crate) fn backup_with_hooks(
                     batch_bytes += bytes;
                     let mut v = Vec::with_capacity(f.compressed_size() as usize);
                     f.read_to_end(&mut v)?;
-                    (
-                        f.name().to_owned(),
-                        v,
-                        Some((f.compression(), f.size(), f.crc32())),
-                    )
+                    (entry_name, v, Some((f.compression(), f.size(), f.crc32())))
                 }
             } else {
                 let n = files.get(i).context("missing input")?.clone();
