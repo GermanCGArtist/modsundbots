@@ -19,6 +19,16 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      os: '["windows-latest", "ubuntu-latest"]'
+
+  # On its own, because GitHub often has no free macOS runner and cancels the job. That must not hold up the
+  # Windows and Linux release; rerun the failed jobs to add the macOS builds later.
+  checks-macos:
+    name: Checks (macOS)
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      os: '["macos-latest"]'
 
   build-windows:
     needs: checks
@@ -78,7 +88,7 @@ jobs:
           }
 
   build-macos:
-    needs: checks
+    needs: checks-macos
     name: Build macOS (${{ matrix.target }})
     runs-on: macos-latest
     strategy:

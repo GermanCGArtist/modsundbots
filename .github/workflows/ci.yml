@@ -12,6 +12,10 @@ on:
         description: "Git ref to check (default: the ref that triggered the run)"
         type: string
         default: ""
+      os:
+        description: "JSON list of runners to test on (default: all three)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -37,10 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-          - os: ubuntu-latest
-          - os: macos-latest
+        os: ${{ fromJSON(inputs.os || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
