@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use mub_core::manhattan_engine::ManhattanManager;
 use mub_core::{
     Account, AccountRole, AccountStore, AppPaths, BotCollectionStore, ContentKind,
@@ -30,7 +30,7 @@ use crate::views::manhattan::ManhattanViewState;
 use crate::views::replays::ReplaysViewState;
 use crate::views::servers::ServersView;
 use crate::views::wall::WallState;
-use crate::widgets::theme::{self, Palette, ThemePreset};
+use crate::widgets::theme::{self, ThemePreset};
 use crate::widgets::version_picker::{LoaderChoice, VersionPickerCache};
 
 pub struct ToastItem {

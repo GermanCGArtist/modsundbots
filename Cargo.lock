@@ -3798,6 +3798,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "image",
  "mub-archive",
  "mub-core",
  "mub-replay",
