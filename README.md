@@ -37,9 +37,16 @@ ModsUndBots is organized as 12 Rust crates in one workspace:
 | `crates/soho` | Chunk-aware Minecraft world deduplication engine (`zstd` / `chunk` / `whole` storage modes, snapshot index, restore, verify, repair). |
 | `crates/claudius-*` | Top-down world map pipeline (7 crates: `core`, `world`, `assets`, `extract`, `render`, `store`, `view`) powering the local Claudius web maps. |
 | `crates/manhattan-engine` | Headless Rust bot engine and fleet manager for Manhattan protocol/world work. |
-| `crates/mub-core` | Core domain logic: accounts & MSA auth, profiles & settings, Mojang/loader installers, Modrinth/CurseForge/GitHub catalog & fleet updater, instance launcher/restarts, Bot Wall telemetry, diagnostics bundles, Flashback replay codec/splicer, and Soho/Restic/SFTP world archives. |
+| `crates/mub-base` | What everything else builds on: errors, paths, files, HTTP, profiles & settings, and window helpers. A change here rebuilds nearly everything, so features don't belong in it. |
+| `crates/mub-archive` | Soho/Restic/SFTP world archives. |
+| `crates/mub-replay` | Flashback replay codec, scanner and splicer. |
+| `crates/mub-core` | Core domain logic: accounts & MSA auth, Mojang/loader installers, Modrinth/CurseForge/GitHub catalog & fleet updater, instance launcher/restarts, Bot Wall telemetry and diagnostics bundles. |
 | `crates/mub-cli` | The `mub` CLI binary and stdio JSON-RPC 2.0 MCP server (`mub mcp`). |
-| `crates/mub-gui` | The `modsundbots` `eframe`/`egui` desktop application, structured into `app/`, `widgets/`, and 9 focused `views/`. |
+| `crates/mub-ui` | Theme, widgets and the context shared by the app and its tabs. |
+| `crates/mub-ui-*` | The big tabs, one crate each: `archive`, `discover`, `instance`, `replays`, `servers`, `wall`. A change in one doesn't rebuild the others. |
+| `crates/mub-gui` | The `modsundbots` `eframe`/`egui` desktop application: `app/` and the small tabs in `views/`. |
+
+Only `mub-gui` and `mub-cli` carry the release number (`[workspace.package]` in `Cargo.toml`). The other crates keep a fixed version, so a new release doesn't rebuild them.
 
 ## Install & Self-Update
 
