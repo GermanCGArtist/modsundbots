@@ -194,6 +194,13 @@ pub enum ArchiveProgressEvent {
         label: String,
         reason: String,
     },
+    /// One item failed. The queue goes on, and `Completed` or `Error` still follows.
+    ItemFailed {
+        index: usize,
+        total: usize,
+        label: String,
+        error: String,
+    },
     SyncProgress {
         line: String,
     },
@@ -212,6 +219,7 @@ pub enum ArchiveProgressEvent {
         rebuilt: usize,
         output_paths: Vec<PathBuf>,
     },
+    /// The job ended because of an error. Nothing follows.
     Error(String),
 }
 
@@ -1102,8 +1110,19 @@ mod tests {
         let saved = fs::read(&first).unwrap();
         fs::remove_file(&first).unwrap();
         let (_, events) = run_soho_queue(&dir, &repo, vec![item]).await;
-        let is_error = |e: &&ArchiveProgressEvent| matches!(e, ArchiveProgressEvent::Error(_));
-        assert_eq!(events.iter().filter(is_error).count(), 1, "{events:?}");
+        let is_failure =
+            |e: &&ArchiveProgressEvent| matches!(e, ArchiveProgressEvent::ItemFailed { .. });
+        assert_eq!(events.iter().filter(is_failure).count(), 1, "{events:?}");
+        // The failure does not end the job.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ArchiveProgressEvent::Error(_)))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(ArchiveProgressEvent::Completed { .. })
+        ));
         assert_eq!(snapshot_ids(&repo).len(), 2);
 
         fs::write(&first, saved).unwrap();
@@ -1113,7 +1132,7 @@ mod tests {
         mark_archived_items(&mut items, ArchiveEngine::Soho, &existing);
         assert!(items[0].selected && !items[0].already_in_repo);
         let (_, events) = run_soho_queue(&dir, &repo, items).await;
-        assert!(!events.iter().any(|e| is_error(&e)), "{events:?}");
+        assert!(!events.iter().any(|e| is_failure(&e)), "{events:?}");
 
         let ids = snapshot_ids(&repo);
         assert_eq!(

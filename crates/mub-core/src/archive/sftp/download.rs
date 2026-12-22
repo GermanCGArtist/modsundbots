@@ -1266,6 +1266,7 @@ pub async fn download_and_archive_from_sftp(
                         let mut sub_packed = 0u64;
                         let mut sub_cancelled = false;
                         let mut sub_err: Option<String> = None;
+                        let mut sub_failed: Option<String> = None;
                         let mut finished_labels: Vec<String> = Vec::new();
 
                         while let Some(ev) = sub_rx.recv().await {
@@ -1333,6 +1334,25 @@ pub async fn download_and_archive_from_sftp(
                                         reason,
                                     });
                                 }
+                                ArchiveProgressEvent::ItemFailed {
+                                    index,
+                                    total,
+                                    label,
+                                    error,
+                                } => {
+                                    sub_failed = Some(format!("{label}: {error}"));
+                                    let (mapped_idx, mapped_tot) = if total == 1 {
+                                        (outer_idx, total_remote)
+                                    } else {
+                                        (index, total)
+                                    };
+                                    let _ = outer_tx.send(ArchiveProgressEvent::ItemFailed {
+                                        index: mapped_idx,
+                                        total: mapped_tot,
+                                        label,
+                                        error,
+                                    });
+                                }
                                 ArchiveProgressEvent::Completed {
                                     processed,
                                     total_raw,
@@ -1352,6 +1372,17 @@ pub async fn download_and_archive_from_sftp(
                                     let _ = outer_tx.send(other);
                                 }
                             }
+                        }
+
+                        // Do not download the rest while backups fail. The queue is done
+                        // now, so this can end the job.
+                        if sub_err.is_none()
+                            && !sub_cancelled
+                            && let Some(failed) = sub_failed
+                        {
+                            let msg = format!("SFTP archive stopped after a failed item: {failed}");
+                            sub_err = Some(msg.clone());
+                            let _ = outer_tx.send(ArchiveProgressEvent::Error(msg));
                         }
 
                         (
