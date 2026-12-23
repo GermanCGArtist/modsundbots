@@ -1,5 +1,5 @@
 use anyhow::Result;
-use mub_core::{
+use mub_replay::{
     SpliceOptions, archive_raw_session, delete_raw_session, record_replay_export,
     recover_orphaned_recording, resolve_replay_target_dir, resolve_spliced_replay_path,
     scan_replay_workspace, send_replay_to_target, splice_session,

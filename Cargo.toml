@@ -10,14 +10,26 @@ members = [
     "crates/claudius-render",
     "crates/claudius-store",
     "crates/claudius-view",
+    "crates/mub-base",
+    "crates/mub-archive",
+    "crates/mub-replay",
     "crates/mub-core",
     "crates/mub-cli",
+    "crates/mub-ui",
+    "crates/mub-ui-archive",
+    "crates/mub-ui-discover",
+    "crates/mub-ui-instance",
+    "crates/mub-ui-replays",
+    "crates/mub-ui-servers",
+    "crates/mub-ui-wall",
     "crates/mub-gui",
     "crates/mub-webview",
     "crates/manhattan-engine",
 ]
 
 [workspace.package]
+# The release number, used only by the two programs (mub-gui, mub-cli). The other packages stay at 0.0.0, so a new
+# release does not rebuild them; they ask mub_base::app_version().
 version = "0.10.20"
 edition = "2024"
 license = "MIT"

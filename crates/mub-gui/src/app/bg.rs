@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mub_core::{
-    APP_VERSION, AccountRole, AccountStore, BotCollectionStore, CatalogClient, ContentKind,
-    CurseForgeClient, FleetUpdateOptions, InstanceState, LauncherSettings, MsaAuthClient,
-    ProfileKind, ProfileStore, ReplaySessionStatus, SpliceOptions, check_for_updates,
-    download_and_install_update, import_curseforge_pack, import_mrpack,
+    AccountRole, AccountStore, BotCollectionStore, CatalogClient, ContentKind, CurseForgeClient,
+    FleetUpdateOptions, InstanceState, LauncherSettings, MsaAuthClient, ProfileKind, ProfileStore,
+    app_version, check_for_updates, download_and_install_update, import_curseforge_pack,
+    import_mrpack,
 };
+use mub_replay::{ReplaySessionStatus, SpliceOptions};
 
 use crate::widgets::theme::{self, ThemePreset};
 
@@ -225,7 +226,7 @@ impl MubApp {
                             } else if !silent {
                                 self.push_toast(
                                     ToastTone::Focus,
-                                    format!("ModsUndBots v{APP_VERSION} is up to date."),
+                                    format!("ModsUndBots v{} is up to date.", app_version()),
                                 );
                             }
                         }

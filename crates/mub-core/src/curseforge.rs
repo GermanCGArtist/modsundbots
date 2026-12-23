@@ -224,7 +224,7 @@ impl CurseForgeClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let http = Client::builder()
-            .user_agent(http::USER_AGENT)
+            .user_agent(http::user_agent())
             .default_headers(headers)
             .connect_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(30))

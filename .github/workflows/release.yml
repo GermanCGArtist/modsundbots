@@ -49,7 +49,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-windows-x86_64
+          shared-key: release-x86_64-pc-windows-msvc
+          save-if: "false" # see release-cache.yml
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace --target x86_64-pc-windows-msvc
@@ -112,7 +113,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          save-if: "false" # see release-cache.yml
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace --target ${{ matrix.target }}
@@ -215,7 +217,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-linux-x86_64
+          shared-key: release-x86_64-unknown-linux-gnu
+          save-if: "false" # see release-cache.yml
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace --target x86_64-unknown-linux-gnu

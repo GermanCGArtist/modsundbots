@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use mub_core::{
+use mub_archive::{
     SohoBackupMode, add_quick_map, backup_soho_snapshot, index_soho_repo_path, ingest_soho_to_map,
     init_local_soho_repo, inspect_map_store, list_quick_maps, list_soho_stats, parse_day_spec,
     repair_soho_repo_path, restore_soho_snapshot, verify_soho_repo,

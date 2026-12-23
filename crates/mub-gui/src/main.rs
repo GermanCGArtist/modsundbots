@@ -2,12 +2,14 @@
 
 mod app;
 mod views;
-mod widgets;
+
+pub(crate) use mub_ui as widgets;
 
 use crate::app::MubApp;
 use crate::widgets::theme;
 
 fn main() -> eframe::Result<()> {
+    mub_core::set_app_version(env!("CARGO_PKG_VERSION"));
     tracing_subscriber::fmt::init();
     let title = format!(
         "ModsUndBots v{} — Player & Bot Launcher",

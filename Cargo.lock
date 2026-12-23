@@ -1023,7 +1023,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claudius-assets"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "png 0.17.16",
  "serde_json",
@@ -1032,14 +1032,14 @@ dependencies = [
 
 [[package]]
 name = "claudius-core"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "claudius-extract"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "claudius-core",
  "claudius-world",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-render"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "claudius-assets",
  "claudius-core",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-store"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-view"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "blake3",
  "claudius-assets",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "claudius-world"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "claudius-core",
  "flate2",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "manhattan-engine"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "manhattan-viewer"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3702,13 +3702,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "mub-archive"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "claudius-assets",
+ "claudius-store",
+ "claudius-view",
+ "flate2",
+ "futures-util",
+ "hex",
+ "mub-base",
+ "reqwest",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "soho",
+ "tokio",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "mub-base"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "directories",
+ "fs2",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
+ "zip",
+]
+
+[[package]]
 name = "mub-cli"
 version = "0.10.20"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "mub-archive",
  "mub-core",
+ "mub-replay",
  "serde",
  "serde_json",
  "tokio",
@@ -3719,35 +3767,27 @@ dependencies = [
 
 [[package]]
 name = "mub-core"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "claudius-assets",
- "claudius-store",
- "claudius-view",
- "directories",
  "flate2",
  "fs2",
  "futures-util",
  "hex",
  "manhattan-engine",
+ "mub-base",
  "reqwest",
- "russh",
- "russh-sftp",
  "serde",
  "serde_json",
  "sha1 0.10.7",
- "soho",
  "tar",
- "thiserror 2.0.21",
  "tiny_http",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "uuid",
  "viewer-protocol",
- "windows-sys 0.59.0",
  "zip",
 ]
 
@@ -3755,26 +3795,136 @@ dependencies = [
 name = "mub-gui"
 version = "0.10.20"
 dependencies = [
- "anyhow",
  "chrono",
  "eframe",
  "egui",
  "image",
+ "mub-archive",
  "mub-core",
- "reqwest",
+ "mub-replay",
+ "mub-ui",
+ "mub-ui-archive",
+ "mub-ui-discover",
+ "mub-ui-instance",
+ "mub-ui-replays",
+ "mub-ui-servers",
+ "mub-ui-wall",
  "rfd",
- "serde",
  "serde_json",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "ttf-parser",
  "viewer-protocol",
 ]
 
 [[package]]
+name = "mub-replay"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "mub-base",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "tracing",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "mub-ui"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "image",
+ "mub-core",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ttf-parser",
+]
+
+[[package]]
+name = "mub-ui-archive"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui",
+ "mub-archive",
+ "mub-core",
+ "mub-ui",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mub-ui-discover"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "image",
+ "mub-core",
+ "mub-ui",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
+name = "mub-ui-instance"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "mub-core",
+ "mub-ui",
+ "tokio",
+]
+
+[[package]]
+name = "mub-ui-replays"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui",
+ "image",
+ "mub-core",
+ "mub-replay",
+ "mub-ui",
+]
+
+[[package]]
+name = "mub-ui-servers"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "mub-core",
+ "mub-ui",
+ "tokio",
+]
+
+[[package]]
+name = "mub-ui-wall"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui",
+ "mub-core",
+ "mub-replay",
+ "mub-ui",
+]
+
+[[package]]
 name = "mub-webview"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "clap",
  "tao",
@@ -6000,7 +6150,7 @@ dependencies = [
 
 [[package]]
 name = "soho"
-version = "0.10.20"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bincode",

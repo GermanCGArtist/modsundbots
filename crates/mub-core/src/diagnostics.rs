@@ -12,10 +12,7 @@ pub fn build_instance_diagnostics(
 ) -> String {
     let mut out = String::new();
     out.push_str("# ModsUndBots Instance Diagnostics\n\n");
-    out.push_str(&format!(
-        "- **MUB Version:** {}\n",
-        env!("CARGO_PKG_VERSION")
-    ));
+    out.push_str(&format!("- **MUB Version:** {}\n", crate::app_version()));
     out.push_str(&format!(
         "- **OS / Arch:** {} / {}\n",
         std::env::consts::OS,
