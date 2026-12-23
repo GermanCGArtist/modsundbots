@@ -9,6 +9,10 @@ on:
       tag:
         description: "Release tag to build and attach binaries to"
         required: true
+      skip_windows:
+        description: "Skip building Windows assets (when published locally)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,8 +36,7 @@ jobs:
 
   build-windows:
     needs: checks
-    # These Windows release assets are built and published locally.
-    if: ${{ (inputs.tag || github.ref_name) != 'v0.10.9' && (inputs.tag || github.ref_name) != 'v0.10.11' && (inputs.tag || github.ref_name) != 'v0.10.12' && (inputs.tag || github.ref_name) != 'v0.10.13' && (inputs.tag || github.ref_name) != 'v0.10.14' && (inputs.tag || github.ref_name) != 'v0.10.16' && (inputs.tag || github.ref_name) != 'v0.10.20' }}
+    if: ${{ !inputs.skip_windows }}
     name: Build Windows (x86_64)
     runs-on: windows-latest
     steps:

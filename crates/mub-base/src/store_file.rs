@@ -66,6 +66,19 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic_write_json(path, value)
 }
 
+/// Lock a store file, load the current contents, apply `change`, and save atomically.
+/// Nothing is written if the file cannot be read.
+pub fn update<T: DeserializeOwned + Default + Serialize, R>(
+    path: &Path,
+    change: impl FnOnce(&mut T) -> R,
+) -> Result<(T, R)> {
+    let _lock = FileLock::acquire(path)?;
+    let mut store = load::<T>(path)?;
+    let out = change(&mut store);
+    save(path, &store)?;
+    Ok((store, out))
+}
+
 /// Result of [`load_or_recover`].
 #[derive(Debug)]
 pub struct Recovered<T> {

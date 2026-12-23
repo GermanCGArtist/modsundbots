@@ -315,3 +315,29 @@ pub async fn install_rclone_tool(tools_dir: &Path) -> Result<PathBuf> {
     }
     Ok(dest)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_tool_binary_prefers_managed_tools_dir() {
+        let dir = std::env::temp_dir().join(format!("mub-tools-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "mub-fake-tool.exe"
+        } else {
+            "mub-fake-tool"
+        };
+        let fallback = resolve_tool_binary("mub-fake-tool", &dir);
+        assert_eq!(fallback, PathBuf::from(bin_name));
+
+        let managed = dir.join(bin_name);
+        fs::write(&managed, b"stub").unwrap();
+        let resolved = resolve_tool_binary("mub-fake-tool", &dir);
+        assert_eq!(resolved, managed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

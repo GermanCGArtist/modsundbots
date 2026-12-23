@@ -73,6 +73,11 @@ impl BotCollectionStore {
         crate::store_file::save(path, self)
     }
 
+    /// Lock `collections.json`, load the current contents, apply `change`, and save atomically.
+    pub fn update<R>(path: &Path, change: impl FnOnce(&mut Self) -> R) -> Result<(Self, R)> {
+        crate::store_file::update(path, change)
+    }
+
     pub fn get(&self, id: &str) -> Option<&BotCollection> {
         self.collections.iter().find(|c| c.id == id)
     }

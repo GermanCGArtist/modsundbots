@@ -400,4 +400,26 @@ mod window_option_tests {
         offline.mc_token_expires_at = Some(Utc::now() + chrono::Duration::hours(12));
         assert!(!offline.needs_proactive_refresh(chrono::Duration::hours(6)));
     }
+
+    #[test]
+    fn parse_host_port_handles_ipv4_hostnames_and_ipv6() {
+        use options::{format_classpath_argfile, parse_host_port};
+
+        assert_eq!(
+            parse_host_port("play.example.net"),
+            ("play.example.net", "25565")
+        );
+        assert_eq!(
+            parse_host_port("play.example.net:25566"),
+            ("play.example.net", "25566")
+        );
+        assert_eq!(parse_host_port("127.0.0.1:25570"), ("127.0.0.1", "25570"));
+        assert_eq!(parse_host_port("[::1]:25565"), ("::1", "25565"));
+        assert_eq!(parse_host_port("[2001:db8::1]"), ("2001:db8::1", "25565"));
+        assert_eq!(parse_host_port("::1"), ("::1", "25565"));
+        assert_eq!(parse_host_port("localhost:"), ("localhost", "25565"));
+
+        let argfile = format_classpath_argfile(r"C:\My Games\a.jar;C:\My Games\b.jar");
+        assert!(argfile.starts_with("-cp\n\"C:\\\\My Games\\\\a.jar;C:\\\\My Games\\\\b.jar\"\n"));
+    }
 }

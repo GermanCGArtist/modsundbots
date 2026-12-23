@@ -14,7 +14,10 @@ use crate::profile::{LauncherSettings, Profile, ProfileKind};
 use crate::running::{RunningRecord, RunningStore};
 use crate::window;
 
-use super::options::{ensure_option, hidden_window_jvm_args, mc_supports_quick_play};
+use super::options::{
+    ensure_option, format_classpath_argfile, hidden_window_jvm_args, mc_supports_quick_play,
+    parse_host_port,
+};
 use super::{
     AutoRestartContext, InstanceManager, InstanceState, InstanceStatus, MAX_LOG_LINES,
     RunningEntry, prepare_profile_version_with, push_log,
@@ -121,18 +124,22 @@ impl InstanceManager {
 
         let inner_prog = Arc::clone(&self.inner);
         let pid_prog = profile.id.clone();
-        let on_progress = Arc::new(move |msg: String| {
-            let inner = Arc::clone(&inner_prog);
-            let pid = pid_prog.clone();
-            tokio::spawn(async move {
-                let mut map = inner.write().await;
-                if let Some(entry) = map.get_mut(&pid)
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(msg) = prog_rx.recv().await {
+                let mut map = inner_prog.write().await;
+                if let Some(entry) = map.get_mut(&pid_prog)
                     && entry.generation == launch_gen
                 {
                     entry.status.progress = Some(msg.clone());
                     push_log(&mut entry.status, format!("[MUB] {msg}"));
+                } else {
+                    break;
                 }
-            });
+            }
+        });
+        let on_progress = Arc::new(move |msg: String| {
+            let _ = prog_tx.send(msg);
         });
 
         let java_prog = Arc::clone(&on_progress);
@@ -230,7 +237,25 @@ impl InstanceManager {
         for extra in &profile.jvm_args {
             cmd.arg(extra);
         }
-        cmd.arg("-cp").arg(&classpath_str);
+        if classpath_str.len() > 8000 {
+            let argfile = tmp_dir.join(format!("mub-cp-{launch_gen}.args"));
+            let content = format_classpath_argfile(&classpath_str);
+            if let Err(e) = tokio::task::spawn_blocking({
+                let argfile = argfile.clone();
+                move || fs_util::atomic_write_bytes(&argfile, content.as_bytes())
+            })
+            .await
+            .map_err(|e| MubError::Launch(format!("Argfile task failed: {e}")))
+            .and_then(|r| r)
+            {
+                self.mark_failed_gen(&profile.id, launch_gen, e.to_string())
+                    .await;
+                return Err(e);
+            }
+            cmd.arg(format!("@{}", argfile.display()));
+        } else {
+            cmd.arg("-cp").arg(&classpath_str);
+        }
         cmd.arg(&prepared.main_class);
 
         cmd.arg("--username").arg(&account.username);
@@ -257,10 +282,14 @@ impl InstanceManager {
         if let Some(addr) = &profile.quick_connect {
             let trimmed = addr.trim();
             if !trimmed.is_empty() {
-                let (host, port) = trimmed.split_once(':').unwrap_or((trimmed, "25565"));
+                let (host, port) = parse_host_port(trimmed);
                 if mc_supports_quick_play(&profile.mc_version) {
                     cmd.arg("--quickPlayMultiplayer")
-                        .arg(format!("{host}:{port}"));
+                        .arg(if host.contains(':') {
+                            format!("[{host}]:{port}")
+                        } else {
+                            format!("{host}:{port}")
+                        });
                 } else {
                     cmd.arg("--server").arg(host).arg("--port").arg(port);
                 }
@@ -399,7 +428,7 @@ impl InstanceManager {
 
     /// Terminate a running or restarting instance.
     pub async fn stop_profile(&self, profile_id: &str) -> Result<()> {
-        let (child_to_kill, adopted_pid) = {
+        let (child_to_kill, record_to_remove, adopted_pid) = {
             let mut map = self.inner.write().await;
             let entry = map
                 .get_mut(profile_id)
@@ -411,14 +440,15 @@ impl InstanceManager {
             entry.generation = entry.generation.saturating_add(1);
 
             let child_to_kill = entry.child.take();
+            let record_to_remove = entry
+                .status
+                .pid
+                .map(|pid| (pid, entry.running_file.clone()));
             let adopted_pid = if child_to_kill.is_none()
                 && entry.status.adopted
                 && entry.status.state == InstanceState::Running
             {
-                entry
-                    .status
-                    .pid
-                    .map(|pid| (pid, entry.running_file.clone()))
+                record_to_remove.clone()
             } else {
                 None
             };
@@ -437,10 +467,17 @@ impl InstanceManager {
                     },
                 );
             }
-            (child_to_kill, adopted_pid)
+            (child_to_kill, record_to_remove, adopted_pid)
         };
 
         if let Some(mut child) = child_to_kill {
+            if let Some((pid, running_file)) = record_to_remove {
+                let id = profile_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    RunningStore::remove(&running_file, &id, pid);
+                })
+                .await;
+            }
             let _ = child.kill().await;
         } else if let Some((pid, running_file)) = adopted_pid {
             let id = profile_id.to_string();
