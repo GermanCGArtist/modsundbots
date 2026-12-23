@@ -6,6 +6,7 @@
 
 use crate::nbt::*;
 use claudius_core::{Error, Result};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// What `info` needs from a chunk: cheap to obtain from a short decompressed prefix.
@@ -213,13 +214,48 @@ impl<T> RawPalette<T> {
     }
 }
 
+/// The default state of every block that has properties, `name key=value,...` per line, from the
+/// game's own report (see `scripts/default-states.mjs`).
+const DEFAULT_STATES: &str = include_str!("default_states.txt");
+
+/// A block given by name alone, which since 26.3 means its default state. The properties are
+/// filled in, so the same block is equal in worlds saved before and after.
+fn default_state(name: String) -> BlockState {
+    static TABLE: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        DEFAULT_STATES
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .collect()
+    });
+    let properties = name
+        .strip_prefix("minecraft:")
+        .and_then(|n| table.get(n))
+        .map(|props| {
+            props
+                .split(',')
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    BlockState { name, properties }
+}
+
+/// One palette entry that is a compound: `{Name, Properties}` up to 26.2, `{id, properties}`
+/// since 26.3, or `{"": name}`, which is how NBT wraps a string in a list of mixed types.
 fn read_block_state(r: &mut Reader) -> Result<BlockState> {
     let mut name = String::new();
     let mut properties = Vec::new();
+    let mut only_name = false;
     while let Some((tag, key)) = r.next_entry()? {
         match (key.as_ref(), tag) {
-            ("Name", TAG_STRING) => name = r.string()?.into_owned(),
-            ("Properties", TAG_COMPOUND) => {
+            ("", TAG_STRING) => {
+                name = r.string()?.into_owned();
+                only_name = true;
+            }
+            ("Name" | "id", TAG_STRING) => name = r.string()?.into_owned(),
+            ("Properties" | "properties", TAG_COMPOUND) => {
                 while let Some((t, k)) = r.next_entry()? {
                     if t == TAG_STRING {
                         properties.push((k.into_owned(), r.string()?.into_owned()));
@@ -231,7 +267,14 @@ fn read_block_state(r: &mut Reader) -> Result<BlockState> {
             _ => r.skip(tag)?,
         }
     }
-    Ok(BlockState { name, properties })
+    if name.is_empty() {
+        return Err(Error::Nbt("block palette entry has no name".into()));
+    }
+    Ok(if only_name {
+        default_state(name)
+    } else {
+        BlockState { name, properties }
+    })
 }
 
 fn read_long_array(r: &mut Reader, tag: u8) -> Result<Option<Vec<i64>>> {
@@ -252,13 +295,16 @@ fn read_block_states(r: &mut Reader) -> Result<Paletted<BlockState>> {
         match (key.as_ref(), tag) {
             ("palette", TAG_LIST) => {
                 let (elem, n) = r.list_header()?;
-                if elem != TAG_COMPOUND && n > 0 {
-                    return Err(Error::Nbt(
-                        "block palette is not a list of compounds".into(),
-                    ));
-                }
                 for _ in 0..n {
-                    raw.palette.push(read_block_state(r)?);
+                    raw.palette.push(match elem {
+                        TAG_COMPOUND => read_block_state(r)?,
+                        TAG_STRING => default_state(r.string()?.into_owned()),
+                        _ => {
+                            return Err(Error::Nbt(format!(
+                                "block palette is a list of tag type {elem}"
+                            )))
+                        }
+                    });
                 }
             }
             ("data", t) => raw.data = read_long_array(r, t)?,
@@ -521,6 +567,84 @@ mod tests {
             assert_eq!(s.blocks.get(cell).name, names[cell % 3]);
         }
         assert_eq!(s.biomes.get(10), "minecraft:plains");
+    }
+
+    /// Writes one palette entry.
+    type Entry<'a> = &'a dyn Fn(&mut Vec<u8>);
+
+    /// A block palette list (its elements only) read as the parser does.
+    fn read_palette(elem: u8, entries: &[Entry]) -> Result<Vec<BlockState>> {
+        use crate::nbt::writer::*;
+        let mut b = Vec::new();
+        list_header(&mut b, "palette", elem, entries.len());
+        for e in entries {
+            e(&mut b);
+        }
+        end(&mut b);
+        Ok(read_block_states(&mut Reader::new(&b))?.palette)
+    }
+
+    #[test]
+    fn palettes_of_26_3_equal_the_older_ones() {
+        use crate::nbt::writer::*;
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u16).to_be_bytes());
+            b.extend(s.as_bytes());
+        };
+        let state = |id: &'static str, props: &'static str, axis: &'static str| {
+            move |b: &mut Vec<u8>| {
+                string(b, id, "minecraft:deepslate");
+                compound_start(b, props);
+                string(b, "axis", axis);
+                end(b);
+                end(b);
+            }
+        };
+        let old = read_palette(
+            TAG_COMPOUND,
+            &[
+                &state("Name", "Properties", "y"),
+                &state("Name", "Properties", "x"),
+            ],
+        )
+        .unwrap();
+        // Nothing but default states: plain strings.
+        let plain = read_palette(TAG_STRING, &[&|b| text(b, "minecraft:deepslate")]).unwrap();
+        assert_eq!(plain, old[..1]);
+        // Mixed: the strings are wrapped.
+        let mixed = read_palette(
+            TAG_COMPOUND,
+            &[
+                &|b| {
+                    string(b, "", "minecraft:deepslate");
+                    end(b);
+                },
+                &state("id", "properties", "x"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(mixed, old);
+        assert!(read_palette(TAG_COMPOUND, &[&|b| end(b)]).is_err());
+        assert!(read_palette(TAG_INT, &[&|b| b.extend([0; 4])]).is_err());
+    }
+
+    #[test]
+    fn default_states() {
+        let props = |n: &str| default_state(n.to_owned()).properties;
+        assert!(props("minecraft:stone").is_empty());
+        assert!(props("some_mod:deepslate").is_empty());
+        assert_eq!(
+            props("minecraft:grass_block"),
+            [("snowy".into(), "false".into())]
+        );
+        assert_eq!(props("minecraft:oak_stairs").len(), 4);
+        for line in DEFAULT_STATES.lines() {
+            let (name, list) = line.split_once(' ').unwrap();
+            assert_eq!(
+                props(&format!("minecraft:{name}")).len(),
+                list.split(',').count()
+            );
+        }
     }
 
     #[test]

@@ -9,10 +9,10 @@ use mub_archive::{
     ArchiveProgressEvent, ArchiveRepoConfig, ArchiveRepoStore, HostKeyPolicy, SftpArchiveMode,
     SftpAuthKind, SftpClient, SftpCredentials, SftpKnownHostsStore, SftpProgressEvent,
     SftpServerStore, add_quick_map, backup_soho_snapshot, download_and_archive_from_sftp,
-    download_remote_entries, index_soho_repo_path, ingest_soho_to_map, init_local_soho_repo,
-    list_quick_maps, list_soho_stats, parse_day_spec, remove_quick_map, repair_soho_repo_path,
-    restore_soho_snapshot, serve_map_web_blocking, suggest_next_snapshot_label, sweep_map_thumbs,
-    verify_soho_repo,
+    download_remote_entries, forget_damaged_map_days, index_soho_repo_path, ingest_soho_to_map,
+    init_local_soho_repo, list_quick_maps, list_soho_stats, parse_day_spec, remove_quick_map,
+    repair_soho_repo_path, restore_soho_snapshot, serve_map_web_blocking,
+    suggest_next_snapshot_label, sweep_map_thumbs, verify_soho_repo,
 };
 use mub_core::{AppPaths, list_installed_client_jars, open_url_in_browser};
 use tokio::sync::mpsc;
@@ -56,6 +56,9 @@ pub enum ArchiveAction {
         /// Day numbers or ranges to ingest, e.g. 1,50,100-105
         #[arg(long)]
         days: Option<String>,
+        /// Read days with unreadable chunks again, e.g. of Minecraft 26.3 worlds
+        #[arg(long)]
+        retry_damaged: bool,
     },
     /// Pre-render single-layer overview thumbnails for a Claudius block store
     MapSweep {
@@ -303,13 +306,22 @@ pub async fn handle_archive(action: ArchiveAction, paths: &AppPaths) -> Result<(
             remove_quick_map(&AppPaths::default_root()?, &name)?;
             println!("Deleted quick map '{name}'");
         }
-        ArchiveAction::MapIngest { repo, store, days } => {
+        ArchiveAction::MapIngest {
+            repo,
+            store,
+            days,
+            retry_damaged,
+        } => {
             let store_dir = store.unwrap_or_else(|| {
                 let mut os = repo.as_os_str().to_os_string();
                 os.push(".claudius");
                 PathBuf::from(os)
             });
             let day_set = days.as_deref().map(parse_day_spec).transpose()?;
+            if retry_damaged {
+                let gone = forget_damaged_map_days(&repo, &store_dir)?;
+                println!("Reading {} damaged day(s) again: {gone:?}", gone.len());
+            }
             let summary = ingest_soho_to_map(&repo, &store_dir, day_set, None, |r| {
                 println!(
                     "day={} snapshot={} new_sections={} errors={} {:.2}s",

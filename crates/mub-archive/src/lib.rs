@@ -22,9 +22,10 @@ pub use gdrive::{
 pub use map::{
     DayReport, DimBounds, IngestProgress, MapCell, MapIngestSummary, MapRenderer, MapStoreStatus,
     MapTileOutcome, MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, add_quick_map,
-    clear_map_tile_cache, ingest_soho_to_map, ingest_soho_to_map_with_progress, inspect_map_store,
-    list_quick_maps, open_map_renderer, parse_day_spec, remove_quick_map, resolve_client_jar,
-    serve_map_web_blocking, start_map_web_server, sweep_map_thumbs,
+    clear_map_tile_cache, forget_damaged_map_days, ingest_soho_to_map,
+    ingest_soho_to_map_with_progress, inspect_map_store, list_quick_maps, open_map_renderer,
+    parse_day_spec, remove_quick_map, resolve_client_jar, serve_map_web_blocking,
+    start_map_web_server, sweep_map_thumbs,
 };
 pub use restic::{
     check_repo, import_existing_restic_repo, init_local_repo, list_snapshots,
@@ -915,7 +916,12 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(html.contains("claudius view"));
+        assert!(html.contains("<title>Claudius</title>"));
+        // The page's own files come from the same server.
+        for file in ["viewer.js", "core.js", "viewer.css"] {
+            let reply = client.get(format!("{base_url}{file}")).send().await;
+            assert_eq!(reply.unwrap().status(), 200, "{file}");
+        }
 
         let days_json: Vec<u32> = client
             .get(format!("{base_url}days"))

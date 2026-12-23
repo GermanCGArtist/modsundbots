@@ -933,7 +933,7 @@ fn extract_natives(jar_path: &Path, natives_dir: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(file)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if entry.is_dir() || name.starts_with("META-INF") {
             continue;
         }

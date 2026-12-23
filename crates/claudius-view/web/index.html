@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claudius</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath fill='%23818cf8' d='M0 5h5V0h13v13h-5v5H0v-5h8V5z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="viewer.css">
+<script type="module" src="viewer.js"></script>
+</head>
+<body>
+<canvas id="map" tabindex="0" role="application" aria-label="World map. Arrow keys move, plus and minus zoom, question mark lists all keys."></canvas>
+<div id="wipe" role="separator" aria-label="Wipe position" tabindex="0" hidden><b id="wipeOld"></b><span></span><b id="wipeNew"></b></div>
+
+<section id="panel" aria-label="View settings">
+  <header>
+    <span class="logo" aria-hidden="true"></span><h1>Claudius</h1>
+    <button id="help" title="Keys (?)" aria-label="Keyboard shortcuts">?</button>
+    <button id="fold" title="Hide settings (H)" aria-expanded="true" aria-controls="settings">Hide</button>
+  </header>
+  <div id="settings">
+    <label class="row"><span>World</span><select id="dim"></select></label>
+    <form class="row" id="goForm"><label for="go">Go to</label>
+      <input id="go" placeholder="x z" autocomplete="off" spellcheck="false" aria-describedby="goError">
+      <button>Go</button></form>
+    <p id="goError" class="error" role="alert" hidden>Type two or three numbers: x z, or x y z.</p>
+
+    <h2>Heights</h2>
+    <div class="seg" role="group" aria-label="Heights shown">
+      <button id="modeRange" aria-pressed="true">Range</button>
+      <button id="modeLayer" aria-pressed="false">Single layer</button></div>
+    <div id="rangeRows">
+      <label class="row"><span>Top y</span><input type="range" id="hi"><input type="number" id="hiNum" aria-label="Top y"></label>
+      <label class="row"><span>Bottom y</span><input type="range" id="lo"><input type="number" id="loNum" aria-label="Bottom y"></label>
+    </div>
+    <div id="layerRows" hidden>
+      <label class="row"><span>Layer y</span><input type="range" id="y"><input type="number" id="yNum" aria-label="Layer y"></label>
+      <div class="row"><label class="check"><input type="checkbox" id="ghost"> Dimmed blocks below</label>
+        <button id="playY" aria-pressed="false">Play layers</button></div>
+    </div>
+
+    <h2>Compare</h2>
+    <label class="row"><span>With</span><select id="base"></select></label>
+    <div id="compareRows" hidden>
+      <div class="seg" role="group" aria-label="How to compare">
+        <button id="cmpOverlay" aria-pressed="true">Highlight</button>
+        <button id="cmpSplit" aria-pressed="false">Wipe</button></div>
+      <ul class="legend" id="legend">
+        <li><i class="added"></i>Higher or new</li><li><i class="removed"></i>Lower or gone</li><li><i class="replaced"></i>Other block</li></ul>
+      <div class="row"><span id="changesText" class="grow" role="status"></span>
+        <button id="prevChange" title="Previous changed region (Shift+N)" aria-label="Previous changed region">‹</button>
+        <button id="nextChange" title="Next changed region (N)" aria-label="Next changed region">›</button></div>
+    </div>
+
+    <div class="tools">
+      <button id="fit" title="Show the whole map (F)">Fit</button>
+      <button id="grid" aria-pressed="false" title="Chunk and region borders (G)">Grid</button>
+      <button id="link" title="Copy a link to this view (C)">Copy link</button>
+      <button id="save" title="Save the visible map as a picture (S)">Save PNG</button>
+    </div>
+  </div>
+</section>
+
+<aside id="card" aria-label="Selected block" hidden>
+  <header><h2 id="cardBlock"></h2><button id="cardClose" aria-label="Close">×</button></header>
+  <p id="cardState"></p>
+  <dl id="cardFacts"></dl>
+  <div class="tools"><button id="copyTp">Copy /tp</button><button id="copyPos">Copy position</button>
+    <button id="viaPortal"></button></div>
+  <h2>History of this column</h2>
+  <ol id="history"></ol>
+</aside>
+
+<div id="notice" role="status" hidden><span id="noticeText"></span><button id="retry" hidden>Retry</button></div>
+
+<footer>
+  <div id="status"><span id="hover">Drag to move, scroll to zoom, click a block for details</span>
+    <span id="bar"><i></i><b></b></span></div>
+  <div id="timeline">
+    <div id="progress" aria-hidden="true"><i></i></div>
+    <button id="prevDay" title="Previous day ([)" aria-label="Previous day">‹</button>
+    <button id="playDay" aria-pressed="false" title="Play days (Space)">Play</button>
+    <button id="nextDay" title="Next day (])" aria-label="Next day">›</button>
+    <input type="range" id="day" min="0" aria-label="Day">
+    <select id="daySelect" aria-label="Day"></select>
+    <select id="speed" aria-label="Playback speed">
+      <option value="1000">1 per second</option><option value="400" selected>Normal</option><option value="100">Fast</option></select>
+  </div>
+</footer>
+
+<dialog id="keys" aria-labelledby="keysTitle">
+  <header><h2 id="keysTitle">Keys</h2><button id="keysClose" aria-label="Close">×</button></header>
+  <dl>
+    <dt>Arrows</dt><dd>Move (Shift: faster)</dd>
+    <dt>+ and −</dt><dd>Zoom</dd>
+    <dt>[ and ]</dt><dd>Previous and next day</dd>
+    <dt>Page Up / Down</dt><dd>One layer up or down</dd>
+    <dt>Space</dt><dd>Play days</dd>
+    <dt>L</dt><dd>Range or single layer</dd>
+    <dt>N</dt><dd>Next changed region (Shift: previous)</dd>
+    <dt>F</dt><dd>Whole map</dd>
+    <dt>G</dt><dd>Grid</dd>
+    <dt>C</dt><dd>Copy link</dd>
+    <dt>S</dt><dd>Save PNG</dd>
+    <dt>H</dt><dd>Hide or show the settings</dd>
+    <dt>Escape</dt><dd>Close the block details</dd>
+  </dl>
+</dialog>
+</body>
+</html>

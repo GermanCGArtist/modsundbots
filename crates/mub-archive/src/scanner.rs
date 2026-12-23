@@ -80,7 +80,7 @@ pub(crate) fn fmt_bytes_short(bytes: u64) -> String {
 pub fn inspect_zip_is_world(zip_path: &Path) -> std::result::Result<bool, String> {
     let file = File::open(zip_path).map_err(|e| format!("open failed: {e}"))?;
     let archive = ZipArchive::new(file).map_err(|e| format!("zip header error: {e}"))?;
-    for name in archive.file_names() {
+    for name in archive.file_names().flatten() {
         let norm = name.replace('\\', "/").to_ascii_lowercase();
         if norm == "level.dat"
             || norm.ends_with("/level.dat")

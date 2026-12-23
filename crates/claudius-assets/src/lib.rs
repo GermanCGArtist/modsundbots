@@ -220,6 +220,7 @@ impl BlockPalette {
         let mut names: Vec<String> = jar
             .zip
             .file_names()
+            .filter_map(|n| n.ok())
             .filter_map(|n| {
                 n.strip_prefix("assets/minecraft/blockstates/")
                     .and_then(|n| n.strip_suffix(".json"))
