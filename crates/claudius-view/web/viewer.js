@@ -652,6 +652,14 @@ addEventListener("keydown", e => {
 
 // ---------------------------------------------------------------- wiring
 
+// A menu used with the mouse gives the keyboard back to the map: with the menu still active, N would
+// pick "Nothing" instead of going to the next changed region.
+for (const menu of document.querySelectorAll("select")) {
+  menu.addEventListener("change", () => {
+    if (!menu.matches(":focus-visible")) menu.blur();
+  });
+}
+
 for (const id of ["lo", "hi", "y"]) {
   const set = value => {
     s[id] = +value;
