@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 const TILE: usize = 512;
 /// How far a single layer looks down through air.
 pub const GHOST_DEPTH: i32 = 32;
+/// Colours of a comparison: the surface got higher, lower, or is another block.
+const ADDED: [u8; 4] = [34, 211, 126, 230];
+const REMOVED: [u8; 4] = [244, 91, 105, 230];
+const REPLACED: [u8; 4] = [245, 183, 49, 230];
 /// Region G-buffers kept in memory (about 3.4 MB each).
 const GBUFFERS: usize = 1000;
 
@@ -47,7 +51,7 @@ pub struct DimBounds {
 }
 
 /// Highest non-air block at one `(x, z)` column inside a view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeHit {
     pub y: i32,
     pub block: String,
@@ -174,6 +178,27 @@ impl Renderer {
         Ok(out)
     }
 
+    /// Lowest and highest block height of a dimension on a day.
+    pub fn y_range(&self, day: u32, dim: &str) -> Res<(i32, i32)> {
+        Ok(self.source(day)?.y_range(dim)?)
+    }
+
+    /// Regions whose blocks inside the view differ between `v.day` and `v.base`.
+    pub fn changed_regions(&self, v: &View) -> Res<Vec<RegionPos>> {
+        let base = v.base.ok_or("no day to compare with")?;
+        let mut all = self.source(v.day)?.regions(&v.dim)?;
+        all.extend(self.source(base)?.regions(&v.dim)?);
+        all.sort_unstable();
+        all.dedup();
+        let mut out = Vec::new();
+        for r in all {
+            if self.region_key(v, v.day, r)? != self.region_key(v, base, r)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn source(&self, day: u32) -> Res<Arc<StoreSource>> {
         if let Some(s) = lock(&self.sources).get(&day) {
             return Ok(s.clone());
@@ -220,6 +245,32 @@ impl Renderer {
         Ok(None)
     }
 
+    /// What the top of one column inside `v` was over all days: the first day, and every day on
+    /// which it became something else.
+    pub fn history(&self, v: &View, x: i32, z: i32) -> Res<Vec<(u32, Option<ProbeHit>)>> {
+        let r = RegionPos {
+            x: x.div_euclid(512),
+            z: z.div_euclid(512),
+        };
+        let mut out: Vec<(u32, Option<ProbeHit>)> = Vec::new();
+        let mut last = None;
+        for (day, region) in self.shared()?.region_days(&v.dim, r)? {
+            // The same region as the day before: nothing in it changed.
+            if last == Some(region) {
+                continue;
+            }
+            last = Some(region);
+            let hit = match region {
+                Some(_) => self.probe(&View { day, ..v.clone() }, x, z)?,
+                None => None,
+            };
+            if out.last().is_none_or(|(_, before)| *before != hit) {
+                out.push((day, hit));
+            }
+        }
+        Ok(out)
+    }
+
     fn region_key(&self, v: &View, day: u32, r: RegionPos) -> Res<Option<Key>> {
         let src = self.source(day)?;
         Ok(src.window(v.floor(), v.hi).key(&v.dim, r)?)
@@ -237,7 +288,8 @@ impl Renderer {
             return Ok(TileOutcome::Cancelled);
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"tile1");
+        // Raise the number when tiles of that kind are drawn differently.
+        h.update(if v.base.is_some() { b"diff2" } else { b"tile1" });
         h.update(&self.pal.fingerprint().to_le_bytes());
         for n in [
             level,
@@ -444,7 +496,7 @@ impl Renderer {
         std::fs::write(&tmp, data)?;
         // Another thread may have written the same tile meanwhile.
         if std::fs::rename(&tmp, path).is_err() {
-            std::fs::remove_file(&tmp)?;
+            let _ = std::fs::remove_file(&tmp);
         }
         Ok(())
     }
@@ -468,8 +520,17 @@ impl Renderer {
             e.1.clone()
         };
         // Nothing in here may wait for the rayon pool: other pool threads may be waiting for us.
-        let done = slot.get_or_init(|| self.extract(v, day, r).map_err(|e| e.to_string()));
-        Ok(Some(done.clone()?))
+        let done = slot
+            .get_or_init(|| self.extract(v, day, r).map_err(|e| e.to_string()))
+            .clone();
+        if done.is_err() {
+            // Do not remember a failure: the next request tries again.
+            let mut b = lock(&self.buffers);
+            if b.map.get(&key).is_some_and(|e| Arc::ptr_eq(&e.1, &slot)) {
+                b.map.remove(&key);
+            }
+        }
+        Ok(Some(done?))
     }
 
     fn gbuffer_cancellable(
@@ -613,7 +674,7 @@ impl Renderer {
         Ok(TileOutcome::Ready(visible(out)))
     }
 
-    /// Blocks that differ from the base day, in magenta.
+    /// Blocks that differ from the base day, coloured by what happened to the surface.
     fn changes_cancellable(
         &self,
         v: &View,
@@ -635,20 +696,30 @@ impl Renderer {
             return Ok(TileOutcome::Cancelled);
         }
         let cell = |g: &Option<Arc<Gbuffer>>, i: usize| match g {
-            Some(g) if g.block[i] != 0 => Some((g.name(g.block[i]).to_string(), g.height[i])),
+            Some(g) if g.block[i] != 0 => Some((i32::from(g.height[i]), g.block[i])),
             _ => None,
         };
-        let same = |i: usize| match (&new, &old) {
-            (Some(a), Some(b)) => {
-                a.height[i] == b.height[i] && a.name(a.block[i]) == b.name(b.block[i])
-            }
-            _ => cell(&new, i).is_none() && cell(&old, i).is_none(),
+        // Block numbers belong to one G-buffer, so names are compared, once per pair.
+        let mut same_name: HashMap<(u16, u16), bool> = HashMap::new();
+        let mut same = |a: u16, b: u16| {
+            *same_name.entry((a, b)).or_insert_with(
+                || matches!((&new, &old), (Some(n), Some(o)) if n.name(a) == o.name(b)),
+            )
         };
         let mut out = vec![0u8; TILE * TILE * 4];
         for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            if !same(i) {
-                *px = [255, 0, 255, 220];
-            }
+            let color = match (cell(&new, i), cell(&old, i)) {
+                (Some((y, a)), Some((was, b))) => match y.cmp(&was) {
+                    std::cmp::Ordering::Greater => ADDED,
+                    std::cmp::Ordering::Less => REMOVED,
+                    std::cmp::Ordering::Equal if same(a, b) => continue,
+                    std::cmp::Ordering::Equal => REPLACED,
+                },
+                (Some(_), None) => ADDED,
+                (None, Some(_)) => REMOVED,
+                (None, None) => continue,
+            };
+            *px = color;
         }
         Ok(TileOutcome::Ready(visible(out)))
     }

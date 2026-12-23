@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 
 use claudius_assets::BlockPalette;
 use claudius_store::{
-    Control, IngestOptions, StoreSource, ingest_with_cancel, ingest_with_progress, ingest_world_dir,
+    Control, IngestOptions, StoreSource, forget_damaged, ingest_with_cancel, ingest_with_progress,
+    ingest_world_dir, snapshot_names,
 };
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -173,6 +174,19 @@ pub fn ingest_soho_to_map_with_progress(
     summary.cancelled = cancelled;
     summary.total_days = StoreSource::days(store_dir).map(|d| d.len()).unwrap_or(0);
     Ok(summary)
+}
+
+/// Take days with unreadable chunks out of the map, so that the next ingest reads them again: a
+/// newer version may understand what an older one could not (worlds of Minecraft 26.3). Days whose
+/// snapshot is no longer in the repository stay. Returns the days taken out.
+pub fn forget_damaged_map_days(soho_repo: &Path, store_dir: &Path) -> Result<Vec<u32>> {
+    let run = || {
+        let names = snapshot_names(soho_repo)?;
+        forget_damaged(store_dir, |n| names.contains(n))
+    };
+    run().map_err(|e: anyhow::Error| {
+        MubError::Archive(format!("Could not reset damaged map days: {e:#}"))
+    })
 }
 
 /// What a queue just backed up, to be added to the repository's map.

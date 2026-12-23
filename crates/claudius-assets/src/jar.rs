@@ -56,6 +56,7 @@ impl Pack {
         match self {
             Pack::Zip(z) => z
                 .file_names()
+                .filter_map(|n| n.ok())
                 .filter_map(|n| n.strip_prefix(dir)?.strip_suffix(ext).map(str::to_owned))
                 .collect(),
             Pack::Dir(d) => std::fs::read_dir(d.join(dir))
@@ -463,6 +464,7 @@ impl Jar {
         let mut names: Vec<String> = self
             .zip
             .file_names()
+            .filter_map(|n| n.ok())
             .filter_map(|n| {
                 n.strip_prefix("data/minecraft/worldgen/biome/")
                     .and_then(|n| n.strip_suffix(".json"))

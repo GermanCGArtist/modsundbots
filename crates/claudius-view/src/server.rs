@@ -9,15 +9,43 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tiny_http::{Header, Request, Response, Server};
 
-const PAGE: &str = include_str!("page.html");
+/// The page and its parts: path, MIME type, content.
+const FILES: [(&str, &str, &str); 4] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("../web/index.html"),
+    ),
+    (
+        "/viewer.css",
+        "text/css; charset=utf-8",
+        include_str!("../web/viewer.css"),
+    ),
+    (
+        "/viewer.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../web/viewer.js"),
+    ),
+    (
+        "/core.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../web/core.js"),
+    ),
+];
+/// The page loads nothing from anywhere else.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                   img-src 'self' blob: data:; base-uri 'none'; form-action 'none'";
+/// How often the tile cache is brought back below its limit.
+const PRUNE_EVERY: Duration = Duration::from_secs(15 * 60);
 const WORKERS: usize = 12;
 const MAX_ACTIVE_TILE_RENDERS: usize = 6;
 const MAX_TRACKED_CLIENTS: usize = 64;
 
-/// Delete the oldest cached tiles until the cache is within `limit` bytes.
+/// Delete the oldest cached tiles until the cache is within `limit` bytes. Safe while tiles are
+/// being served: a tile that is gone is drawn again.
 pub fn prune_tile_cache(cache: &Path, limit: u64) -> std::io::Result<()> {
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let Ok(dirs) = std::fs::read_dir(cache) else {
@@ -30,8 +58,14 @@ pub fn prune_tile_cache(cache: &Path, limit: u64) -> std::io::Result<()> {
         }
         for f in std::fs::read_dir(dir.path())? {
             let f = f?;
-            let m = f.metadata()?;
-            files.push((m.modified()?, m.len(), f.path()));
+            // Being written, or gone since the folder was listed.
+            let fresh = f.file_name().to_string_lossy().starts_with("tmp-");
+            let Ok(m) = f.metadata() else { continue };
+            let modified = m.modified()?;
+            if fresh && modified.elapsed().is_ok_and(|age| age < PRUNE_EVERY) {
+                continue;
+            }
+            files.push((modified, m.len(), f.path()));
         }
     }
     let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -40,8 +74,10 @@ pub fn prune_tile_cache(cache: &Path, limit: u64) -> std::io::Result<()> {
         if total <= limit {
             break;
         }
-        std::fs::remove_file(path)?;
-        total -= len;
+        // A file in use stays until the next time.
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
     }
     Ok(())
 }
@@ -147,8 +183,6 @@ impl WebViewServer {
         if days.is_empty() {
             return Err("the store holds no days yet: build the map store first".into());
         }
-        let _ = prune_tile_cache(&store.join("tiles"), cache_gb << 30);
-
         let server = match preferred_port {
             Some(p) if p != 0 => {
                 Server::http(("127.0.0.1", p)).or_else(|_| Server::http(("127.0.0.1", 0)))?
@@ -163,7 +197,7 @@ impl WebViewServer {
         let server = Arc::new(server);
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(ServerState::new());
-        let workers = (0..WORKERS)
+        let mut workers: Vec<JoinHandle<()>> = (0..WORKERS)
             .map(|i| {
                 let server = Arc::clone(&server);
                 let renderer = Arc::clone(&renderer);
@@ -188,6 +222,23 @@ impl WebViewServer {
                     .expect("spawn claudius web worker")
             })
             .collect();
+        // In the background: a full cache holds hundreds of thousands of files to look at.
+        let (tiles, stopping) = (store.join("tiles"), Arc::clone(&stop));
+        workers.push(
+            std::thread::Builder::new()
+                .name("claudius-web-prune".into())
+                .spawn(move || {
+                    while !stopping.load(Ordering::Relaxed) {
+                        if let Err(e) = prune_tile_cache(&tiles, cache_gb.saturating_mul(1 << 30)) {
+                            eprintln!("tile cache: {e}");
+                        }
+                        let next = Instant::now() + PRUNE_EVERY;
+                        while Instant::now() < next && !stopping.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                })?,
+        );
 
         Ok(Self {
             port,
@@ -234,11 +285,13 @@ pub fn serve_blocking(
         return Err("the store holds no days yet: ingest snapshots first".into());
     }
     let pal = BlockPalette::from_jar_with_packs(jar, packs)?;
-    prune_tile_cache(&store.join("tiles"), cache_gb << 30)?;
     let renderer = Arc::new(Renderer::new(store.clone(), pal).map_err(|e| e.to_string())?);
     let mut srv =
         WebViewServer::start(renderer, store, Some(port), cache_gb).map_err(|e| e.to_string())?;
     let url = srv.url();
+    if port != 0 && srv.port() != port {
+        println!("port {port} is taken, using {} instead", srv.port());
+    }
     println!("serving {} days on {url}", days.len());
     on_ready(&url);
     for w in std::mem::take(&mut srv.workers) {
@@ -279,20 +332,29 @@ fn answer(
     state: &ServerState,
     stop: &AtomicBool,
 ) {
-    // Refuse other host names, so a web page elsewhere cannot reach the server by DNS tricks.
-    let local = request.headers().iter().any(|h| {
-        h.field.equiv("Host")
-            && (h.value.as_str().starts_with("127.0.0.1")
-                || h.value.as_str().starts_with("localhost"))
-    });
+    // Refuse other host names, so a web page elsewhere cannot reach the server by DNS tricks,
+    // and requests that a page of another site makes to this address.
+    let header = |name: &'static str| {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+    let local = header("Host").is_some_and(is_local_host)
+        && !(header("Sec-Fetch-Site") == Some("cross-site")
+            && header("Sec-Fetch-Mode") != Some("navigate"));
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let q: HashMap<&str, &str> = query.split('&').filter_map(|p| p.split_once('=')).collect();
     let reply = if local {
         route(path, &q, renderer, store, state, stop).unwrap_or_else(|e| {
-            eprintln!("{url}: {e}");
+            let status = if e.is::<BadRequest>() { 400 } else { 500 };
+            if status == 500 {
+                eprintln!("{url}: {e}");
+            }
             Reply {
-                status: 500,
+                status,
                 mime: "text/plain",
                 cache_control: "no-store",
                 body: e.to_string().into_bytes(),
@@ -307,19 +369,53 @@ fn answer(
         }
     };
     let mut response = Response::from_data(reply.body).with_status_code(reply.status);
-    if let Ok(h) = Header::from_bytes("Content-Type", reply.mime) {
-        response = response.with_header(h);
-    }
-    if let Ok(h) = Header::from_bytes("Cache-Control", reply.cache_control) {
-        response = response.with_header(h);
+    for (name, value) in [
+        ("Content-Type", reply.mime),
+        ("Cache-Control", reply.cache_control),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Security-Policy", CSP),
+    ] {
+        if let Ok(h) = Header::from_bytes(name, value) {
+            response = response.with_header(h);
+        }
     }
     let _ = request.respond(response);
 }
 
+/// A request that asks for something impossible: the caller's mistake, not ours.
+#[derive(Debug)]
+struct BadRequest(String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadRequest {}
+
+fn bad(what: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(BadRequest(what.into()))
+}
+
+/// `127.0.0.1`, `localhost` or `[::1]`, with or without a port, and nothing else:
+/// `127.0.0.1.example.com` is a name anybody can own.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name == "127.0.0.1" || name == "[::1]" || name.eq_ignore_ascii_case("localhost")
+}
+
+fn parse<T: std::str::FromStr>(q: &HashMap<&str, &str>, name: &str) -> Res<T> {
+    let text = q.get(name).ok_or_else(|| bad(format!("missing {name}")))?;
+    text.parse()
+        .map_err(|_| bad(format!("{name}: {text:?} is not a number in range")))
+}
+
 fn num(q: &HashMap<&str, &str>, name: &str) -> Res<i32> {
-    Ok(q.get(name)
-        .ok_or_else(|| format!("missing {name}"))?
-        .parse()?)
+    parse(q, name)
 }
 
 fn register_client_gen(q: &HashMap<&str, &str>, state: &ServerState) -> Option<Arc<AtomicBool>> {
@@ -332,12 +428,12 @@ fn view(q: &HashMap<&str, &str>) -> Res<View> {
     let dim = q.get("dim").copied().unwrap_or("minecraft:overworld");
     let (lo, hi) = (num(q, "lo")?, num(q, "hi")?);
     if lo > hi || lo < -2048 || hi > 2047 {
-        return Err("bad height range".into());
+        return Err(bad("bad height range"));
     }
     Ok(View {
-        day: num(q, "d")?.try_into()?,
+        day: parse(q, "d")?,
         base: match q.get("base") {
-            Some(b) if !b.is_empty() => Some(b.parse()?),
+            Some(b) if !b.is_empty() => Some(parse(q, "base")?),
             _ => None,
         },
         dim: dim.replace("%3A", ":"),
@@ -355,8 +451,10 @@ fn route(
     state: &ServerState,
     stop: &AtomicBool,
 ) -> Res<Reply> {
+    if let Some((_, mime, text)) = FILES.iter().find(|f| f.0 == path) {
+        return Ok(ok(mime, "no-store", (*text).into()));
+    }
     Ok(match path {
-        "/" => ok("text/html; charset=utf-8", "no-store", PAGE.into()),
         "/cancel" => {
             if let (Some(cid), Some(gen)) = (
                 q.get("cid").copied().filter(|s| !s.is_empty()),
@@ -379,13 +477,18 @@ fn route(
             let snaps = StoreSource::snapshot_days(store)?;
             ok("application/json", "no-store", serde_json::to_vec(&snaps)?)
         }
-        // Dimensions of a day and the region rectangle each one covers.
+        // Dimensions of a day: the region rectangle each one covers, and its lowest and highest
+        // block.
         "/dims" => {
             let _ = register_client_gen(q, state);
-            let dims = r.dims(num(q, "d")?.try_into()?)?;
+            let day = parse(q, "d")?;
             let mut out = serde_json::Map::new();
-            for d in dims {
-                out.insert(d.dim, json!([d.min_rx, d.min_rz, d.max_rx, d.max_rz]));
+            for d in r.dims(day)? {
+                let (y0, y1) = r.y_range(day, &d.dim)?;
+                out.insert(
+                    d.dim,
+                    json!([d.min_rx, d.min_rz, d.max_rx, d.max_rz, y0, y1]),
+                );
             }
             ok("application/json", "no-store", serde_json::to_vec(&out)?)
         }
@@ -401,8 +504,8 @@ fn route(
             let (level, x, y) = (num(q, "z")?, num(q, "x")?, num(q, "y")?);
             let v = view(q)?;
             let allowed = matches!(level, -7..=0) || (v.base.is_none() && matches!(level, 2..=4));
-            if !allowed || x.abs() > 100_000 || y.abs() > 100_000 {
-                return Err("no such tile".into());
+            if !allowed || x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+                return Err(bad("no such tile"));
             }
             let Some(_slot) = state.acquire_tile_slot(&cancel, stop) else {
                 return Ok(cancelled_reply());
@@ -418,12 +521,35 @@ fn route(
                 },
             }
         }
+        // Regions that differ between two days, as [x, z].
+        "/changes" => {
+            let v = view(q)?;
+            if v.base.is_none() {
+                return Err(bad("missing base"));
+            }
+            let list: Vec<[i32; 2]> = r
+                .changed_regions(&v)?
+                .into_iter()
+                .map(|r| [r.x, r.z])
+                .collect();
+            ok("application/json", "no-store", serde_json::to_vec(&list)?)
+        }
         // The highest block (that is not air) of one column inside the view.
         "/probe" => {
             let v = view(q)?;
             let (x, z) = (num(q, "x")?, num(q, "z")?);
             let found = r.probe(&v, x, z)?;
             ok("application/json", "no-store", serde_json::to_vec(&found)?)
+        }
+        // The same for every day on which it changed.
+        "/history" => {
+            let v = view(q)?;
+            let list: Vec<_> = r
+                .history(&v, num(q, "x")?, num(q, "z")?)?
+                .into_iter()
+                .map(|(day, hit)| json!({"day": day, "hit": hit}))
+                .collect();
+            ok("application/json", "no-store", serde_json::to_vec(&list)?)
         }
         _ => Reply {
             status: 404,
@@ -437,6 +563,61 @@ fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_computer_is_local() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8123",
+            "localhost:8123",
+            "LocalHost",
+            "[::1]:8123",
+        ] {
+            assert!(is_local_host(host), "{host}");
+        }
+        for host in [
+            "127.0.0.1.example.com",
+            "localhost.example.com:8123",
+            "example.com",
+            "127.0.0.1:8123.example.com",
+            "",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn wrong_parameters_are_the_callers_mistake() {
+        let q = |s: &'static str| s.split('&').filter_map(|p| p.split_once('=')).collect();
+        for query in [
+            "d=x&lo=0&hi=1",
+            "d=-1&lo=0&hi=1",
+            "d=1&lo=5&hi=1",
+            "d=1&hi=1",
+            "d=1&lo=0&hi=1&base=x",
+        ] {
+            assert!(view(&q(query)).unwrap_err().is::<BadRequest>(), "{query}");
+        }
+        assert_eq!(view(&q("d=2&lo=-64&hi=319&base=1")).unwrap().base, Some(1));
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_tiles() {
+        let dir = std::env::temp_dir().join(format!("claudius-prune-{}", std::process::id()));
+        let sub = dir.join("ab");
+        std::fs::create_dir_all(&sub).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(1000);
+        for (name, age) in [("a.png", 2), ("b.png", 1), ("c.png", 0)] {
+            let f = std::fs::File::create(sub.join(name)).unwrap();
+            f.set_len(100).unwrap();
+            f.set_modified(old - Duration::from_secs(age)).unwrap();
+        }
+        std::fs::write(sub.join("tmp-1-1"), [0; 500]).unwrap();
+        prune_tile_cache(&dir, 200).unwrap();
+        let left = |n: &str| sub.join(n).exists();
+        assert!(!left("a.png") && left("b.png") && left("c.png") && left("tmp-1-1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn server_state_cancels_older_generation_and_rejects_stale() {

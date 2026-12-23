@@ -101,6 +101,19 @@ impl SharedStore {
         out
     }
 
+    /// The stored content of one region on every day, ascending: `None` where a day lacks it.
+    /// Equal numbers mean equal blocks.
+    pub fn region_days(&self, dim: &str, r: RegionPos) -> Result<Vec<(u32, Option<u32>)>> {
+        self.query(|db| {
+            let mut q = db.prepare_cached(
+                "SELECT d.day, r.region FROM days d LEFT JOIN day_regions r
+                 ON r.day = d.day AND r.dim = ?1 AND r.x = ?2 AND r.z = ?3 ORDER BY d.day",
+            )?;
+            let rows = q.query_map(params![dim, r.x, r.z], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub(crate) fn region_hash(&self, id: u32) -> Result<[u8; 32]> {
         if let Some(h) = self
             .region_hashes
@@ -382,6 +395,34 @@ impl StoreSource {
 
     pub(crate) fn region_id(&self, dim: &str, r: RegionPos) -> Result<Option<u32>> {
         Ok(self.region_map(dim)?.get(&(r.x, r.z)).copied())
+    }
+
+    /// Lowest and highest block height of a dimension. The store leaves out sections of nothing
+    /// but air, so this starts from the usual heights and widens them by what a sample of the
+    /// chunks holds (data packs may make a world taller).
+    pub fn y_range(&self, dim: &str) -> Result<(i32, i32)> {
+        const REGIONS: usize = 8;
+        let (mut low, mut high) = if dim == crate::OVERWORLD {
+            (-64, 319)
+        } else {
+            (0, 255)
+        };
+        let map = self.region_map(dim)?;
+        let mut at: Vec<_> = map.iter().map(|(&pos, &id)| (pos, id)).collect();
+        at.sort_unstable();
+        let step = at.len().div_ceil(REGIONS).max(1);
+        for (_, id) in at.into_iter().step_by(step) {
+            for &col in self.region_data(id)?.iter().step_by(37) {
+                if col == 0 {
+                    continue;
+                }
+                for &(y, _) in self.column(col)?.iter() {
+                    low = low.min(i32::from(y) * 16);
+                    high = high.max(i32::from(y) * 16 + 15);
+                }
+            }
+        }
+        Ok((low, high))
     }
 
     /// The 1024 column ids of a region.
