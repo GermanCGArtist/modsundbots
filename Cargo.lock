@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "mub-cli"
-version = "0.10.20"
+version = "0.10.21"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3774,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "mub-gui"
-version = "0.10.20"
+version = "0.10.21"
 dependencies = [
  "chrono",
  "eframe",
