@@ -78,9 +78,50 @@ impl ChunkColumn {
 pub struct World {
     pub view_dirty: Option<std::collections::HashSet<(i32, i32, i32)>>,
     pub chunks: crate::fasthash::FxHashMap<(i32, i32), ChunkColumn>,
+    /// where this bot died (x, z), newest last: the path search steers round them (a 2-bot trench run lost
+    /// one bot 14 times in the same 130 blocks of shore, walking the same route after every respawn)
+    pub danger: Vec<(i32, i32)>,
+    /// Boxes nothing may be dug or placed in (locks and protected areas of the current job).
+    pub kept_boxes: Vec<Box3>,
+    /// Block names the current task preserves, without the `minecraft:` prefix.
+    pub kept_names: Vec<String>,
+    /// Boxes being flooded: their walls and floor are not dug.
+    pub basins: Vec<Box3>,
+    /// The schematic being built: its blocks that stand as they should are not dug.
+    pub built: Option<std::sync::Arc<crate::schem::Plan>>,
+    /// The build closed round the bot: it may dig its way out (the blocks are put back).
+    pub let_out: bool,
 }
 
+/// A death spot's reach in blocks, and what a step inside costs on top of the 10 of a plain one.
+const DANGER_RADIUS: i32 = 24;
+const DANGER_STEP_COST: i32 = 40;
+const DANGER_KEEP: usize = 16;
+
 impl World {
+    /// Remember a death spot; one near an older one replaces it, the oldest drops past the cap.
+    pub fn note_death(&mut self, x: i32, z: i32) {
+        self.danger
+            .retain(|&(dx, dz)| (dx - x).abs().max((dz - z).abs()) > DANGER_RADIUS / 2);
+        self.danger.push((x, z));
+        if self.danger.len() > DANGER_KEEP {
+            self.danger.remove(0);
+        }
+    }
+
+    /// Extra path cost of standing at (x, z): 0 away from every death spot, up to the step cost at one.
+    #[inline]
+    pub fn danger_cost(&self, x: i32, z: i32) -> i32 {
+        let mut best = 0;
+        for &(dx, dz) in &self.danger {
+            let d = (dx - x).abs().max((dz - z).abs());
+            if d < DANGER_RADIUS {
+                best = best.max(DANGER_STEP_COST * (DANGER_RADIUS - d) / DANGER_RADIUS + 1);
+            }
+        }
+        best
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub fn is_air_state(state: u32) -> bool {
@@ -148,8 +189,46 @@ impl World {
         self.info(x, y, z).is_some_and(BlockInfo::is_falling)
     }
 
+    /// On locked land or in one of the project's protected areas.
+    pub fn is_protected(&self, x: i32, y: i32, z: i32) -> bool {
+        self.kept_boxes.iter().any(|b| b.covers(x, y, z))
+    }
+
+    /// A block the work must leave alone: on locked land, in one of the project's protected areas, or of a kind
+    /// the task preserves. Every dig asks (drive_break), so travel, pillars and carving keep off it too.
+    pub fn is_kept(&self, x: i32, y: i32, z: i32) -> bool {
+        self.is_protected(x, y, z)
+            || (self.basins.iter().any(|b| {
+                x >= b.x - 1
+                    && x <= b.east + 1
+                    && y >= b.y - 1
+                    && y <= b.top
+                    && z >= b.z - 1
+                    && z <= b.south + 1
+            }) && !self.basins.iter().any(|b| b.covers(x, y, z)))
+            || (!self.kept_names.is_empty()
+                && self
+                    .block_name(x, y, z)
+                    .is_some_and(|n| self.kept_names.iter().any(|k| k == n)))
+            || self
+                .built
+                .as_ref()
+                .filter(|_| !self.let_out)
+                .and_then(|p| p.cells.get(&(x, y, z)))
+                .is_some_and(|&want| {
+                    !registry::block_info(want).is_air()
+                        && self
+                            .get_block(x, y, z)
+                            .is_some_and(|s| crate::schem::same(s, want))
+                })
+    }
+
     pub fn is_unbreakable(&self, x: i32, y: i32, z: i32) -> bool {
-        self.info(x, y, z).is_some_and(BlockInfo::is_unbreakable)
+        // beds count as unbreakable: the base beds hold the bots' respawn points (a bot carving its way out
+        // of the base broke the bed it had just set its spawn at)
+        self.info(x, y, z)
+            .is_some_and(|b| b.is_unbreakable() || b.name.ends_with("_bed"))
+            || self.is_kept(x, y, z)
     }
 
     pub fn block_name(&self, x: i32, y: i32, z: i32) -> Option<&'static str> {

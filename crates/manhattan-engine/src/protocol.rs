@@ -36,6 +36,7 @@ pub const CB_SET_ENTITY_DATA: usize = 101;
 pub const CB_SET_HEALTH: usize = 106;
 pub const CB_SET_HELD_SLOT: usize = 107;
 pub const CB_SET_PLAYER_INVENTORY: usize = 110;
+pub const CB_SET_TIME: usize = 115;
 pub const CB_TAKE_ITEM_ENTITY: usize = 127;
 pub const CB_TELEPORT_ENTITY: usize = 128;
 pub const CB_UPDATE_MOB_EFFECT: usize = 135;

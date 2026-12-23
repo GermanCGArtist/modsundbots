@@ -9,7 +9,10 @@ use std::collections::{BinaryHeap, VecDeque};
 /// Half the player box width (0.6), less a hair so a box exactly touching a block face does not collide. A
 /// narrower box lets the bot step where the server finds it inside a block and snaps it back.
 const PLAYER_HALF_W: f64 = 0.3 - 1e-6;
-const PLAYER_H: f64 = 1.78;
+/// The vanilla 1.8, less a hair so that a head just touching a ceiling is clear of it. At 1.78 a bot floating
+/// under a lid sent positions with its head in the block; the server set it back every tick, which restarted its
+/// dig each time (drown_escape under two layers of glass).
+const PLAYER_H: f64 = 1.8 - 1.0e-5;
 const WALK_SPEED: f64 = 0.21;
 /// Sprinting on the ground: vanilla's 1.3 times walking (0.2806 blocks a tick).
 const SPRINT_SPEED: f64 = 0.27;
@@ -34,23 +37,24 @@ pub fn is_standable_dry(world: &World, x: i32, y: i32, z: i32) -> bool {
     world.is_solid(x, y - 1, z) && world.is_passable(x, y, z) && world.is_passable(x, y + 1, z)
 }
 
+/// Whether the player's box at this position is free of blocks and lava.
 pub fn aabb_clear(world: &World, x: f64, y: f64, z: f64) -> bool {
+    !aabb_any(x, y, z, |bx, by, bz| !is_open_for_body(world, bx, by, bz))
+}
+
+/// Whether lava reaches into the player's box.
+pub fn in_lava(world: &World, x: f64, y: f64, z: f64) -> bool {
+    aabb_any(x, y, z, |bx, by, bz| world.is_lava(bx, by, bz))
+}
+
+fn aabb_any(x: f64, y: f64, z: f64, hit: impl Fn(i32, i32, i32) -> bool) -> bool {
     let min_x = (x - PLAYER_HALF_W).floor() as i32;
     let max_x = (x + PLAYER_HALF_W).floor() as i32;
     let min_y = (y + 0.0005).floor() as i32;
     let max_y = (y + PLAYER_H).floor() as i32;
     let min_z = (z - PLAYER_HALF_W).floor() as i32;
     let max_z = (z + PLAYER_HALF_W).floor() as i32;
-    for by in min_y..=max_y {
-        for bz in min_z..=max_z {
-            for bx in min_x..=max_x {
-                if !is_open_for_body(world, bx, by, bz) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    (min_y..=max_y).any(|by| (min_z..=max_z).any(|bz| (min_x..=max_x).any(|bx| hit(bx, by, bz))))
 }
 
 pub fn look_at(eye_x: f64, eye_y: f64, eye_z: f64, tx: f64, ty: f64, tz: f64) -> (f32, f32) {
@@ -85,6 +89,9 @@ impl PartialOrd for Node {
         Some(self.cmp(other))
     }
 }
+
+/// Extra path cost of a step with the head under water.
+const SUBMERGED_COST: i32 = 40;
 
 pub fn find_path<G, H>(
     world: &World,
@@ -130,6 +137,8 @@ where
         if expanded >= max_nodes {
             break;
         }
+        // leaving a cell near where this bot died costs extra: the search goes round it when it can
+        let g = g + world.danger_cost(cur.0, cur.2);
 
         let (x, y, z) = cur;
         let cur_h = heuristic(x, y, z);
@@ -138,13 +147,22 @@ where
             best_partial = cur;
         }
 
+        // Swimming with the feet over the surface: there is nothing to jump from, and a bank one block over that is
+        // out of reach (terrain_nav bobbed below one until the time ran out).
+        let afloat =
+            !world.is_water(x, y, z) && world.is_water(x, y - 1, z) && !world.is_solid(x, y - 1, z);
+
         // Cardinal steps: same Y, step up +1, drop -1..-3 (or deeper into water)
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let nx = x + dx;
             let nz = z + dz;
             // swimming is about half walking speed (0.11 vs 0.21 blocks a tick): a water step costs twice a dry
             // one, not more, or a long search spends its whole budget on land before it tries a river
-            let step_water_cost = if world.is_water(nx, y, nz) || world.is_water(nx, y - 1, nz) {
+            // Under water it costs much more: the bot swims up for air whenever its head is under, and never got to
+            // waypoints on a lake's floor (terrain_nav: it bobbed over them until the time ran out).
+            let step_water_cost = if world.is_water(nx, y + 1, nz) {
+                SUBMERGED_COST
+            } else if world.is_water(nx, y, nz) || world.is_water(nx, y - 1, nz) {
                 10
             } else {
                 0
@@ -161,7 +179,8 @@ where
                 );
             }
             // Step up +1
-            if is_open_for_body(world, x, y + 2, z) && is_standable(world, nx, y + 1, nz) {
+            if !afloat && is_open_for_body(world, x, y + 2, z) && is_standable(world, nx, y + 1, nz)
+            {
                 let up_water = if world.is_water(nx, y + 1, nz) { 10 } else { 0 };
                 push_neighbor(
                     cur,
@@ -183,7 +202,10 @@ where
                         break;
                     }
                     if info.is_water() {
-                        if is_standable(world, nx, ny, nz) {
+                        // a drop of 3 or more into water is a way into a pond whose walls are as high: nothing
+                        // in the path climbs back out, and where the Engine may not place or break blocks
+                        // (outside the job's boxes) the bots stay there. Go round.
+                        if drop <= 2 && is_standable(world, nx, ny, nz) {
                             push_neighbor(
                                 cur,
                                 (nx, ny, nz),
@@ -229,7 +251,7 @@ where
                 push_neighbor(
                     cur,
                     (x, y - 1, z),
-                    g + 22,
+                    g + 22 + SUBMERGED_COST,
                     &heuristic,
                     &mut nodes,
                     &mut open,
@@ -247,7 +269,9 @@ where
                 && is_open_for_body(world, x, y, z + dz)
                 && is_open_for_body(world, x, y + 1, z + dz)
             {
-                let d_water = if world.is_water(nx, y, nz) || world.is_water(nx, y - 1, nz) {
+                let d_water = if world.is_water(nx, y + 1, nz) {
+                    SUBMERGED_COST
+                } else if world.is_water(nx, y, nz) || world.is_water(nx, y - 1, nz) {
                     14
                 } else {
                     0
@@ -389,6 +413,17 @@ impl Stepper {
             self.on_ground = false;
         }
 
+        // Lava is a wall to keep out of, but no wall to a bot it has already run onto: with every move 'blocked'
+        // the bot stood in it until it died (clear_seal).
+        let burning = in_lava(world, pose.xyz[0], pose.xyz[1], pose.xyz[2]);
+        let clear = |x: f64, y: f64, z: f64| {
+            if burning {
+                !aabb_any(x, y, z, |bx, by, bz| world.is_solid(bx, by, bz))
+            } else {
+                aabb_clear(world, x, y, z)
+            }
+        };
+
         let mut h_coll = false;
         let prev_xz = (pose.xyz[0], pose.xyz[2]);
 
@@ -445,12 +480,12 @@ impl Stepper {
                     [false, true]
                 } {
                     if axis_x {
-                        if aabb_clear(world, nx, y, cz) {
+                        if clear(nx, y, cz) {
                             cx = nx;
                         } else {
                             h_coll = true;
                         }
-                    } else if aabb_clear(world, cx, y, nz) {
+                    } else if clear(cx, y, nz) {
                         cz = nz;
                     } else {
                         h_coll = true;
@@ -488,7 +523,7 @@ impl Stepper {
                 self.vy = (self.vy - 0.02).max(-0.12);
             }
             let next_y = pose.xyz[1] + self.vy;
-            if aabb_clear(world, pose.xyz[0], next_y, pose.xyz[2]) {
+            if clear(pose.xyz[0], next_y, pose.xyz[2]) {
                 pose.xyz[1] = next_y;
             } else if self.vy < 0.0
                 // land on the top of the block the box would enter: next_y.ceil(). floor() put a bot sinking
@@ -518,7 +553,7 @@ impl Stepper {
                     pose.xyz[1] = next_y;
                     self.vy = (self.vy - 0.08) * 0.98;
                 }
-            } else if aabb_clear(world, pose.xyz[0], next_y, pose.xyz[2]) {
+            } else if clear(pose.xyz[0], next_y, pose.xyz[2]) {
                 pose.xyz[1] = next_y;
                 self.vy = (self.vy - 0.08) * 0.98;
             } else {
@@ -707,6 +742,138 @@ mod tests {
         world.set_block(1, -60, 0, 9);
         assert!(!aabb_clear(&world, 0.85, -60.0, 0.5));
         assert!(aabb_clear(&world, 0.5, -60.0, 0.5));
+    }
+
+    #[test]
+    fn leaves_a_gap_between_two_beds() {
+        // the base: two 2-wide beds either side of a 2-wide gap, the target far to the south-west
+        let mut world = flat_test_world();
+        let bed = crate::registry::find_block_by_name("white_bed")
+            .unwrap()
+            .start_id;
+        for x in [-2, -1, 2, 3] {
+            world.set_block(x, -60, 0, bed);
+        }
+        let path = find_path(
+            &world,
+            (0, -60, 0),
+            |x, y, z| {
+                (x - -300).abs() + z.abs().max(0) <= 0 && y == -60 || (x, y, z) == (-14, -60, 14)
+            },
+            |x, y, z| ((-14 - x).abs() + (-60 - y).abs() + (14 - z).abs()) * 10,
+            20000,
+        );
+        let p = path.expect("a path");
+        assert!(!p.is_empty(), "no step out of the gap between the beds");
+    }
+
+    #[test]
+    fn walks_out_of_lava_that_ran_onto_it() {
+        let mut world = flat_test_world();
+        let lava = crate::registry::find_block_by_name("lava")
+            .unwrap()
+            .start_id;
+        world.set_block(1, -60, 0, lava);
+        let mut pose = Pose {
+            xyz: [0.9, -60.0, 0.5],
+            angles: [0.0, 0.0],
+        };
+        assert!(in_lava(&world, 0.9, -60.0, 0.5));
+        let mut st = Stepper::default();
+        st.on_ground = true;
+        st.set_path(vec![(-1, -60, 0)]);
+        for _ in 0..20 {
+            st.tick(&mut pose, &world);
+        }
+        assert!(pose.xyz[0] < 0.0, "still at {:?}", pose.xyz);
+    }
+
+    #[test]
+    fn swims_across_deep_water_at_the_surface() {
+        let mut world = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        for x in 2..=12 {
+            for z in -6..=6 {
+                for y in -64..=-61 {
+                    world.set_block(x, y, z, water);
+                }
+            }
+        }
+        let p = find_path(
+            &world,
+            (0, -60, 0),
+            |x, y, z| (x, y, z) == (14, -60, 0),
+            |x, y, z| ((14 - x).abs() + (-60 - y).abs() + z.abs()) * 10,
+            20000,
+        )
+        .unwrap();
+        assert_eq!(p.last(), Some(&(14, -60, 0)));
+        assert!(
+            p.iter().all(|c| !world.is_water(c.0, c.1 + 1, c.2)),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn leaves_the_water_where_the_bank_is_low() {
+        let mut world = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        let stone = crate::registry::find_block_by_name("stone")
+            .unwrap()
+            .start_id;
+        for z in -6..=6 {
+            for x in 2..=12 {
+                for y in -64..=-61 {
+                    world.set_block(x, y, z, water);
+                }
+            }
+            // a bank two over the surface's block, but for one gap
+            for x in 13..=15 {
+                if z != 5 {
+                    world.set_block(x, -60, z, stone);
+                }
+            }
+        }
+        let goal = (14, -59, 0);
+        let p = find_path(
+            &world,
+            (6, -60, 0),
+            |x, y, z| (x, y, z) == goal,
+            |x, y, z| ((14 - x).abs() + (-59 - y).abs() + z.abs()) * 10,
+            20000,
+        )
+        .unwrap();
+        assert_eq!(p.last(), Some(&goal));
+        let out = p
+            .iter()
+            .find(|c| c.0 >= 13 || c.2.abs() > 6 || c.0 <= 1)
+            .unwrap();
+        assert_eq!(out.1, -60, "climbs a bank it cannot: {p:?}");
+    }
+
+    #[test]
+    fn goes_round_a_death_spot() {
+        let mut world = flat_test_world();
+        world.note_death(8, 0);
+        let path = find_path(
+            &world,
+            (0, -60, 0),
+            |x, y, z| (x, y, z) == (16, -60, 0),
+            |x, y, z| ((16 - x).abs() + (-60 - y).abs() + z.abs()) * 10,
+            20000,
+        )
+        .unwrap();
+        assert_eq!(path.last().copied(), Some((16, -60, 0)));
+        // the straight line passes the death spot; the path keeps some distance from it
+        assert!(
+            path.iter()
+                .all(|&(x, _, z)| (x - 8).abs().max(z.abs()) >= 4),
+            "{path:?}"
+        );
     }
 
     #[test]
