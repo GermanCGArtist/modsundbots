@@ -639,7 +639,9 @@ addEventListener("keydown", e => {
     e.preventDefault();
     return wipeTo(s.split + (e.key === "ArrowLeft" ? -0.02 : 0.02));
   }
-  const typing = e.target.matches("input, select");
+  // Letters stay shortcuts while a menu is active: N would otherwise pick "Nothing" instead of going to
+  // the next changed region.
+  const typing = e.target.matches("input") || (e.target.matches("select") && !/^[a-z]$/i.test(e.key));
   if (typing && e.key !== "Escape") return;
   if (e.target.matches("button") && [" ", "Enter"].includes(e.key)) return;
   const arrow = ARROWS[e.key];
@@ -651,14 +653,6 @@ addEventListener("keydown", e => {
 });
 
 // ---------------------------------------------------------------- wiring
-
-// A menu used with the mouse gives the keyboard back to the map: with the menu still active, N would
-// pick "Nothing" instead of going to the next changed region.
-for (const menu of document.querySelectorAll("select")) {
-  menu.addEventListener("change", () => {
-    if (!menu.matches(":focus-visible")) menu.blur();
-  });
-}
 
 for (const id of ["lo", "hi", "y"]) {
   const set = value => {
