@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 mub-core = { path = "../mub-core" }
+mub-archive = { path = "../mub-archive" }
+mub-replay = { path = "../mub-replay" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

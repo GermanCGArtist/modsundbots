@@ -6,9 +6,12 @@ use std::time::Instant;
 
 use eframe::egui;
 use mub_core::{
-    ExternalReplayTarget, MsaAuthClient, Profile, ProfileKind, SpliceOptions, SpliceResult,
-    SplicedReplayRecord, archive_raw_session, build_instance_diagnostics, delete_raw_session,
-    detect_modrinth_replay_targets, load_replay_index, open_in_file_manager, record_replay_export,
+    ExternalReplayTarget, MsaAuthClient, Profile, ProfileKind, build_instance_diagnostics,
+    open_in_file_manager,
+};
+use mub_replay::{
+    SpliceOptions, SpliceResult, SplicedReplayRecord, archive_raw_session, delete_raw_session,
+    detect_modrinth_replay_targets, load_replay_index, record_replay_export,
     recover_orphaned_recording, resolve_replay_target_dir, save_replay_index,
     scan_replay_workspace, send_replay_to_target, splice_session,
 };
@@ -504,7 +507,7 @@ impl MubApp {
     pub fn start_replay_splice(
         &mut self,
         ctx: &egui::Context,
-        session: mub_core::ReplaySession,
+        session: mub_replay::ReplaySession,
         options: SpliceOptions,
         target_query: Option<String>,
     ) {
@@ -638,7 +641,7 @@ impl MubApp {
                     options,
                     target_query,
                 } => {
-                    let mut by_id: HashMap<String, mub_core::ReplayClip> = session
+                    let mut by_id: HashMap<String, mub_replay::ReplayClip> = session
                         .clips
                         .into_iter()
                         .map(|c| (c.clip_id.clone(), c))

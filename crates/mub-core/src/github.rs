@@ -111,7 +111,7 @@ impl GitHubClient {
 
     fn apply_api_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut req = req
-            .header(USER_AGENT, http::USER_AGENT)
+            .header(USER_AGENT, http::user_agent())
             .header(ACCEPT, "application/vnd.github+json");
         if let Some(tok) = &self.token {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -137,7 +137,7 @@ impl GitHubClient {
         let mut req = self
             .http
             .get(&url)
-            .header(USER_AGENT, http::USER_AGENT)
+            .header(USER_AGENT, http::user_agent())
             .header(ACCEPT, "application/vnd.github.raw+json");
         if let Some(tok) = &self.token {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -227,7 +227,7 @@ impl GitHubClient {
         let mut req = self
             .download_http
             .get(url)
-            .header(USER_AGENT, http::USER_AGENT);
+            .header(USER_AGENT, http::user_agent());
         if url.starts_with("https://api.github.com/") {
             req = req.header(ACCEPT, "application/octet-stream");
             if let Some(tok) = &self.token {

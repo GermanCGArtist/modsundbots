@@ -10,7 +10,7 @@ use crate::error::{MubError, Result};
 use crate::store_file::FileLock;
 
 /// Default Azure AD public client ID placeholder (users can override in settings).
-pub const DEFAULT_MSA_CLIENT_ID: &str = "00000000402b5328";
+pub use crate::profile::DEFAULT_MSA_CLIENT_ID;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

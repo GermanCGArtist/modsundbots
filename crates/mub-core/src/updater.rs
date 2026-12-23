@@ -9,11 +9,10 @@ use tar::Archive;
 use zip::ZipArchive;
 
 use crate::error::{MubError, Result};
-use crate::http;
+use crate::{app_version, http};
 
 pub const GITHUB_OWNER: &str = "GermanCGArtist";
 pub const GITHUB_REPO: &str = "modsundbots";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
 pub struct UpdateCheckResult {
@@ -175,7 +174,7 @@ fn select_asset<'a>(assets: &'a [GhAsset], running_bin_name: &str) -> Option<&'a
 pub async fn check_for_updates(github_token: Option<&str>) -> Result<UpdateCheckResult> {
     let release = fetch_release("latest", github_token).await?;
     let latest_version = release.tag_name.trim_start_matches(['v', 'V']).to_string();
-    let update_available = is_newer_version(CURRENT_VERSION, &release.tag_name);
+    let update_available = is_newer_version(app_version(), &release.tag_name);
 
     let running_name = std::env::current_exe()
         .ok()
@@ -184,7 +183,7 @@ pub async fn check_for_updates(github_token: Option<&str>) -> Result<UpdateCheck
     let asset = select_asset(&release.assets, &running_name);
 
     Ok(UpdateCheckResult {
-        current_version: CURRENT_VERSION.to_string(),
+        current_version: app_version().to_string(),
         latest_version,
         tag_name: release.tag_name,
         release_name: release.name.unwrap_or_default(),
@@ -205,7 +204,7 @@ async fn fetch_release(release: &str, github_token: Option<&str>) -> Result<GhRe
         format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/{release}");
     let mut req = client
         .get(url)
-        .header(USER_AGENT, http::USER_AGENT)
+        .header(USER_AGENT, http::user_agent())
         .header(ACCEPT, "application/vnd.github+json");
     let token = github_token.map(str::trim).filter(|t| !t.is_empty());
     if let Some(tok) = token {
@@ -283,7 +282,7 @@ async fn download_release_asset(
     let bytes = if let (Some(tok), Some(api_url)) = (token, api_url) {
         let resp = client
             .get(api_url)
-            .header(USER_AGENT, http::USER_AGENT)
+            .header(USER_AGENT, http::user_agent())
             .header(ACCEPT, "application/octet-stream")
             .header(AUTHORIZATION, format!("Bearer {tok}"))
             .send()
@@ -298,7 +297,7 @@ async fn download_release_asset(
     } else if let Some(dl_url) = download_url {
         let resp = client
             .get(dl_url)
-            .header(USER_AGENT, http::USER_AGENT)
+            .header(USER_AGENT, http::user_agent())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -322,7 +321,7 @@ pub async fn install_manhattan_viewer(github_token: Option<&str>) -> Result<()> 
         return Ok(());
     }
 
-    let tag = format!("v{CURRENT_VERSION}");
+    let tag = format!("v{}", app_version());
     let release = fetch_release(&format!("tags/{tag}"), github_token).await?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let asset = release
@@ -443,7 +442,7 @@ fn extract_binaries_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<(St
             if entry.is_dir() {
                 continue;
             }
-            let file_name = Path::new(entry.name())
+            let file_name = Path::new(entry.name().unwrap_or_default().as_ref())
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")

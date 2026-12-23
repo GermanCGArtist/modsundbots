@@ -10,15 +10,27 @@ members = [
     "crates/claudius-render",
     "crates/claudius-store",
     "crates/claudius-view",
+    "crates/mub-base",
+    "crates/mub-archive",
+    "crates/mub-replay",
     "crates/mub-core",
     "crates/mub-cli",
+    "crates/mub-ui",
+    "crates/mub-ui-archive",
+    "crates/mub-ui-discover",
+    "crates/mub-ui-instance",
+    "crates/mub-ui-replays",
+    "crates/mub-ui-servers",
+    "crates/mub-ui-wall",
     "crates/mub-gui",
     "crates/mub-webview",
     "crates/manhattan-engine",
 ]
 
 [workspace.package]
-version = "0.10.20"
+# The release number, used only by the two programs (mub-gui, mub-cli). The other packages stay at 0.0.0, so a new
+# release does not rebuild them; they ask mub_base::app_version().
+version = "0.10.21"
 edition = "2024"
 license = "MIT"
 
@@ -26,7 +38,7 @@ license = "MIT"
 anyhow = "1.0"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tokio = { version = "1.44", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tracing = "0.1"
@@ -40,7 +52,7 @@ hmac = "0.13"
 base64 = "0.22"
 hex = "0.4"
 futures-util = "0.3"
-zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 flate2 = { version = "1.0", features = ["zlib-rs"] }
 fs2 = "0.4"
 tar = "0.4"
@@ -52,7 +64,7 @@ lz4_flex = "0.11"
 memmap2 = "0.9"
 png = "0.17"
 rayon = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tiny_http = "0.12"
 zstd = "0.13"
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }

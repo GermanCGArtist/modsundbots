@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::AppPaths;
-use crate::replay::{INPROGRESS_SIDECAR_SUFFIX, InProgressSidecar};
+use crate::sidecar::{INPROGRESS_SIDECAR_SUFFIX, InProgressSidecar};
 
 /// High-level bot activity inferred from Minecraft logs or telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]

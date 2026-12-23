@@ -705,6 +705,32 @@ const BIOMES: (&str, &str) = (
     "INSERT INTO biomes(name) VALUES(?1)",
 );
 
+/// Take days with damaged chunks out of the store, so that the next ingest reads them again: a
+/// newer version may understand what an older one could not. Only snapshots for which `keeps` is
+/// true go, which must be those that can still be read. Intact chunks stay known.
+pub fn forget_damaged(store: &Path, keeps: impl Fn(&str) -> bool) -> Result<Vec<u32>> {
+    let mut db = open_db(store, true)?;
+    let damaged: Vec<(u32, String)> = {
+        let mut q = db.prepare("SELECT day, snapshot FROM days WHERE errors > 0 ORDER BY day")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let tx = db.transaction()?;
+    let mut gone = Vec::new();
+    for (day, _) in damaged.iter().filter(|(_, name)| keeps(name)) {
+        tx.execute("DELETE FROM day_regions WHERE day = ?1", [day])?;
+        tx.execute("DELETE FROM days WHERE day = ?1", [day])?;
+        gone.push(*day);
+    }
+    tx.commit()?;
+    Ok(gone)
+}
+
+/// Snapshot names in a Soho repository.
+pub fn snapshot_names(soho: &Path) -> Result<HashSet<String>> {
+    Ok(Repo::open(soho)?.ids().map(str::to_string).collect())
+}
+
 /// Add an unpacked world as the day `name`, numbered like a snapshot of that name. Returns
 /// `None` if the store already holds `name`.
 pub fn ingest_world_dir(store: &Path, world: &Path, name: &str) -> Result<Option<DayReport>> {
@@ -756,6 +782,24 @@ pub fn ingest_world_dir(store: &Path, world: &Path, name: &str) -> Result<Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_damaged_days_are_forgotten() {
+        let dir = std::env::temp_dir().join(format!("claudius-forget-{}", std::process::id()));
+        let db = open_db(&dir, true).unwrap();
+        db.execute_batch(
+            "INSERT INTO days VALUES(1, 'a', 0), (2, 'b', 5), (3, 'c', 7);
+             INSERT INTO day_regions VALUES(1, 'd', 0, 0, 1), (2, 'd', 0, 0, 1), (3, 'd', 0, 0, 1);",
+        )
+        .unwrap();
+        assert_eq!(forget_damaged(&dir, |n| n != "c").unwrap(), [2]);
+        let left: u32 = db
+            .query_row("SELECT SUM(day) FROM day_regions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 4);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn day_numbers() {
