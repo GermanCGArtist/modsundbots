@@ -255,6 +255,41 @@ impl Inventory {
         Ok(())
     }
 
+    /// best_tool_for's choice and the share of the block one tick with it takes.
+    pub fn best_progress_for(
+        &self,
+        block_state: u32,
+        on_ground: bool,
+        in_water: bool,
+    ) -> (Option<SlotChoice>, f32) {
+        let choice = self.best_tool_for(block_state, on_ground, in_water).0;
+        let slot = match &choice {
+            Some(SlotChoice::Hotbar(h)) => Some(36 + usize::from(*h)),
+            Some(SlotChoice::SwapFromInv { inv_slot, .. }) => Some(usize::from(*inv_slot)),
+            None => None,
+        };
+        let item = slot.and_then(|s| self.slots[s].as_ref());
+        let p = crate::registry::break_progress(
+            block_state,
+            item.map(|i| i.item_id),
+            item.map_or(0, |i| i.efficiency),
+            self.haste_amp,
+            self.fatigue_amp,
+            on_ground,
+            in_water,
+        );
+        (choice, p)
+    }
+
+    /// No other tool here digs the block faster than what is in the hand.
+    pub fn held_is_best(&self, block_state: u32) -> bool {
+        match self.best_tool_for(block_state, true, false).0 {
+            Some(SlotChoice::Hotbar(hb)) => hb == self.held_hotbar.min(8),
+            Some(SlotChoice::SwapFromInv { .. }) => false,
+            None => true,
+        }
+    }
+
     pub fn best_tool_for(
         &self,
         block_state: u32,
@@ -661,6 +696,15 @@ impl Inventory {
 
     pub fn has_placeable_block(&self, preferred: Option<&str>) -> bool {
         self.find_placeable_block(preferred).is_some()
+    }
+
+    /// Blocks to pillar and bridge with, all kinds together.
+    pub fn count_placeable(&self) -> u32 {
+        (9..=44)
+            .filter_map(|i| self.slots.get(i).and_then(|s| s.as_ref()))
+            .filter(|st| item_info(st.item_id).is_some_and(|i| i.is_solid_placeable))
+            .map(|st| st.count)
+            .sum()
     }
 
     pub fn count_item_named(&self, name: &str) -> u32 {

@@ -17,6 +17,8 @@ pub const SCHEMA: &str = "fleet-v5:hello,heartbeat,claim_work,chunk_report,chest
 pub const CHANNEL: &str = "manhattan_fleet:msg";
 pub const MSG_HELLO: &str = "hello";
 pub const MSG_WELCOME: &str = "welcome";
+/// Tells the server that nobody watches this client's screen (see FleetWire.java).
+pub const CLIENT_ENGINE: &str = "engine";
 pub const PACKET_CHUNK: &str = "packet_chunk";
 
 pub const MAX_SINGLE_PACKET_BYTES: usize = 24 * 1024;
@@ -296,6 +298,7 @@ pub fn hello_msg(mode: &str, tags: &[String]) -> Value {
         "body": {
             "mode": mode,
             "tags": tags,
+            "client": CLIENT_ENGINE,
             "schema": SCHEMA,
             "release": RELEASE,
             "policy": POLICY,
@@ -429,6 +432,11 @@ mod tests {
             assert_eq!(base64_encode(raw), enc);
             assert_eq!(base64_decode(enc).unwrap(), raw);
         }
+    }
+
+    #[test]
+    fn hello_says_it_is_an_engine() {
+        assert_eq!(hello_msg("WORKER", &[])["body"]["client"], "engine");
     }
 
     #[test]
