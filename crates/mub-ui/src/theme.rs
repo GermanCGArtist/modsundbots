@@ -1498,34 +1498,6 @@ fn paint_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn presets_and_window_icon_are_valid() {
-        assert_eq!(ThemePreset::ALL.len(), 4);
-        for preset in ThemePreset::ALL {
-            assert_eq!(ThemePreset::from_id(preset.id()), preset);
-            let sw = preset.swatch_colors();
-            let pal = Palette::for_preset(preset);
-            assert_eq!(sw[0], pal.bg);
-            assert_eq!(sw[1], pal.focus);
-            assert_eq!(sw[2], pal.bot);
-            assert_eq!(sw[3], pal.player);
-            assert_eq!(sw[4], pal.mr);
-            assert_eq!(sw[5], pal.cf);
-        }
-        assert!(!ThemePreset::SynthTerminal.is_light());
-        assert!(ThemePreset::DraftingPaper.is_light());
-
-        let icon = build_window_icon();
-        assert_eq!(icon.width, 1024);
-        assert_eq!(icon.height, 1024);
-        assert_eq!(icon.rgba.len(), 1024 * 1024 * 4);
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum ToolbarIcon {
     Command,
@@ -1616,5 +1588,33 @@ fn paint_toolbar_icon(p: &egui::Painter, rect: Rect, icon: ToolbarIcon, color: C
                 path(&[(x, 10.0), (x, 17.0)]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_and_window_icon_are_valid() {
+        assert_eq!(ThemePreset::ALL.len(), 4);
+        for preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::from_id(preset.id()), preset);
+            let sw = preset.swatch_colors();
+            let pal = Palette::for_preset(preset);
+            assert_eq!(sw[0], pal.bg);
+            assert_eq!(sw[1], pal.focus);
+            assert_eq!(sw[2], pal.bot);
+            assert_eq!(sw[3], pal.player);
+            assert_eq!(sw[4], pal.mr);
+            assert_eq!(sw[5], pal.cf);
+        }
+        assert!(!ThemePreset::SynthTerminal.is_light());
+        assert!(ThemePreset::DraftingPaper.is_light());
+
+        let icon = build_window_icon();
+        assert_eq!(icon.width, 1024);
+        assert_eq!(icon.height, 1024);
+        assert_eq!(icon.rgba.len(), 1024 * 1024 * 4);
     }
 }
