@@ -40,6 +40,9 @@ pub struct Account {
     pub mc_access_token: Option<String>,
     pub mc_token_expires_at: Option<DateTime<Utc>>,
     pub added_at: DateTime<Utc>,
+    /// `host:port` of the one server that admits this account as a Fleet bot, without Microsoft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_server: Option<String>,
 }
 
 impl Account {
@@ -57,6 +60,7 @@ impl Account {
             mc_access_token: None,
             mc_token_expires_at: None,
             added_at: Utc::now(),
+            fleet_server: None,
         }
     }
 
@@ -79,6 +83,20 @@ impl Account {
 
     pub fn is_msa(&self) -> bool {
         self.msa_refresh_token.is_some()
+    }
+
+    pub fn is_fleet_bot(&self) -> bool {
+        self.fleet_server.is_some()
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_msa() {
+            "MSA"
+        } else if self.is_fleet_bot() {
+            "Fleet"
+        } else {
+            "Offline"
+        }
     }
 }
 
@@ -547,6 +565,7 @@ impl MsaAuthClient {
             mc_access_token: Some(mc_auth.access_token),
             mc_token_expires_at: Some(Utc::now() + chrono::Duration::seconds(mc_auth.expires_in)),
             added_at: existing.map(|a| a.added_at).unwrap_or_else(Utc::now),
+            fleet_server: None,
         })
     }
 }

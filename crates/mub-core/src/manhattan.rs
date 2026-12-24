@@ -9,6 +9,7 @@ use manhattan_engine::{
 use serde::{Deserialize, Serialize};
 
 use crate::account::{Account, AccountStore, MsaAuthClient};
+use crate::fleet_bots::fleet_secret;
 use crate::fs_util::atomic_write_json;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,8 +76,21 @@ impl ManhattanSettings {
     }
 }
 
-pub fn account_to_bot_identity(account: &Account) -> Result<BotIdentity> {
-    if account.is_msa() {
+/// Pause between two bot starts, so they don't crowd at spawn or all load the server at once.
+pub const BOT_START_SPACING: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `accounts_path` is where the accounts are stored; Fleet bot secrets lie next to it.
+pub fn account_to_bot_identity(
+    account: &Account,
+    server_addr: &str,
+    accounts_path: &Path,
+) -> Result<BotIdentity> {
+    if account.is_fleet_bot() {
+        Ok(BotIdentity::Fleet {
+            username: account.username.clone(),
+            secret: fleet_secret(account, server_addr, accounts_path)?,
+        })
+    } else if account.is_msa() {
         let uuid = parse_mc_uuid(&account.mc_uuid)?;
         let token = account
             .mc_access_token
@@ -105,6 +119,7 @@ pub fn account_to_bot_identity(account: &Account) -> Result<BotIdentity> {
 pub fn manhattan_identity_refresh(
     account: Account,
     msa_client_id: String,
+    server_addr: String,
     accounts_path: PathBuf,
     on_refreshed: impl Fn(Account) + Send + Sync + 'static,
 ) -> IdentityRefresh {
@@ -113,6 +128,7 @@ pub fn manhattan_identity_refresh(
     Arc::new(move || {
         let (last, on_refreshed) = (Arc::clone(&last), Arc::clone(&on_refreshed));
         let (client_id, path) = (msa_client_id.clone(), accounts_path.clone());
+        let server = server_addr.clone();
         Box::pin(async move {
             let mut acc = last.lock().unwrap().clone();
             // The launcher may have refreshed the account since; the newer token wins.
@@ -127,7 +143,7 @@ pub fn manhattan_identity_refresh(
                 on_refreshed(acc.clone());
             }
             *last.lock().unwrap() = acc.clone();
-            account_to_bot_identity(&acc)
+            account_to_bot_identity(&acc, &server, &path)
         })
     })
 }
@@ -154,7 +170,7 @@ pub async fn start_manhattan_bot_with_account(
     if refreshed && let Err(e) = AccountStore::save_refreshed(accounts_path, &fresh) {
         tracing::warn!(error = %e, account = %fresh.username, "Failed saving refreshed token");
     }
-    let identity = account_to_bot_identity(&fresh)?;
+    let identity = account_to_bot_identity(&fresh, launch.server_addr, accounts_path)?;
     let cfg = BotRunConfig {
         host,
         port,
@@ -166,6 +182,7 @@ pub async fn start_manhattan_bot_with_account(
     let refresh = manhattan_identity_refresh(
         fresh.clone(),
         launch.msa_client_id.to_owned(),
+        launch.server_addr.to_owned(),
         accounts_path.to_path_buf(),
         move |acc| {
             // Several bots can refresh at once; each must keep the others' new tokens.

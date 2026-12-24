@@ -30,7 +30,7 @@ members = [
 [workspace.package]
 # The release number, used only by the two programs (mub-gui, mub-cli). The other packages stay at 0.0.0, so a new
 # release does not rebuild them; they ask mub_base::app_version().
-version = "0.10.24"
+version = "0.10.25"
 edition = "2024"
 license = "MIT"
 
@@ -47,6 +47,9 @@ uuid = { version = "1.16", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6.0"
 sha1 = "0.10"
+sha2 = "0.11"
+hmac = "0.13"
+base64 = "0.22"
 hex = "0.4"
 futures-util = "0.3"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }

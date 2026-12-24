@@ -1,8 +1,9 @@
 //! Autonomous Fleet v5 & Suite worker over Minecraft 26.3 (protocol 777).
 
 use crate::crypto::{
-    format_uuid_no_dashes, join_mojang_session, minecraft_server_hash, offline_uuid,
-    random_shared_secret, rsa_pkcs1_v15_encrypt,
+    FleetSecret, fleet_bot_proof, format_uuid_no_dashes, join_mojang_session,
+    minecraft_server_hash, minecraft_session_digest, offline_uuid, random_shared_secret,
+    rsa_pkcs1_v15_encrypt,
 };
 use crate::entities::{EntityTracker, TrackedEntity};
 use crate::fleet::{
@@ -74,18 +75,25 @@ pub enum BotIdentity {
         uuid: [u8; 16],
         access_token: String,
     },
+    /// A bot registered with one server's Fleet mod: no Minecraft account, proves a shared secret.
+    Fleet {
+        username: String,
+        secret: FleetSecret,
+    },
 }
 
 impl BotIdentity {
     pub fn username(&self) -> &str {
         match self {
-            Self::Offline { username } | Self::Online { username, .. } => username,
+            Self::Offline { username }
+            | Self::Online { username, .. }
+            | Self::Fleet { username, .. } => username,
         }
     }
 
     pub fn uuid_bytes(&self) -> [u8; 16] {
         match self {
-            Self::Offline { username } => offline_uuid(username),
+            Self::Offline { username } | Self::Fleet { username, .. } => offline_uuid(username),
             Self::Online { uuid, .. } => *uuid,
         }
     }
@@ -306,6 +314,26 @@ async fn resolve_minecraft_srv(host: &str, port: u16) -> (String, u16) {
     (host.to_owned(), port)
 }
 
+const BOT_LOGIN_CHANNEL: &str = "manhattan:bot_login";
+
+/// Answers the Fleet mod's login challenge: one version byte, then a 32-byte nonce.
+fn bot_login_answer(
+    secret: &FleetSecret,
+    username: &str,
+    session_digest: &[u8; 20],
+    challenge: &[u8],
+) -> Result<[u8; 32]> {
+    let (&version, nonce) = challenge
+        .split_first()
+        .context("empty bot login challenge")?;
+    ensure!(
+        version == 1,
+        "the server uses bot login version {version}; update the launcher"
+    );
+    let nonce = nonce.try_into().context("bad bot login challenge")?;
+    fleet_bot_proof(secret, username, nonce, session_digest)
+}
+
 async fn connect_play(
     cfg: &BotRunConfig,
     events: &mpsc::UnboundedSender<BotEvent>,
@@ -372,6 +400,9 @@ async fn connect_play(
         }
     };
 
+    // For Fleet bots: this connection's digest once it is encrypted, and whether the server asked for the proof.
+    let mut session_digest = None;
+    let mut proof_sent = false;
     let mut first = Some(first);
     loop {
         let packet = match first.take() {
@@ -390,6 +421,11 @@ async fn connect_play(
                 let shared_secret = random_shared_secret();
 
                 if should_auth {
+                    if matches!(cfg.identity, BotIdentity::Fleet { .. }) {
+                        bail!(
+                            "The server does not know {username} as a Fleet bot: bot login is off there, or this bot is not registered"
+                        );
+                    }
                     let BotIdentity::Online {
                         uuid, access_token, ..
                     } = &cfg.identity
@@ -412,13 +448,38 @@ async fn connect_play(
                 )
                 .await?;
                 io.enable_encryption(shared_secret);
+                session_digest = Some(minecraft_session_digest(
+                    server_id,
+                    &shared_secret,
+                    public_key,
+                ));
             }
             2 => {
+                if matches!(cfg.identity, BotIdentity::Fleet { .. }) && !proof_sent {
+                    bail!(
+                        "The server let {username} in without the Fleet bot check; not joining, it may not be the right server"
+                    );
+                }
                 io.send(3, &[]).await?;
                 break;
             }
             3 => io.compression = Some(num(&mut b)?),
-            4 => io.send(2, &[var(num(&mut b)?), vec![0]].concat()).await?,
+            4 => {
+                let query = num(&mut b)?;
+                let channel = text(&mut b)?;
+                let answer = match &cfg.identity {
+                    BotIdentity::Fleet { secret, .. } if channel == BOT_LOGIN_CHANNEL => {
+                        let digest = session_digest.as_ref().context(
+                            "the server asked for the Fleet bot proof without encryption",
+                        )?;
+                        proof_sent = true;
+                        let proof = bot_login_answer(secret, username, digest, b)?;
+                        [&[1], proof.as_slice()].concat()
+                    }
+                    _ => vec![0],
+                };
+                io.send(2, &[var(query), answer].concat()).await?;
+            }
             5 => io.send(4, &[b, &[0]].concat()).await?,
             id => bail!("unexpected login packet {id}"),
         }

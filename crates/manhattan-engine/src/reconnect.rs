@@ -45,6 +45,10 @@ fn is_connection_lost(err: &anyhow::Error) -> bool {
     if msg.starts_with("mojang sessionserver rejected join (") {
         return msg.contains("join (5") || msg.contains("join (429");
     }
+    // The secret was replaced or the bot removed; only a new pairing file helps.
+    if msg.contains("bot login refused: ") {
+        return false;
+    }
     let kicked = [
         "play disconnect:",
         "login rejected:",
@@ -61,6 +65,7 @@ fn is_connection_lost(err: &anyhow::Error) -> bool {
             "timed out",
             "throttled",
             "still starting",
+            "bot slots are taken",
         ]
         .iter()
         .any(|p| msg.contains(p))
@@ -175,6 +180,7 @@ mod tests {
             anyhow!("play disconnect: translate multiplayer.disconnect.server_shutdown"),
             anyhow!("login rejected: Connection throttled! Please wait before reconnecting."),
             anyhow!("Mojang sessionserver rejected join (503 Service Unavailable): "),
+            anyhow!("login rejected: \"All 16 bot slots are taken\""),
         ] {
             assert!(is_connection_lost(&err), "{err:#}");
         }
@@ -184,6 +190,8 @@ mod tests {
             anyhow!("login rejected: multiplayer.disconnect.not_whitelisted"),
             anyhow!("Mojang sessionserver rejected join (403 Forbidden): "),
             anyhow!("incompatible Fleet welcome"),
+            anyhow!("login rejected: \"Bot login refused: the secret has changed\""),
+            anyhow!("play disconnect: Bot login refused: restart with a new pairing file"),
         ] {
             assert!(!is_connection_lost(&err), "{err:#}");
         }
@@ -259,6 +267,43 @@ mod tests {
         wait_for(&mgr, BotRunState::Stopped).await;
         let again = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
         assert!(again.is_err(), "a stopped bot joined again");
+    }
+
+    #[tokio::test]
+    async fn a_fleet_bot_does_not_join_a_server_that_skips_its_check() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mgr = ManhattanManager::new();
+        let cfg = BotRunConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            identity: BotIdentity::Fleet {
+                username: "+bot001".into(),
+                secret: crate::crypto::FleetSecret([7; 32]),
+            },
+            mode: EngineMode::JoinOnly,
+            tags: vec![],
+        };
+        for challenge in [false, true] {
+            mgr.start_bot("a", cfg.clone(), &tokio::runtime::Handle::current())
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut io = Wire::new(socket);
+            io.recv().await.unwrap(); // handshake
+            io.recv().await.unwrap(); // hello
+            if challenge {
+                // Asking for the proof on an unencrypted connection must not get one.
+                let body = [
+                    vec![0],
+                    crate::wire::string("manhattan:bot_login"),
+                    vec![1; 33],
+                ];
+                io.send(4, &body.concat()).await.unwrap();
+            } else {
+                io.send(2, &[]).await.unwrap(); // login finished
+            }
+            assert!(io.recv().await.is_err(), "the bot answered");
+            wait_for(&mgr, BotRunState::Error).await;
+        }
     }
 
     #[tokio::test]

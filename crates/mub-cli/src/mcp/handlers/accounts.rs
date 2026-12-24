@@ -22,7 +22,7 @@ pub fn list_accounts(state: &McpState, args: Value) -> Result<Value> {
                 "username": a.username,
                 "mc_uuid": a.mc_uuid,
                 "role": a.role,
-                "type": if a.is_msa() { "msa" } else { "offline" },
+                "type": a.kind_label().to_ascii_lowercase(),
                 "token_valid": a.is_token_valid(),
             })
         })

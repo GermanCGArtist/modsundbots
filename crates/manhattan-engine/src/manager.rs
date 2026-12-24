@@ -4,6 +4,7 @@ use crate::reconnect::{IdentityRefresh, run_with_reconnect};
 use crate::worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode};
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -89,6 +90,7 @@ impl BotEntry {
 #[derive(Clone, Default)]
 pub struct ManhattanManager {
     inner: Arc<Mutex<HashMap<String, BotEntry>>>,
+    stops: Arc<AtomicU64>,
 }
 
 fn now_ms() -> i64 {
@@ -302,7 +304,13 @@ impl ManhattanManager {
         }
     }
 
+    /// How often [`Self::stop_all`] ran: whoever starts bots one after another stops when it changes.
+    pub fn stop_all_count(&self) -> u64 {
+        self.stops.load(Ordering::SeqCst)
+    }
+
     pub fn stop_all(&self) -> usize {
+        self.stops.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.inner.lock().unwrap();
         let mut count = 0usize;
         for entry in guard.values_mut() {

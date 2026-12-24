@@ -9,12 +9,14 @@ viewer-protocol = { path = "../viewer-protocol" }
 aes = "0.9"
 anyhow.workspace = true
 flate2.workspace = true
+hmac.workspace = true
 num-bigint = "0.5"
 rand = "0.9"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

@@ -5,8 +5,8 @@ use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use mub_core::manhattan_engine::{EngineMode, ManhattanManager};
 use mub_core::{
-    AccountRole, AccountStore, AppPaths, LauncherSettings, ManhattanBotLaunch,
-    start_manhattan_bot_with_account,
+    AccountRole, AccountStore, AppPaths, BOT_START_SPACING, LauncherSettings, ManhattanBotLaunch,
+    fleet_server_key, start_manhattan_bot_with_account,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -61,7 +61,7 @@ pub async fn handle_manhattan(
                 return Ok(());
             }
             for acc in &store.accounts {
-                let kind = if acc.is_msa() { "MSA" } else { "Offline" };
+                let kind = acc.kind_label();
                 let role = match acc.role {
                     AccountRole::Bot => "bot",
                     AccountRole::Player => "player",
@@ -78,8 +78,10 @@ pub async fn handle_manhattan(
         } => {
             let mut target_ids: Vec<String> = Vec::new();
             if all_bots {
+                let this_server = fleet_server_key(&server)?;
                 for acc in &store.accounts {
-                    if acc.role == AccountRole::Bot {
+                    let elsewhere = acc.fleet_server.as_ref().is_some_and(|s| *s != this_server);
+                    if acc.role == AccountRole::Bot && !elsewhere {
                         target_ids.push(acc.id.clone());
                     }
                 }
@@ -107,7 +109,10 @@ pub async fn handle_manhattan(
             let rt = tokio::runtime::Handle::current();
             let engine_mode: EngineMode = mode.into();
 
-            for acc_id in &target_ids {
+            for (i, acc_id) in target_ids.iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(BOT_START_SPACING).await;
+                }
                 let fresh = start_manhattan_bot_with_account(
                     &mgr,
                     &mut store,
@@ -125,7 +130,7 @@ pub async fn handle_manhattan(
                 println!(
                     "[manhattan] started {} ({}) -> {} ({})",
                     fresh.username,
-                    if fresh.is_msa() { "MSA" } else { "Offline" },
+                    fresh.kind_label(),
                     server,
                     match engine_mode {
                         EngineMode::Worker => "worker",

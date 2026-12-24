@@ -8,10 +8,11 @@ use mub_core::manhattan_engine::{
     BotRunConfig, BotRunState, BotStatusSnapshot, EngineMode, parse_server_addr,
 };
 use mub_core::{
-    Account, AccountRole, AppPaths, ManhattanCommitRef, ManhattanInstalledBuild, ManhattanSettings,
-    MsaAuthClient, account_to_bot_identity, build_manhattan_from_github, delete_manhattan_build,
-    detect_local_cargo, list_installed_manhattan_builds, list_manhattan_branches,
-    list_manhattan_commits, manhattan_identity_refresh, resolve_manhattan_build,
+    Account, AccountRole, AppPaths, BOT_START_SPACING, ManhattanCommitRef, ManhattanInstalledBuild,
+    ManhattanSettings, MsaAuthClient, account_to_bot_identity, build_manhattan_from_github,
+    delete_manhattan_build, detect_local_cargo, list_installed_manhattan_builds,
+    list_manhattan_branches, list_manhattan_commits, manhattan_identity_refresh,
+    resolve_manhattan_build,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -763,7 +764,7 @@ impl MubApp {
                     ManhattanAccountFilter::All => true,
                     ManhattanAccountFilter::Bots => a.role == AccountRole::Bot,
                     ManhattanAccountFilter::Msa => a.is_msa(),
-                    ManhattanAccountFilter::Offline => !a.is_msa(),
+                    ManhattanAccountFilter::Offline => !a.is_msa() && !a.is_fleet_bot(),
                 })
                 .collect();
 
@@ -814,6 +815,8 @@ impl MubApp {
                                         palette.warn
                                     };
                                     theme::term_badge(ui, "MSA", palette.on_focus, tok_col);
+                                } else if acc.is_fleet_bot() {
+                                    theme::term_badge(ui, "FLEET", palette.ink, palette.raised);
                                 } else {
                                     theme::term_badge(ui, "OFFLINE", palette.ink, palette.raised);
                                 }
@@ -1122,6 +1125,16 @@ impl MubApp {
                 );
                 return;
             };
+            if let Some(bot) = accounts.iter().find(|a| a.is_fleet_bot()) {
+                self.push_toast(
+                    ToastTone::Danger,
+                    format!(
+                        "{} is a Fleet bot: only the Built-in Engine can log it in.",
+                        bot.username
+                    ),
+                );
+                return;
+            }
             if let Some(prev) = self.manhattan_view.ext_kill_tx.take() {
                 let _ = prev.send(true);
             }
@@ -1228,7 +1241,15 @@ impl MubApp {
 
         let rt_handle = self.rt.handle().clone();
         self.rt.spawn(async move {
-            for acc in accounts {
+            let stops = mgr.stop_all_count();
+            for (i, acc) in accounts.into_iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(BOT_START_SPACING).await;
+                }
+                // "Stop all" also stops the bots that have not started yet.
+                if mgr.stop_all_count() != stops {
+                    break;
+                }
                 let fresh_acc = if acc.is_msa() && !acc.is_token_valid() {
                     let client = MsaAuthClient::new(&msa_client_id);
                     match client.refresh_account(&acc).await {
@@ -1248,13 +1269,14 @@ impl MubApp {
                     acc
                 };
 
-                let identity = match account_to_bot_identity(&fresh_acc) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        let _ = tx.send(BgEvent::Toast(ToastTone::Danger, e.to_string()));
-                        continue;
-                    }
-                };
+                let identity =
+                    match account_to_bot_identity(&fresh_acc, &server_addr, &accounts_path) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            let _ = tx.send(BgEvent::Toast(ToastTone::Danger, e.to_string()));
+                            continue;
+                        }
+                    };
 
                 let cfg = BotRunConfig {
                     host: host.clone(),
@@ -1267,6 +1289,7 @@ impl MubApp {
                 let refresh = manhattan_identity_refresh(
                     fresh_acc.clone(),
                     msa_client_id.clone(),
+                    server_addr.clone(),
                     accounts_path.clone(),
                     move |acc| {
                         let _ = tx_refresh.send(BgEvent::AccountRefreshed(acc));
