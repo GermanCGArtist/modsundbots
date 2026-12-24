@@ -129,18 +129,30 @@ impl InstanceManager {
     {
         let mgr = self.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
                 let session_reason = detect_session_restart_error(&line);
                 let trigger = {
                     let mut map = mgr.inner.write().await;
                     let Some(entry) = map.get_mut(&profile_id) else {
                         break;
                     };
+                    if entry.generation != generation {
+                        break;
+                    }
                     push_log(&mut entry.status, line);
 
                     if let Some(reason) = session_reason
-                        && entry.generation == generation
                         && !entry.manual_stop
                         && entry.status.state == InstanceState::Running
                     {
@@ -503,7 +515,9 @@ impl InstanceManager {
                         let Some(entry) = map.get_mut(&profile_id) else {
                             return;
                         };
-                        if entry.manual_stop {
+                        // `launch_profile_internal` increments `restart_gen` by 1 when it starts;
+                        // if the generation moved past that, another launch or stop took over.
+                        if entry.manual_stop || entry.generation != restart_gen.saturating_add(1) {
                             return;
                         }
                         attempt += 1;
@@ -512,6 +526,7 @@ impl InstanceManager {
                         entry.generation = entry.generation.saturating_add(1);
                         restart_gen = entry.generation;
                         entry.restart_attempts = attempt;
+                        entry.status.ended_at = None;
                         entry.status.state = InstanceState::Restarting {
                             attempt,
                             reason: reason.clone(),

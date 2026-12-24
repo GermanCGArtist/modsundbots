@@ -367,11 +367,40 @@ pub fn break_ticks(
     if block.is_air() || block.is_fluid() {
         return 0;
     }
+    let damage = break_progress(
+        state,
+        tool_item,
+        efficiency_lvl,
+        haste_amp,
+        fatigue_amp,
+        on_ground,
+        in_water,
+    );
+    if damage >= 1.0 {
+        1
+    } else if damage <= 0.0 {
+        u64::MAX
+    } else {
+        (1.0 / damage).ceil() as u64
+    }
+}
+
+/// The share of the block a tick of digging takes: 1 or more breaks it at once, 0 never.
+pub fn break_progress(
+    state: u32,
+    tool_item: Option<u32>,
+    efficiency_lvl: u8,
+    haste_amp: Option<u8>,
+    fatigue_amp: Option<u8>,
+    on_ground: bool,
+    in_water: bool,
+) -> f32 {
+    let block = block_info(state);
     if block.is_unbreakable() || block.hardness < 0.0 {
-        return u64::MAX;
+        return 0.0;
     }
     if block.hardness <= 0.0 {
-        return 1;
+        return 1.0;
     }
 
     let item = tool_item.and_then(item_info);
@@ -421,14 +450,7 @@ pub fn break_ticks(
 
     let can_harvest = !block.requires_tool() || correct_tool;
     let divisor = if can_harvest { 30.0 } else { 100.0 };
-    let damage = speed / block.hardness / divisor;
-    if damage >= 1.0 {
-        1
-    } else if damage <= 0.0 {
-        u64::MAX
-    } else {
-        (1.0 / damage).ceil() as u64
-    }
+    speed / block.hardness / divisor
 }
 
 #[cfg(test)]

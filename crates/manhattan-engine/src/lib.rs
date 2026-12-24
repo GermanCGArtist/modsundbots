@@ -5,6 +5,7 @@ pub mod fasthash;
 pub mod fleet;
 pub mod harlem;
 pub mod inventory;
+pub mod ledger;
 pub mod manager;
 pub mod movement;
 pub mod prof;

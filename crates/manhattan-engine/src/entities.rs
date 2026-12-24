@@ -22,11 +22,42 @@ pub struct TrackedEntity {
 #[derive(Default, Debug)]
 pub struct EntityTracker {
     pub by_id: HashMap<i32, TrackedEntity>,
+    /// Who rides whom (vehicle, its passengers).
+    riders: HashMap<i32, Vec<i32>>,
 }
 
 impl EntityTracker {
     pub fn clear(&mut self) {
         self.by_id.clear();
+        self.riders.clear();
+    }
+
+    pub fn apply_set_passengers(&mut self, mut b: &[u8]) -> Result<()> {
+        let vehicle = read_varint_i32(&mut b)?;
+        let mut on = Vec::new();
+        for _ in 0..num(&mut b)? {
+            on.push(read_varint_i32(&mut b)?);
+        }
+        if on.is_empty() {
+            self.riders.remove(&vehicle);
+        } else {
+            self.riders.insert(vehicle, on);
+            self.carry(vehicle);
+        }
+        Ok(())
+    }
+
+    /// The server sends no moves for a mob that rides another: it goes where that one goes. (A skeleton on a spider
+    /// stayed where it was first seen, and a bot hit the air there for 4 minutes while it was shot: defend_work.)
+    fn carry(&mut self, vehicle: i32) {
+        let Some([x, y, z]) = self.by_id.get(&vehicle).map(|v| v.xyz) else {
+            return;
+        };
+        for id in self.riders.get(&vehicle).into_iter().flatten() {
+            if let Some(e) = self.by_id.get_mut(id) {
+                e.xyz = [x, y + 0.5, z];
+            }
+        }
     }
 
     pub fn apply_add_entity(&mut self, mut b: &[u8]) -> Result<()> {
@@ -67,6 +98,7 @@ impl EntityTracker {
         for _ in 0..count {
             let id = read_varint_i32(&mut b)?;
             self.by_id.remove(&id);
+            self.riders.remove(&id);
         }
         Ok(())
     }
@@ -102,6 +134,7 @@ impl EntityTracker {
                 ent.xyz[2] += dz;
             }
         }
+        self.carry(id);
         Ok(())
     }
 
@@ -126,6 +159,7 @@ impl EntityTracker {
                 ent.xyz = [x, y, z];
             }
         }
+        self.carry(id);
         Ok(())
     }
 
@@ -146,6 +180,7 @@ impl EntityTracker {
         ent.xyz[0] = if (flags & 1) != 0 { ent.xyz[0] + x } else { x };
         ent.xyz[1] = if (flags & 2) != 0 { ent.xyz[1] + y } else { y };
         ent.xyz[2] = if (flags & 4) != 0 { ent.xyz[2] + z } else { z };
+        self.carry(id);
         Ok(())
     }
 
@@ -224,6 +259,16 @@ impl EntityTracker {
         })
     }
 
+    pub fn hostiles_near(&self, xyz: [f64; 3], max_dist: f64) -> Vec<&TrackedEntity> {
+        let near = |e: &TrackedEntity| {
+            (0..3).map(|i| (e.xyz[i] - xyz[i]).powi(2)).sum::<f64>() <= max_dist * max_dist
+        };
+        self.by_id
+            .values()
+            .filter(|e| e.is_hostile && near(e))
+            .collect()
+    }
+
     pub fn nearest_hostile(&self, xyz: [f64; 3], max_dist: f64) -> Option<TrackedEntity> {
         let max_d2 = max_dist * max_dist;
         self.by_id
@@ -244,6 +289,32 @@ impl EntityTracker {
 mod tests {
     use super::*;
     use crate::wire::var;
+
+    #[test]
+    fn a_rider_goes_where_its_mount_goes() {
+        let mob = |id, name: &'static str| TrackedEntity {
+            id,
+            type_id: 0,
+            name,
+            is_item: false,
+            is_hostile: true,
+            xyz: [0.0, 1.0, 0.0],
+        };
+        let mut t = EntityTracker::default();
+        t.by_id.insert(1, mob(1, "spider"));
+        t.by_id.insert(2, mob(2, "skeleton"));
+        t.apply_set_passengers(&[1, 1, 2]).unwrap();
+        let mut mv = vec![1, 0]; // id, one plain step
+        for d in [4096i16, 0, -4096] {
+            mv.extend(d.to_be_bytes());
+        }
+        t.apply_move_entity(&mv).unwrap();
+        assert_eq!(t.by_id[&2].xyz, [1.0, 1.5, -1.0]);
+        // off again: it stays until the server moves it
+        t.apply_set_passengers(&[1, 0]).unwrap();
+        t.apply_move_entity(&mv).unwrap();
+        assert_eq!(t.by_id[&2].xyz, [1.0, 1.5, -1.0]);
+    }
 
     #[test]
     fn tracks_item_and_hostile_add_move_remove_and_air() {

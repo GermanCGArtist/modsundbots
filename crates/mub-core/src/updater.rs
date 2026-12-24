@@ -380,7 +380,7 @@ fn install_extracted_binaries(
         let canonical_path = exe_dir.join(&bin_name);
         if matches!(
             bin_name.as_str(),
-            "manhattan-viewer" | "manhattan-viewer.exe"
+            "manhattan-viewer" | "manhattan-viewer.exe" | "mub-webview" | "mub-webview.exe"
         ) {
             if running_role == BinaryRole::Gui || canonical_path.exists() {
                 replace_binary_atomically(&canonical_path, &bin_bytes)?;
@@ -424,6 +424,8 @@ fn is_expected_binary(name: &str) -> bool {
             | "mub.exe"
             | "manhattan-viewer"
             | "manhattan-viewer.exe"
+            | "mub-webview"
+            | "mub-webview.exe"
     )
 }
 
@@ -573,6 +575,10 @@ fn cleanup_old_update_files_for(current: &Path) {
         "modsundbots.exe".to_string(),
         "mub".to_string(),
         "mub.exe".to_string(),
+        "manhattan-viewer".to_string(),
+        "manhattan-viewer.exe".to_string(),
+        "mub-webview".to_string(),
+        "mub-webview.exe".to_string(),
     ];
     if let Some(cur_name) = current.file_name().and_then(|n| n.to_str()) {
         let lower = cur_name.to_ascii_lowercase();
@@ -728,5 +734,55 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn companion_binaries_are_recognized_updated_and_cleaned_up() {
+        for name in [
+            "manhattan-viewer",
+            "manhattan-viewer.exe",
+            "mub-webview",
+            "mub-webview.exe",
+        ] {
+            assert!(is_expected_binary(name), "{name} should be expected");
+        }
+
+        // Companion binaries must be updated as companions even though `mub-webview` starts with `mub-`.
+        let dir = std::env::temp_dir().join(format!("mub-upd-comp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let running_cli = dir.join("mub.exe");
+        let existing_webview = dir.join("mub-webview.exe");
+        fs::write(&running_cli, b"OLD_CLI").unwrap();
+        fs::write(&existing_webview, b"OLD_WEBVIEW").unwrap();
+
+        let extracted = vec![
+            ("modsundbots.exe".to_string(), b"NEW_GUI".to_vec()),
+            ("mub.exe".to_string(), b"NEW_CLI".to_vec()),
+            ("manhattan-viewer.exe".to_string(), b"NEW_VIEWER".to_vec()),
+            ("mub-webview.exe".to_string(), b"NEW_WEBVIEW".to_vec()),
+        ];
+
+        install_extracted_binaries(
+            &running_cli,
+            "0.10.22",
+            "modsundbots-windows-x86_64.zip",
+            extracted,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&running_cli).unwrap(), b"NEW_CLI");
+        assert_eq!(fs::read(&existing_webview).unwrap(), b"NEW_WEBVIEW");
+        assert!(!dir.join("manhattan-viewer.exe").exists());
+        assert!(!dir.join("modsundbots.exe").exists());
+
+        let stale_webview = dir.join("mub-webview.exe.9999.old");
+        let stale_viewer = dir.join("manhattan-viewer.exe.new");
+        fs::write(&stale_webview, b"STALE").unwrap();
+        fs::write(&stale_viewer, b"STALE").unwrap();
+        cleanup_old_update_files_for(&running_cli);
+        assert!(!stale_webview.exists());
+        assert!(!stale_viewer.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

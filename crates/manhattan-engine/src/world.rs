@@ -91,6 +91,19 @@ pub struct World {
     pub built: Option<std::sync::Arc<crate::schem::Plan>>,
     /// The build closed round the bot: it may dig its way out (the blocks are put back).
     pub let_out: bool,
+    /// The boxes of the Fleet section under way or done last: only in them a container is dug. None outside Fleet work.
+    pub work_boxes: Option<Vec<Box3>>,
+}
+
+/// A block that holds items, which would be lost or strewn about.
+fn holds_items(name: &str) -> bool {
+    name.ends_with("chest")
+        || name.ends_with("shulker_box")
+        || name.ends_with("furnace")
+        || matches!(
+            name,
+            "barrel" | "smoker" | "hopper" | "dispenser" | "dropper" | "brewing_stand" | "crafter"
+        )
 }
 
 /// A death spot's reach in blocks, and what a step inside costs on top of the 10 of a plain one.
@@ -196,8 +209,13 @@ impl World {
 
     /// A block the work must leave alone: on locked land, in one of the project's protected areas, or of a kind
     /// the task preserves. Every dig asks (drive_break), so travel, pillars and carving keep off it too.
+    /// So is a container outside the section's boxes: bots on their way dug through the chests they had just used.
     pub fn is_kept(&self, x: i32, y: i32, z: i32) -> bool {
         self.is_protected(x, y, z)
+            || self.work_boxes.as_ref().is_some_and(|w| {
+                !w.iter().any(|b| b.covers(x, y, z))
+                    && self.block_name(x, y, z).is_some_and(holds_items)
+            })
             || (self.basins.iter().any(|b| {
                 x >= b.x - 1
                     && x <= b.east + 1
@@ -325,7 +343,7 @@ impl World {
         Ok(((x, y, z), state))
     }
 
-    pub fn apply_section_blocks_update(&mut self, mut data: &[u8]) -> Result<usize> {
+    pub fn apply_section_blocks_update(&mut self, mut data: &[u8]) -> Result<Vec<(i32, i32, i32)>> {
         ensure!(data.len() >= 8, "short SectionBlocksUpdate");
         let raw_sec = i64::from_be_bytes(read_bytes(&mut data, 8)?.try_into()?);
         let (sx, sy, sz) = unpack_section_pos(raw_sec);
@@ -333,6 +351,7 @@ impl World {
         let base_x = sx * 16;
         let base_y = sy * 16;
         let base_z = sz * 16;
+        let mut cells = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
             let entry = read_varlong_u64(&mut data)?;
             let state = (entry >> 12) as u32;
@@ -342,8 +361,9 @@ impl World {
             let ly = i32::from(local & 15);
             watch_log("section", base_x + lx, base_y + ly, base_z + lz, state);
             self.set_block(base_x + lx, base_y + ly, base_z + lz, state);
+            cells.push((base_x + lx, base_y + ly, base_z + lz));
         }
-        Ok(count)
+        Ok(cells)
     }
 
     pub fn apply_forget_chunk(&mut self, mut data: &[u8]) -> Result<(i32, i32)> {

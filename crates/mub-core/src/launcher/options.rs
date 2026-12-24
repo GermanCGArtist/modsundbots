@@ -72,6 +72,33 @@ pub(crate) fn mc_supports_quick_play(mc_version: &str) -> bool {
     major >= 2 || minor >= 20
 }
 
+/// Parse a `quick_connect` address into `(host, port)`, supporting bracketed IPv6 like `[::1]:25565`.
+pub(crate) fn parse_host_port(addr: &str) -> (&str, &str) {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .filter(|p| !p.is_empty())
+            .unwrap_or("25565");
+        return (host, port);
+    }
+    if trimmed.matches(':').count() == 1
+        && let Some((host, port)) = trimmed.split_once(':')
+    {
+        let port = if port.is_empty() { "25565" } else { port };
+        return (host, port);
+    }
+    (trimmed, "25565")
+}
+
+/// Escape a classpath value for a Java `@argfile` (quoting whitespace/backslashes).
+pub(crate) fn format_classpath_argfile(classpath: &str) -> String {
+    let escaped = classpath.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("-cp\n\"{escaped}\"\n")
+}
+
 pub(crate) fn hidden_window_jvm_args(profile: &Profile) -> Vec<&'static str> {
     if profile.hides_window() {
         vec![

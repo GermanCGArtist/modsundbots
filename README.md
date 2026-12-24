@@ -37,6 +37,9 @@ ModsUndBots is organized as 25 Rust crates in one workspace:
 | `crates/soho` | Chunk-aware Minecraft world deduplication engine (`zstd` / `chunk` / `whole` storage modes, snapshot index, restore, verify, repair). |
 | `crates/claudius-*` | Top-down world map pipeline (7 crates: `core`, `world`, `assets`, `extract`, `render`, `store`, `view`) powering the local Claudius web maps. |
 | `crates/manhattan-engine` | Headless Rust bot engine and fleet manager for Manhattan protocol/world work. |
+| `crates/manhattan-viewer` | Separate `wgpu`/`winit` live bot viewer binary spawned alongside the GUI. |
+| `crates/viewer-protocol` | Shared control protocol between the launcher and `manhattan-viewer`. |
+| `crates/mub-webview` | Minimal `tao`/`wry` companion window for server panels (falls back to the system browser if absent). |
 | `crates/mub-base` | What everything else builds on: errors, paths, files, HTTP, profiles & settings, and window helpers. A change here rebuilds nearly everything, so features don't belong in it. |
 | `crates/mub-archive` | Soho/Restic/SFTP world archives. |
 | `crates/mub-replay` | Flashback replay codec, scanner and splicer. |
@@ -50,7 +53,7 @@ Only `mub-gui` and `mub-cli` carry the release number (`[workspace.package]` in 
 
 ## Install & Self-Update
 
-Download and extract the full archive for your platform from [GitHub Releases](https://github.com/GermanCGArtist/modsundbots/releases) (`windows-x86_64`, `macos-arm64`, `macos-x86_64`, `linux-x86_64`). It includes `modsundbots` (GUI), `mub` (CLI/MCP), and `manhattan-viewer`. On Windows, keep `manhattan-viewer.exe` next to `modsundbots.exe` so **Show instance** can open the viewer.
+Download and extract the full archive for your platform from [GitHub Releases](https://github.com/GermanCGArtist/modsundbots/releases) (`windows-x86_64`, `macos-arm64`, `macos-x86_64`, `linux-x86_64`). It includes `modsundbots` (GUI), `mub` (CLI/MCP), `manhattan-viewer`, and `mub-webview`. On Windows, keep `manhattan-viewer.exe` next to `modsundbots.exe` so **Show instance** can open the viewer.
 
 If the viewer is missing, open **Config → External packages** and select **Install** next to **Manhattan viewer**. It downloads the viewer for your installed launcher version. You can use **Show instance** as soon as the panel says **Installed**.
 

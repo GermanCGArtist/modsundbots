@@ -229,6 +229,11 @@ impl ProfileStore {
         crate::store_file::save(path, self)
     }
 
+    /// Lock `profiles.json`, load the current contents, apply `change`, and save atomically.
+    pub fn update<R>(path: &Path, change: impl FnOnce(&mut Self) -> R) -> Result<(Self, R)> {
+        crate::store_file::update(path, change)
+    }
+
     pub fn get(&self, id: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == id)
     }
@@ -366,6 +371,11 @@ impl LauncherSettings {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::store_file::save(path, self)
+    }
+
+    /// Lock `settings.json`, load the current contents, apply `change`, and save atomically.
+    pub fn update<R>(path: &Path, change: impl FnOnce(&mut Self) -> R) -> Result<(Self, R)> {
+        crate::store_file::update(path, change)
     }
 
     /// Returns the CurseForge API key from settings if non-empty, else from `MUB_CURSEFORGE_API_KEY`.

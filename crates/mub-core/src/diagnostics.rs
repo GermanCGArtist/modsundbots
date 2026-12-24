@@ -3,6 +3,86 @@ use crate::launcher::InstanceStatus;
 use crate::paths::AppPaths;
 use crate::profile::Profile;
 
+/// Redact common secret patterns (access tokens, Bearer headers, GitHub PATs, key=value secrets)
+/// before including logs or JVM args in a shareable diagnostics bundle.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    // Redact known token flags followed by a value.
+    for flag in ["--accessToken", "--clientId", "--xuid"] {
+        while let Some(pos) = out.find(flag) {
+            let after_flag = pos + flag.len();
+            let rest = &out[after_flag..];
+            let sep_len = rest
+                .chars()
+                .take_while(|c| c.is_whitespace() || *c == '=')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let val_start = after_flag + sep_len;
+            let val = &out[val_start..];
+            if val.starts_with("<redacted>") {
+                break;
+            }
+            let val_len = val
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if val_len == 0 {
+                break;
+            }
+            out.replace_range(val_start..val_start + val_len, "<redacted>");
+        }
+    }
+    // Redact key=value / key: value secrets case-insensitively.
+    for key in [
+        "password=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "authorization: bearer ",
+        "bearer ",
+    ] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].to_ascii_lowercase().find(key) {
+            let val_start = search_from + rel + key.len();
+            let val = &out[val_start..];
+            if val.starts_with("<redacted>") {
+                search_from = val_start + "<redacted>".len();
+                continue;
+            }
+            let val_len = val
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',' && *c != ';'
+                })
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if val_len == 0 {
+                search_from = val_start;
+                continue;
+            }
+            out.replace_range(val_start..val_start + val_len, "<redacted>");
+            search_from = val_start + "<redacted>".len();
+        }
+    }
+    // Redact GitHub token prefixes.
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_"] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let len = out[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            out.replace_range(start..start + len, "<redacted>");
+            search_from = start + "<redacted>".len();
+        }
+    }
+    out
+}
+
 /// Build a concise Markdown diagnostics bundle for a profile & optional live instance status.
 pub fn build_instance_diagnostics(
     paths: &AppPaths,
@@ -49,10 +129,8 @@ pub fn build_instance_diagnostics(
         profile.auto_restart
     ));
     if !profile.jvm_args.is_empty() {
-        out.push_str(&format!(
-            "- **JVM Args:** `{}`\n",
-            profile.jvm_args.join(" ")
-        ));
+        let redacted_args = redact_secrets(&profile.jvm_args.join(" "));
+        out.push_str(&format!("- **JVM Args:** `{redacted_args}`\n"));
     }
 
     if let Some(st) = status {
@@ -108,7 +186,7 @@ pub fn build_instance_diagnostics(
         out.push_str("(no logs available)\n");
     } else {
         for line in tail {
-            out.push_str(&line);
+            out.push_str(&redact_secrets(&line));
             out.push('\n');
         }
     }
@@ -143,5 +221,20 @@ mod tests {
         assert!(md.contains("Bot01"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redacts_tokens_passwords_and_github_pats() {
+        let input = "--accessToken eyJhbGciOi.abc.def Bearer supersecret ghp_1234567890abcdef -Dproxy.password=hunter2 api_key=mykey";
+        let out = redact_secrets(input);
+        assert!(!out.contains("eyJhbGciOi"));
+        assert!(!out.contains("supersecret"));
+        assert!(!out.contains("ghp_1234567890abcdef"));
+        assert!(!out.contains("hunter2"));
+        assert!(!out.contains("mykey"));
+        assert!(out.contains("--accessToken <redacted>"));
+        assert!(out.contains("Bearer <redacted>"));
+        assert!(out.contains("-Dproxy.password=<redacted>"));
+        assert!(out.contains("api_key=<redacted>"));
     }
 }
