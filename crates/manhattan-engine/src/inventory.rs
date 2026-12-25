@@ -580,49 +580,70 @@ impl Inventory {
         best.map(|(_, slot, name)| (oc.id, oc.state_id, slot, name))
     }
 
-    /// A player slot (in the open container's numbering) to put away on a dump trip: not a tool, armour,
-    /// food, bucket, bow or arrow, and not one of the `keep` blocks; the container must have room for it.
-    pub fn trip_dump_slot(&self, keep: &[String]) -> Option<(usize, i32, i16, &'static str)> {
-        let oc = self.open_container.as_ref()?;
-        for pk in 0..36usize {
-            let oc_idx = oc.slot_count + pk;
-            let st_opt = oc
-                .slots
-                .get(oc_idx)
-                .and_then(|s| s.as_ref())
-                .or_else(|| self.slots.get(9 + pk).and_then(|s| s.as_ref()));
-            let Some(st) = st_opt else { continue };
-            let Some(info) = item_info(st.item_id) else {
-                continue;
-            };
-            if !is_dumpable_item(st)
-                || matches!(info.name, "bow" | "crossbow" | "arrow" | "spectral_arrow")
-                || keep
-                    .iter()
-                    .any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == info.name)
-            {
-                continue;
-            }
-            if self.container_has_space_for(st.item_id) {
-                return Some((oc.id, oc.state_id, oc_idx as i16, info.name));
-            }
+    /// Whether a base trip puts this player item away: no tool, food, bucket or bow, and what stays of its kind is
+    /// still the count in `keep`. Spare armour goes too (the bots never put any on), and arrows without a bow: 25
+    /// stacks of dirt and 9 pieces of armour left a bot no slot for a pickaxe.
+    fn is_trip_surplus(&self, st: &SlotItem, keep: &[(String, u32)]) -> bool {
+        let Some(info) = item_info(st.item_id) else {
+            return false;
+        };
+        let has = |names: &[&str]| {
+            (0..36)
+                .filter_map(|pk| self.player_item(pk))
+                .any(|i| item_info(i.item_id).is_some_and(|i| names.contains(&i.name)))
+        };
+        let arrow = matches!(info.name, "arrow" | "spectral_arrow");
+        let junk = is_armour(info.name) || info.is_food && !good_food(info.name, true);
+        if matches!(info.name, "bow" | "crossbow") || !(junk || is_dumpable_item(st)) {
+            return false;
         }
-        None
+        let need = keep
+            .iter()
+            .filter(|(k, _)| k.strip_prefix("minecraft:").unwrap_or(k) == info.name)
+            .map(|(_, n)| *n)
+            .chain((arrow && has(&["bow", "crossbow"])).then_some(64))
+            .max()
+            .unwrap_or(0);
+        let have: u32 = (0..36)
+            .filter_map(|pk| self.player_item(pk))
+            .filter(|i| i.item_id == st.item_id)
+            .map(|i| i.count)
+            .sum();
+        have.saturating_sub(st.count) >= need
+    }
+
+    /// A player slot (in the open container's numbering) to put away on a dump trip (see is_trip_surplus); the
+    /// container must have room for it.
+    pub fn trip_dump_slot(
+        &self,
+        keep: &[(String, u32)],
+    ) -> Option<(usize, i32, i16, &'static str)> {
+        let oc = self.open_container.as_ref()?;
+        (0..36).find_map(|pk| {
+            let st = self.player_item(pk)?;
+            (self.is_trip_surplus(st, keep) && self.container_has_space_for(st.item_id))
+                .then(|| item_info(st.item_id))
+                .flatten()
+                .map(|i| (oc.id, oc.state_id, (oc.slot_count + pk) as i16, i.name))
+        })
     }
 
     /// Something a dump trip would put away (see trip_dump_slot).
-    pub fn has_trip_dumpable(&self, keep: &[String]) -> bool {
-        (9usize..=44)
-            .filter_map(|idx| self.slots.get(idx).and_then(|s| s.as_ref()))
-            .any(|st| {
-                is_dumpable_item(st)
-                    && item_info(st.item_id).is_some_and(|i| {
-                        !matches!(i.name, "bow" | "crossbow" | "arrow" | "spectral_arrow")
-                            && !keep
-                                .iter()
-                                .any(|k| k.strip_prefix("minecraft:").unwrap_or(k) == i.name)
-                    })
-            })
+    pub fn has_trip_dumpable(&self, keep: &[(String, u32)]) -> bool {
+        (0..36)
+            .filter_map(|pk| self.player_item(pk))
+            .any(|st| self.is_trip_surplus(st, keep))
+    }
+
+    /// With no free slot left: the hotbar slot (0..9) whose surplus may go into the chest in exchange for a tool.
+    pub fn trip_swap_slot(&self, keep: &[(String, u32)]) -> Option<i8> {
+        if (0..36).any(|pk| self.player_item(pk).is_none()) {
+            return None;
+        }
+        (0..9).find(|&hb| {
+            self.player_item(27 + hb as usize)
+                .is_some_and(|st| self.is_trip_surplus(st, keep))
+        })
     }
 
     pub fn find_container_item(&self, item_name: &str) -> Option<(usize, i32, i16, u32)> {
@@ -816,6 +837,12 @@ const SEAL_ITEMS: [&str; 10] = [
 
 fn is_seal_item(st: &SlotItem) -> bool {
     item_info(st.item_id).is_some_and(|i| SEAL_ITEMS.contains(&i.name))
+}
+
+fn is_armour(name: &str) -> bool {
+    ["_helmet", "_chestplate", "_leggings", "_boots"]
+        .iter()
+        .any(|e| name.ends_with(e))
 }
 
 fn is_dumpable_item(st: &SlotItem) -> bool {
@@ -1029,6 +1056,46 @@ mod tests {
         assert!(tool_tier("diamond_sword") > tool_tier("copper_sword"));
         assert_eq!(tool_category("diamond_pickaxe"), Some("pickaxe"));
         assert_eq!(tool_category("golden_axe"), Some("axe"));
+    }
+
+    #[test]
+    fn a_full_bot_puts_its_surplus_away_and_swaps_for_a_tool() {
+        let mut inv = Inventory::default();
+        let item = |n: &str, count| {
+            Some(SlotItem {
+                item_id: find_item_by_name(n).unwrap().id,
+                count,
+                efficiency: 0,
+            })
+        };
+        let keep = vec![("dirt".to_owned(), 128)];
+        inv.slots[36] = item("dirt", 64);
+        inv.slots[37] = item("dirt", 64);
+        assert!(!inv.has_trip_dumpable(&keep));
+        inv.slots[38] = item("dirt", 1);
+        assert!(inv.has_trip_dumpable(&keep));
+        inv.slots[38] = item("golden_helmet", 1);
+        assert!(inv.has_trip_dumpable(&keep));
+        inv.slots[38] = item("arrow", 64);
+        assert!(inv.has_trip_dumpable(&keep));
+        inv.slots[39] = item("bow", 1);
+        assert!(!inv.has_trip_dumpable(&keep));
+        inv.slots[40] = item("rotten_flesh", 3);
+        assert!(inv.has_trip_dumpable(&keep));
+        inv.slots[40] = item("diamond_pickaxe", 1);
+        assert!(!inv.has_trip_dumpable(&keep));
+        // a swap only when there is no free slot, and never of a tool or what is kept
+        for i in 9..36 {
+            inv.slots[i] = item("bread", 64);
+        }
+        for i in 41..=44 {
+            inv.slots[i] = item("diamond_shovel", 1);
+        }
+        assert_eq!(inv.trip_swap_slot(&keep), None);
+        inv.slots[44] = item("iron_boots", 1);
+        assert_eq!(inv.trip_swap_slot(&keep), Some(8));
+        inv.slots[20] = None;
+        assert_eq!(inv.trip_swap_slot(&keep), None);
     }
 
     #[test]

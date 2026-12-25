@@ -829,7 +829,7 @@ impl WorkerState {
                 .finish_job(tx, "FAILED", "the project has no base".into())
                 .await;
         };
-        let keep: Vec<String> = base.keep.iter().map(|(k, _)| k.clone()).collect();
+        let keep = self.trip_keep(&base);
         let missing: Vec<String> = base
             .want
             .iter()

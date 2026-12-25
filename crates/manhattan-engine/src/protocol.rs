@@ -256,6 +256,19 @@ pub fn encode_container_quick_move(container_id: i32, state_id: i32, slot: i16) 
     out
 }
 
+/// Exchange a container's slot with a hotbar slot (0..9).
+pub fn encode_container_swap(container_id: i32, state_id: i32, slot: i16, hotbar: i8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend(var(container_id as u32 as usize));
+    out.extend(var_i32(state_id));
+    out.extend(slot.to_be_bytes());
+    out.push(hotbar as u8);
+    out.extend(var(2)); // ContainerInput::SWAP = 2
+    out.extend(var(0)); // changedSlots len = 0
+    out.push(0); // carriedItem empty
+    out
+}
+
 pub fn encode_container_close(container_id: i32) -> Vec<u8> {
     var(container_id as u32 as usize)
 }
