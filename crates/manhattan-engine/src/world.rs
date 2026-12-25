@@ -241,6 +241,30 @@ impl World {
                 })
     }
 
+    /// A block here would keep a container shut: a chest under a solid block, or a shulker box against one, does not
+    /// open. Only outside the section's boxes, as for digging (a build may want a block there).
+    pub fn would_shut_container(&self, x: i32, y: i32, z: i32) -> bool {
+        self.work_boxes
+            .as_ref()
+            .is_some_and(|w| !w.iter().any(|b| b.covers(x, y, z)))
+            && (self
+                .block_name(x, y - 1, z)
+                .is_some_and(|n| n.ends_with("chest"))
+                || [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ]
+                .into_iter()
+                .any(|(dx, dy, dz)| {
+                    self.block_name(x + dx, y + dy, z + dz)
+                        .is_some_and(|n| n.ends_with("shulker_box"))
+                }))
+    }
+
     pub fn is_unbreakable(&self, x: i32, y: i32, z: i32) -> bool {
         // beds count as unbreakable: the base beds hold the bots' respawn points (a bot carving its way out
         // of the base broke the bed it had just set its spawn at)

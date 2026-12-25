@@ -20,6 +20,8 @@ pub struct ManhattanSettings {
     pub view_background: u16,
     pub server_addr: String,
     pub mode: EngineMode,
+    /// Bots dig, place and move faster than a normal client can.
+    pub fast_mode: bool,
     pub tags: String,
     pub selected_accounts: Vec<String>,
     pub draft_name: String,
@@ -40,6 +42,7 @@ impl Default for ManhattanSettings {
             view_background: 10,
             server_addr: "127.0.0.1:25565".to_string(),
             mode: EngineMode::Worker,
+            fast_mode: true,
             tags: "mub".to_string(),
             selected_accounts: Vec::new(),
             draft_name: "Excavation".to_string(),
@@ -199,4 +202,25 @@ pub async fn start_manhattan_bot_with_account(
     );
     manager.start_bot_with_refresh(&fresh.id, cfg, Some(refresh), rt)?;
     Ok(fresh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManhattanSettings;
+
+    #[test]
+    fn fast_mode_is_on_for_older_settings_and_is_kept() {
+        let old: ManhattanSettings = serde_json::from_str(r#"{"tags":"mub"}"#).unwrap();
+        assert!(old.fast_mode);
+        let off = ManhattanSettings {
+            fast_mode: false,
+            ..old
+        };
+        let raw = serde_json::to_string(&off).unwrap();
+        assert!(
+            !serde_json::from_str::<ManhattanSettings>(&raw)
+                .unwrap()
+                .fast_mode
+        );
+    }
 }

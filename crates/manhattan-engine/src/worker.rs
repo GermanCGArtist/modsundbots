@@ -1207,11 +1207,13 @@ impl WorkerState {
 
     /// Locked land and the project's protected areas: nothing is dug or placed there, on the way to work either.
     fn set_kept_boxes(&mut self) {
-        let Some(project) = self
+        // between two sections the last job's areas still hold: the bots fetch tools at the base then
+        let hash = self
             .active_lease
             .as_ref()
-            .and_then(|l| self.project_cache.get(&l.project_hash))
-        else {
+            .map(|l| &l.project_hash)
+            .or(self.base.as_ref().map(|(h, _)| h));
+        let Some(project) = hash.and_then(|h| self.project_cache.get(h)) else {
             self.world.kept_boxes.clear();
             return;
         };
@@ -1250,6 +1252,7 @@ impl WorkerState {
                     SuiteMonitors::default()
                 };
                 self.active_lease = None;
+                self.base = None;
                 self.world.work_boxes = None;
                 self.world.kept_boxes.clear();
                 self.world.kept_names.clear();
@@ -1447,6 +1450,12 @@ impl WorkerState {
                                "scaffold":plan.scaffold.0.len() + plan.scaffold.1.len(),"dump":plan.dump.0.len() + plan.dump.1.len(),
                                "want":plan.want,"keep":plan.keep}),
                     );
+                    if plan.restock && !plan.has_tools() {
+                        self.emit(BotEvent::Log(
+                            "This job has no tool chest or supply area: the bot gets no tools or food"
+                                .into(),
+                        ));
+                    }
                     self.base = Some((project_hash.clone(), std::sync::Arc::new(plan)));
                 }
                 // work this Engine cannot do is handed back FAILED (an error here ended the worker)
@@ -2508,7 +2517,12 @@ impl WorkerState {
             // a second click on a cell whose first one is still on its way is refused by the server
             return Ok(PlaceOutcome::Cooldown);
         }
-        if self.world.is_protected(target.0, target.1, target.2) {
+        if self.world.is_protected(target.0, target.1, target.2)
+            || (!exact_only
+                && self
+                    .world
+                    .would_shut_container(target.0, target.1, target.2))
+        {
             return Ok(PlaceOutcome::NoSupport);
         }
         let Some((sup, face)) = self.world.find_place_support(target.0, target.1, target.2) else {
@@ -4887,6 +4901,12 @@ impl WorkerState {
             json!({"event":"trip_end","worker":self.name,"why":why,"reason":trip.reason,"secs":(self.tick_num - trip.started) / 20,
                    "clicks":trip.took,"dumped":trip.dumped,"unmet":unmet,"free":self.inv.free_player_slots(),"have":have}),
         );
+        if !unmet.is_empty() {
+            self.emit(BotEvent::Log(format!(
+                "Base trip ({why}): still short of {}",
+                unmet.join(", ")
+            )));
+        }
         self.stepper.clear_path();
         self.path_target = None;
         Ok(())
@@ -4915,13 +4935,27 @@ impl WorkerState {
             }
         }
         let me = self.pose.xyz;
+        // the ones under a solid block last: they do not open, and each costs 20 s to find out
+        let covered = |c: &[i32; 3]| {
+            self.world.is_solid(c[0], c[1] + 1, c[2])
+                && self
+                    .world
+                    .block_name(c[0], c[1], c[2])
+                    .is_some_and(|n| n.ends_with("chest"))
+                && !self
+                    .world
+                    .block_name(c[0], c[1] + 1, c[2])
+                    .is_some_and(|n| n.ends_with("chest"))
+        };
         out.sort_by(|a, b| {
             let d = |c: &[i32; 3]| {
                 (f64::from(c[0]) - me[0]).powi(2)
                     + (f64::from(c[1]) - me[1]).powi(2)
                     + (f64::from(c[2]) - me[2]).powi(2)
             };
-            d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
+            covered(a)
+                .cmp(&covered(b))
+                .then(d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal))
         });
         Some(out)
     }
@@ -9085,36 +9119,49 @@ fn digs_ahead() -> usize {
 /// Blocks a bot may dig or place in one tick.
 fn acts_a_tick() -> usize {
     static ACTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if !fast() {
+        return 1;
+    }
     *ACTS.get_or_init(|| {
-        let set = std::env::var("MANHATTAN_ACTS")
+        std::env::var("MANHATTAN_ACTS")
             .ok()
-            .and_then(|v| v.parse().ok());
-        if fast() {
-            set.unwrap_or(48).clamp(1, 64)
-        } else {
-            1
-        }
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48)
+            .clamp(1, 64)
     })
 }
 
-/// Whether the bots may do what the server accepts beyond the normal client: MANHATTAN_FAST=0 turns it off.
+static FAST: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| fast_from_env().unwrap_or(true).into());
+
+/// What the environment variable MANHATTAN_FAST asks for, if it is set: 0 is off.
+pub fn fast_from_env() -> Option<bool> {
+    std::env::var("MANHATTAN_FAST").ok().map(|v| v != "0")
+}
+
+/// Turns fast mode on or off for every bot of this process, the running ones from their next tick.
+pub fn set_fast(on: bool) {
+    FAST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the bots may do what the server accepts beyond the normal client. On unless MANHATTAN_FAST=0 or
+/// [`set_fast`] turned it off.
 fn fast() -> bool {
-    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FAST.get_or_init(|| std::env::var("MANHATTAN_FAST").map_or(true, |v| v != "0"))
+    FAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Blocks a bot moves in a tick along its path; 0 walks and sprints like the normal client.
 fn stride() -> f64 {
     static STRIDE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if !fast() {
+        return 0.0;
+    }
     *STRIDE.get_or_init(|| {
-        let set = std::env::var("MANHATTAN_STRIDE")
+        std::env::var("MANHATTAN_STRIDE")
             .ok()
-            .and_then(|v| v.parse::<f64>().ok());
-        if fast() {
-            set.unwrap_or(4.0).clamp(0.0, 8.0)
-        } else {
-            0.0
-        }
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(4.0)
+            .clamp(0.0, 8.0)
     })
 }
 
@@ -9638,6 +9685,26 @@ mod tests {
         );
         world.work_boxes = Some(vec![Box3::new(4, -60, 4, 5, -60, 6).unwrap()]);
         assert!(!world.is_unbreakable(5, -60, 5) && world.is_unbreakable(6, -60, 5));
+    }
+
+    #[test]
+    fn no_block_goes_where_it_keeps_a_container_shut() {
+        let mut world = world_with_floor();
+        for (x, name) in [(5, "chest"), (9, "shulker_box"), (13, "barrel")] {
+            world.set_block(
+                x,
+                -60,
+                5,
+                registry::find_block_by_name(name).unwrap().start_id,
+            );
+        }
+        assert!(!world.would_shut_container(5, -59, 5));
+        world.work_boxes = Some(vec![Box3::new(20, -60, 20, 30, -60, 30).unwrap()]);
+        assert!(world.would_shut_container(5, -59, 5) && !world.would_shut_container(6, -60, 5));
+        assert!(world.would_shut_container(9, -59, 5) && world.would_shut_container(10, -60, 5));
+        assert!(!world.would_shut_container(13, -59, 5));
+        world.work_boxes = Some(vec![Box3::new(4, -60, 4, 6, -58, 6).unwrap()]);
+        assert!(!world.would_shut_container(5, -59, 5));
     }
 
     #[test]

@@ -25,4 +25,4 @@ pub mod world;
 pub use manager::{BotRunState, BotStatusSnapshot, ManhattanManager};
 pub use reconnect::IdentityRefresh;
 pub use wire::parse_server_addr;
-pub use worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode};
+pub use worker::{BotEvent, BotIdentity, BotRunConfig, EngineMode, fast_from_env, set_fast};

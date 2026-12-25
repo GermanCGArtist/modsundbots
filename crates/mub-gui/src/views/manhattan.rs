@@ -5,7 +5,8 @@ use mub_core::manhattan_engine::fleet::submit_job_msg;
 use mub_core::manhattan_engine::project::{SectionSpec, split_box_sections};
 use mub_core::manhattan_engine::work::Box3;
 use mub_core::manhattan_engine::{
-    BotRunConfig, BotRunState, BotStatusSnapshot, EngineMode, parse_server_addr,
+    BotRunConfig, BotRunState, BotStatusSnapshot, EngineMode, fast_from_env, parse_server_addr,
+    set_fast,
 };
 use mub_core::{
     Account, AccountRole, AppPaths, BOT_START_SPACING, ManhattanCommitRef, ManhattanInstalledBuild,
@@ -75,7 +76,10 @@ pub struct ManhattanViewState {
 
 impl ManhattanViewState {
     pub fn load(paths: &AppPaths) -> Self {
-        let settings = ManhattanSettings::load(&paths.manhattan_file()).unwrap_or_default();
+        let mut settings = ManhattanSettings::load(&paths.manhattan_file()).unwrap_or_default();
+        // MANHATTAN_FAST, if set, wins at the start; the switch works after that.
+        settings.fast_mode = fast_from_env().unwrap_or(settings.fast_mode);
+        set_fast(settings.fast_mode);
         let selected_accounts = settings.selected_accounts.iter().cloned().collect();
         let installed_builds = list_installed_manhattan_builds(paths);
         let (src_tx, src_rx) = mpsc::unbounded_channel();
@@ -620,6 +624,46 @@ impl MubApp {
                 }
 
                 ui.label(
+                    RichText::new("FAST MODE:")
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(palette.ink_dim),
+                );
+                for (on, label, hint) in [
+                    (
+                        true,
+                        "ON",
+                        "Bots dig, place and move faster than a normal client can. Not for servers with an anti-cheat.",
+                    ),
+                    (false, "OFF", "Bots keep to the speed of a normal client."),
+                ] {
+                    let active = self.manhattan_view.settings.fast_mode == on;
+                    let tone = if active {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Secondary
+                    };
+                    if theme::term_button(ui, palette, label, tone)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && !active
+                    {
+                        self.manhattan_view.settings.fast_mode = on;
+                        settings_dirty = true;
+                        set_fast(on);
+                        let msg = if self.manhattan_view.ext_running {
+                            "Fast mode changed. Restart the external worker to apply it there."
+                        } else if on {
+                            "Fast mode on, for running bots too."
+                        } else {
+                            "Fast mode off, for running bots too."
+                        };
+                        self.push_toast(ToastTone::Bot, msg);
+                    }
+                }
+
+                ui.label(
                     RichText::new("TAGS:")
                         .monospace()
                         .size(11.5)
@@ -1151,12 +1195,14 @@ impl MubApp {
             ));
             let tx = self.manhattan_view.src_tx.clone();
             let ctx_ref = ctx.clone();
+            let fast = self.manhattan_view.settings.fast_mode;
             self.rt.spawn(async move {
                 let mut cmd = tokio::process::Command::new(&build.binary_path);
                 cmd.arg("worker")
                     .arg(port.to_string())
                     .args(&names)
                     .env("MUB_VIEW_CONTROL", "1")
+                    .env("MANHATTAN_FAST", if fast { "1" } else { "0" })
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
