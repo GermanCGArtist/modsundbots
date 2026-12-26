@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 use mub_core::{
-    CurseForgeClient, app_version, detect_java_installations, open_in_file_manager,
-    spawn_updated_relaunch_at,
+    CacheKind, CurseForgeClient, app_version, detect_java_installations, format_bytes,
+    open_in_file_manager, spawn_updated_relaunch_at,
 };
 
 use crate::app::{BgEvent, CfKeyStatus, MubApp, ToastTone};
@@ -513,6 +513,9 @@ impl MubApp {
                         });
                     });
             });
+            egui::CollapsingHeader::new("Storage & cache").show(ui, |ui| {
+                self.render_storage_cache_card(ui, ctx, palette);
+            });
             egui::CollapsingHeader::new("External packages").show(ui, |ui| {
                 self.render_external_packages_card(ui, ctx, palette);
             });
@@ -566,6 +569,236 @@ impl MubApp {
                         ToastTone::Focus,
                         "Copied MCP server config JSON to clipboard",
                     );
+                }
+            });
+        });
+    }
+
+    fn render_storage_cache_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        if self.cache_report.is_none() && !self.scanning_cache && !self.clearing_cache {
+            self.trigger_cache_scan(ctx);
+        }
+
+        let instances_active = self.statuses.values().any(|s| s.state.is_active());
+        let archive_busy = self.archive.job_running || self.archive.has_active_map_work();
+        let busy = self.scanning_cache || self.clearing_cache;
+
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::section_header(ui, palette, "STORAGE & CACHE", palette.meta);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scan_lbl = if self.scanning_cache {
+                        "[↻] SCANNING..."
+                    } else {
+                        "[↻] SCAN"
+                    };
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            theme::term_button(ui, palette, scan_lbl, ButtonTone::Secondary)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_cache_scan(ctx);
+                    }
+                    if let Some(report) = &self.cache_report {
+                        theme::term_badge(
+                            ui,
+                            &format_bytes(report.total_bytes),
+                            palette.ink,
+                            palette.surface,
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Never touches profiles, saves, mods, replays, rebuilt worlds, accounts, or downloaded game/Java/tool files.",
+                )
+                .monospace()
+                .size(10.5)
+                .color(palette.ink_muted),
+            );
+            ui.add_space(8.0);
+
+            let mut selected_bytes = 0u64;
+            let mut selected_files = 0u64;
+            let mut has_opt_in_selected = false;
+            let mut selected_count = 0usize;
+
+            for kind in CacheKind::ALL {
+                let usage = self.cache_report.as_ref().and_then(|r| r.get(kind));
+                let bytes = usage.map_or(0, |u| u.bytes);
+                let files = usage.map_or(0, |u| u.files);
+                let blocked_reason = if kind == CacheKind::InstanceNatives && instances_active {
+                    Some("instances active")
+                } else if kind.is_archive_data() && archive_busy {
+                    Some("archive/map job active")
+                } else {
+                    None
+                };
+
+                let mut checked = self.cache_selected.contains(&kind);
+                if checked {
+                    selected_count += 1;
+                    if blocked_reason.is_none() {
+                        selected_bytes = selected_bytes.saturating_add(bytes);
+                        selected_files = selected_files.saturating_add(files);
+                    }
+                    if !kind.default_selected() {
+                        has_opt_in_selected = true;
+                    }
+                }
+
+                theme::term_row(ui, palette, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let resp = ui.add_enabled(!busy, egui::Checkbox::new(&mut checked, ""));
+                        if resp.changed() {
+                            self.confirm_clear_cache = false;
+                            if checked {
+                                self.cache_selected.insert(kind);
+                            } else {
+                                self.cache_selected.remove(&kind);
+                            }
+                        }
+
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(kind.label())
+                                    .monospace()
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette.ink),
+                            );
+                            ui.label(
+                                RichText::new(kind.description())
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(palette.ink_muted),
+                            );
+                            if let Some(reason) = blocked_reason {
+                                ui.label(
+                                    RichText::new(format!("Skipped while {reason}"))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.warn),
+                                );
+                            } else if let Some(warn) = kind.warning() {
+                                ui.label(
+                                    RichText::new(warn)
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.warn),
+                                );
+                            }
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let size_text = if self.cache_report.is_some() {
+                                format_bytes(bytes)
+                            } else {
+                                "…".to_string()
+                            };
+                            ui.vertical(|ui| {
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                    ui.label(
+                                        RichText::new(size_text)
+                                            .monospace()
+                                            .size(11.5)
+                                            .strong()
+                                            .color(if bytes > 0 {
+                                                palette.ink
+                                            } else {
+                                                palette.ink_muted
+                                            }),
+                                    );
+                                    if self.cache_report.is_some() {
+                                        ui.label(
+                                            RichText::new(format!("{files} file(s)"))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(palette.ink_muted),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                    });
+                });
+                ui.add_space(2.0);
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.confirm_clear_cache {
+                    ui.label(
+                        RichText::new(format!(
+                            "Clear {} selected item(s) ({})? Opt-in items may be slow to rebuild or lose resumable downloads.",
+                            selected_count,
+                            format_bytes(selected_bytes)
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(palette.warn),
+                    );
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            theme::term_button(ui, palette, "CONFIRM CLEAR", ButtonTone::Danger)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_clear_cache(ctx);
+                    }
+                    if theme::term_button(ui, palette, "CANCEL", ButtonTone::Secondary).clicked() {
+                        self.confirm_clear_cache = false;
+                    }
+                } else {
+                    let clear_lbl = if self.clearing_cache {
+                        "CLEARING...".to_string()
+                    } else if self.cache_report.is_some() {
+                        format!("CLEAR SELECTED ({})", format_bytes(selected_bytes))
+                    } else {
+                        "CLEAR SELECTED".to_string()
+                    };
+                    let can_clear = !busy
+                        && selected_count > 0
+                        && (self.cache_report.is_none() || selected_files > 0);
+                    if ui
+                        .add_enabled_ui(can_clear, |ui| {
+                            theme::term_button(ui, palette, &clear_lbl, ButtonTone::Danger)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if has_opt_in_selected && selected_files > 0 {
+                            self.confirm_clear_cache = true;
+                        } else {
+                            self.trigger_clear_cache(ctx);
+                        }
+                    }
+
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            theme::term_button(ui, palette, "SELECT DEFAULTS", ButtonTone::Secondary)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.confirm_clear_cache = false;
+                        self.cache_selected = CacheKind::ALL
+                            .into_iter()
+                            .filter(|k| k.default_selected())
+                            .collect();
+                    }
                 }
             });
         });

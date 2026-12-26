@@ -1,4 +1,5 @@
 pub mod account;
+pub mod cache;
 pub mod catalog;
 pub mod collection;
 pub mod curseforge;
@@ -25,6 +26,10 @@ pub use mub_base::{
 };
 
 pub use account::{Account, AccountRole, AccountStore, DeviceCodeResponse, MsaAuthClient};
+pub use cache::{
+    CacheCategoryUsage, CacheClearOptions, CacheClearResult, CacheKind, CacheReport,
+    archive_index_cache_file, clear_cache, format_bytes, inspect_cache, shared_cache_dir,
+};
 pub use catalog::{
     CatalogClient, CatalogDependency, CatalogDetail, CatalogFile, CatalogGalleryItem, CatalogHit,
     CatalogSearchResponse, CatalogSort, CatalogVersion, ContentKind, ContentSource,

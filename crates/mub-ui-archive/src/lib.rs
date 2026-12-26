@@ -582,6 +582,20 @@ impl ArchiveViewState {
         });
     }
 
+    pub fn has_active_map_work(&self) -> bool {
+        self.map_build.is_some()
+    }
+
+    pub fn clear_snapshot_cache_in_memory(&mut self) {
+        self.snapshot_cache.clear();
+        self.loaded_repo_key = None;
+    }
+
+    pub fn release_map_cache_handles(&mut self, archive_maps: bool, quick_maps: bool) {
+        self.map_view
+            .release_store_handles(archive_maps, quick_maps);
+    }
+
     pub fn warm_default_repo(
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,

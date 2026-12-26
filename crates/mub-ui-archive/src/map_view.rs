@@ -321,6 +321,23 @@ impl MapViewState {
         self.web_starting = false;
     }
 
+    /// Release open block-store handles so cached map directories can be removed on Windows.
+    pub fn release_store_handles(&mut self, archive_maps: bool, quick_maps: bool) {
+        let drop_loaded = (archive_maps && !self.quick_mode) || (quick_maps && self.quick_mode);
+        if quick_maps {
+            self.quick_maps.clear();
+            self.quick_listed = false;
+            self.quick_selected = None;
+            self.quick_confirm_delete = false;
+        }
+        if drop_loaded {
+            if self.active_repo_id.is_none() {
+                self.active_repo_id = Some(String::new());
+            }
+            self.invalidate_for_repo(None);
+        }
+    }
+
     pub fn invalidate_for_repo(&mut self, repo_id: Option<&str>) {
         if self.active_repo_id.as_deref() == repo_id {
             return;

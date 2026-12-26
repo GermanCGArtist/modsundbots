@@ -12,11 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use mub_core::manhattan_engine::ManhattanManager;
 use mub_core::{
-    Account, AccountRole, AccountStore, AppPaths, BotCollectionStore, ContentKind,
-    DeviceCodeResponse, FleetUpdateReport, InstalledUpdateResult, InstanceManager, InstanceState,
-    InstanceStatus, JavaInstallation, LauncherSettings, ModpackImportResult, ProfileKind,
-    ProfileStore, UpdateCheckResult, check_for_updates, cleanup_old_update_files,
-    detect_java_installations, list_installed_content, load_or_recover,
+    Account, AccountRole, AccountStore, AppPaths, BotCollectionStore, CacheClearResult, CacheKind,
+    CacheReport, ContentKind, DeviceCodeResponse, FleetUpdateReport, InstalledUpdateResult,
+    InstanceManager, InstanceState, InstanceStatus, JavaInstallation, LauncherSettings,
+    ModpackImportResult, ProfileKind, ProfileStore, UpdateCheckResult, check_for_updates,
+    cleanup_old_update_files, detect_java_installations, list_installed_content, load_or_recover,
 };
 use mub_replay::{
     ReplayWorkspaceScan, SpliceProgress, SpliceResult, SplicedReplayRecord, scan_replay_workspace,
@@ -104,6 +104,8 @@ pub enum BgEvent {
     AppUpdateInstalled(Result<InstalledUpdateResult, String>),
     ManhattanViewerInstalled(Result<(), String>),
     JavasDetected(Vec<JavaInstallation>),
+    CacheScanned(CacheReport),
+    CacheCleared(CacheClearResult),
     ReplaysScanned(Result<ReplayWorkspaceScan, String>),
     ReplaySpliceProgress(SpliceProgress),
     ReplaySpliceFinished(
@@ -263,6 +265,13 @@ pub struct MubApp {
     pub show_restart_confirm: bool,
     pub detected_javas: Vec<JavaInstallation>,
     pub detecting_javas: bool,
+
+    // Storage & cache cleanup state
+    pub cache_report: Option<CacheReport>,
+    pub cache_selected: HashSet<CacheKind>,
+    pub scanning_cache: bool,
+    pub clearing_cache: bool,
+    pub confirm_clear_cache: bool,
 
     pub tx: mpsc::UnboundedSender<BgEvent>,
     pub rx: mpsc::UnboundedReceiver<BgEvent>,
@@ -533,6 +542,14 @@ impl MubApp {
             show_restart_confirm: false,
             detected_javas: Vec::new(),
             detecting_javas: true,
+            cache_report: None,
+            cache_selected: CacheKind::ALL
+                .into_iter()
+                .filter(|k| k.default_selected())
+                .collect(),
+            scanning_cache: false,
+            clearing_cache: false,
+            confirm_clear_cache: false,
             tx,
             rx,
         }
@@ -698,6 +715,9 @@ impl MubApp {
         if self.replays.scanning {
             out.push("Replay scan".to_string());
         }
+        if self.clearing_cache {
+            out.push("Clearing cache".to_string());
+        }
         for (_, message) in self
             .tasks
             .values()
@@ -733,6 +753,7 @@ impl MubApp {
             || self.fleet_updating
             || self.replays.splicing
             || self.replays.scanning
+            || self.clearing_cache
             || self.archive.job_running
             || self.manhattan_mgr.running_count() > 0
     }

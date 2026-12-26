@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mub_core::{
-    AccountRole, AccountStore, BotCollectionStore, CatalogClient, ContentKind, CurseForgeClient,
-    FleetUpdateOptions, InstanceState, LauncherSettings, MsaAuthClient, ProfileKind, ProfileStore,
-    app_version, check_for_updates, download_and_install_update, import_curseforge_pack,
-    import_mrpack,
+    AccountRole, AccountStore, BotCollectionStore, CacheClearOptions, CacheKind, CatalogClient,
+    ContentKind, CurseForgeClient, FleetUpdateOptions, InstanceState, LauncherSettings,
+    MsaAuthClient, ProfileKind, ProfileStore, app_version, check_for_updates, clear_cache,
+    download_and_install_update, format_bytes, import_curseforge_pack, import_mrpack,
+    inspect_cache,
 };
 use mub_replay::{ReplaySessionStatus, SpliceOptions};
 
@@ -270,6 +271,43 @@ impl MubApp {
                 BgEvent::JavasDetected(list) => {
                     self.detecting_javas = false;
                     self.detected_javas = list;
+                }
+                BgEvent::CacheScanned(report) => {
+                    self.scanning_cache = false;
+                    self.cache_report = Some(report);
+                }
+                BgEvent::CacheCleared(res) => {
+                    self.clearing_cache = false;
+                    self.confirm_clear_cache = false;
+                    self.mod_count_cache.clear();
+                    if res.cleared.contains(&CacheKind::ArchiveIndex) {
+                        self.archive.clear_snapshot_cache_in_memory();
+                    }
+                    let freed = format_bytes(res.freed_bytes);
+                    let mut parts =
+                        vec![format!("Cleared {freed} ({} file(s))", res.removed_files)];
+                    if !res.skipped.is_empty() {
+                        let skipped_list: Vec<_> = res
+                            .skipped
+                            .iter()
+                            .map(|(k, why)| format!("{} ({why})", k.label()))
+                            .collect();
+                        parts.push(format!("skipped {}", skipped_list.join(", ")));
+                    }
+                    let tone = if !res.errors.is_empty() {
+                        parts.push(format!(
+                            "{} error(s): {}",
+                            res.errors.len(),
+                            res.errors[0].1
+                        ));
+                        ToastTone::Warn
+                    } else if !res.skipped.is_empty() {
+                        ToastTone::Warn
+                    } else {
+                        ToastTone::Focus
+                    };
+                    self.push_toast(tone, parts.join(" · "));
+                    self.trigger_cache_scan(ctx);
                 }
                 BgEvent::ReplaysScanned(res) => {
                     self.replays.scanning = false;
@@ -746,6 +784,67 @@ impl MubApp {
                     ));
                 }
             }
+        });
+    }
+
+    pub fn trigger_cache_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning_cache || self.clearing_cache {
+            return;
+        }
+        self.scanning_cache = true;
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let report = tokio::task::spawn_blocking(move || inspect_cache(&paths))
+                .await
+                .unwrap_or_default();
+            let _ = tx.send(BgEvent::CacheScanned(report));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_clear_cache(&mut self, ctx: &egui::Context) {
+        if self.clearing_cache || self.scanning_cache {
+            return;
+        }
+        let kinds: Vec<CacheKind> = CacheKind::ALL
+            .into_iter()
+            .filter(|k| self.cache_selected.contains(k))
+            .collect();
+        if kinds.is_empty() {
+            return;
+        }
+        let skip_instance_natives = self.statuses.values().any(|s| s.state.is_active());
+        let skip_archive_data = self.archive.job_running || self.archive.has_active_map_work();
+        if !skip_archive_data {
+            let clear_archive_maps = kinds.contains(&CacheKind::ArchiveMaps);
+            let clear_quick_maps = kinds.contains(&CacheKind::QuickMaps);
+            if clear_archive_maps || clear_quick_maps {
+                self.archive
+                    .release_map_cache_handles(clear_archive_maps, clear_quick_maps);
+            }
+        }
+        self.clearing_cache = true;
+        self.confirm_clear_cache = false;
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                clear_cache(
+                    &paths,
+                    &CacheClearOptions {
+                        kinds,
+                        skip_instance_natives,
+                        skip_archive_data,
+                    },
+                )
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(BgEvent::CacheCleared(res));
+            ctx.request_repaint();
         });
     }
 
