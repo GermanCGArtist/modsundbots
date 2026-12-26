@@ -26,6 +26,9 @@ use super::client::{SftpClient, SftpEntry, join_remote_path};
 const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_CONCURRENCY: usize = 4;
 const MAX_FILE_RETRIES: usize = 6;
+const PROGRESS_RESET_BYTES: u64 = 1024 * 1024;
+const BASE_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const LARGE_FILE_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -230,6 +233,7 @@ fn is_retryable_message(msg: &str) -> bool {
         "ssh connection",
         "ssh transport",
         "connection aborted",
+        "forcibly closed",
         "not connected",
     ]
     .iter()
@@ -450,12 +454,195 @@ fn sftp_job_dir_name(
     format!("sftp_job_{}", &hex_str[..12])
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RetryPolicy {
+    pub(super) max_stalled_retries: usize,
+    pub(super) progress_reset_bytes: u64,
+    pub(super) base_backoff: Duration,
+    pub(super) max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_stalled_retries: MAX_FILE_RETRIES,
+            progress_reset_bytes: PROGRESS_RESET_BYTES,
+            base_backoff: BASE_RETRY_BACKOFF,
+            max_backoff: MAX_RETRY_BACKOFF,
+        }
+    }
+}
+
+struct RetryDecision {
+    delay: Duration,
+    reset_after_bytes: Option<u64>,
+}
+
+struct RetryState {
+    policy: RetryPolicy,
+    high_water_offset: u64,
+    stalled_attempts: usize,
+    total_reconnects: usize,
+}
+
+impl RetryState {
+    fn new(policy: RetryPolicy, initial_offset: u64) -> Self {
+        Self {
+            policy,
+            high_water_offset: initial_offset,
+            stalled_attempts: 0,
+            total_reconnects: 0,
+        }
+    }
+
+    fn try_schedule_retry(&mut self, current_offset: u64) -> Option<RetryDecision> {
+        let made_progress = current_offset
+            >= self
+                .high_water_offset
+                .saturating_add(self.policy.progress_reset_bytes);
+        let mut reset_after_bytes = None;
+        if made_progress {
+            let advanced = current_offset.saturating_sub(self.high_water_offset);
+            self.high_water_offset = current_offset;
+            if self.stalled_attempts > 0 {
+                self.stalled_attempts = 0;
+                reset_after_bytes = Some(advanced);
+            }
+        }
+        if self.stalled_attempts >= self.policy.max_stalled_retries {
+            return None;
+        }
+        self.stalled_attempts += 1;
+        self.total_reconnects += 1;
+        let shift = (self.stalled_attempts - 1).min(4) as u32;
+        let delay = self
+            .policy
+            .base_backoff
+            .saturating_mul(1u32 << shift)
+            .min(self.policy.max_backoff);
+        Some(RetryDecision {
+            delay,
+            reset_after_bytes,
+        })
+    }
+
+    fn can_continue_after_reconnect_error(&self) -> bool {
+        self.stalled_attempts < self.policy.max_stalled_retries
+    }
+
+    fn attempt_label(&self) -> String {
+        if self.total_reconnects > self.stalled_attempts {
+            format!(
+                "attempt {}/{}, total #{}",
+                self.stalled_attempts, self.policy.max_stalled_retries, self.total_reconnects
+            )
+        } else {
+            format!(
+                "attempt {}/{}",
+                self.stalled_attempts, self.policy.max_stalled_retries
+            )
+        }
+    }
+
+    fn failure_suffix(&self) -> String {
+        if self.total_reconnects > 0 {
+            format!(" after {} reconnect attempt(s)", self.total_reconnects)
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconnect_after_drop(
+    client: &SftpClient,
+    failed_gen: u64,
+    remote_path: &str,
+    stage: &str,
+    err_detail: &str,
+    resume_from: u64,
+    retry: &mut RetryState,
+    decision: RetryDecision,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    progress_tx: &mpsc::UnboundedSender<SftpProgressEvent>,
+) -> Result<bool> {
+    let delay_secs = decision.delay.as_secs();
+    let attempt_label = retry.attempt_label();
+    let reset_note = decision
+        .reset_after_bytes
+        .map(|advanced| {
+            format!(
+                ", +{} since last drop — retry budget reset",
+                fmt_bytes_short(advanced)
+            )
+        })
+        .unwrap_or_default();
+    let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+        "SFTP: {stage} dropped on '{remote_path}' ({err_detail}); reconnecting in {delay_secs}s ({attempt_label}, resuming from {}{reset_note})...",
+        fmt_bytes_short(resume_from)
+    )));
+    if sleep_with_cancel(decision.delay, pause, cancel).await {
+        return Ok(false);
+    }
+    match client.reconnect_if_stale(failed_gen).await {
+        Ok(_) => {
+            let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
+                client.host(),
+                client.port(),
+                fmt_bytes_short(resume_from)
+            )));
+            Ok(true)
+        }
+        Err(re) => {
+            if !is_retryable_mub_error(&re) || !retry.can_continue_after_reconnect_error() {
+                return Err(re);
+            }
+            let _ = progress_tx.send(SftpProgressEvent::Log(format!(
+                "SFTP: reconnect {attempt_label} failed ({re}); will retry..."
+            )));
+            Ok(true)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_single_file(
     client: &SftpClient,
     remote_path: &str,
     local_path: &Path,
     expected_size: u64,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    bytes_done: &AtomicU64,
+    resumed_bytes: &AtomicU64,
+    current_file: &AsyncMutex<String>,
+    progress_tx: &mpsc::UnboundedSender<SftpProgressEvent>,
+) -> Result<bool> {
+    download_single_file_with_policy(
+        client,
+        remote_path,
+        local_path,
+        expected_size,
+        RetryPolicy::default(),
+        pause,
+        cancel,
+        bytes_done,
+        resumed_bytes,
+        current_file,
+        progress_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn download_single_file_with_policy(
+    client: &SftpClient,
+    remote_path: &str,
+    local_path: &Path,
+    expected_size: u64,
+    retry_policy: RetryPolicy,
     pause: &AtomicBool,
     cancel: &AtomicBool,
     bytes_done: &AtomicU64,
@@ -519,7 +706,7 @@ async fn download_single_file(
         }
     }
 
-    let mut attempt: usize = 0;
+    let mut retry = RetryState::new(retry_policy, file_bytes_counted);
 
     loop {
         if check_pause_cancel(pause, cancel).await {
@@ -543,35 +730,34 @@ async fn download_single_file(
         let (mut remote_file, session_gen) = match open_res {
             Ok(pair) => pair,
             Err(e) => {
-                if !is_retryable_mub_error(&e) || attempt >= MAX_FILE_RETRIES {
+                if !is_retryable_mub_error(&e) {
                     return Err(e);
                 }
-                attempt += 1;
-                let delay_secs = (2u64 << (attempt - 1).min(4)).min(30);
-                let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                    "SFTP: open dropped on '{remote_path}' ({e}); reconnecting in {delay_secs}s (attempt {attempt}/{MAX_FILE_RETRIES}, resuming from {})...",
-                    fmt_bytes_short(disk_offset)
-                )));
-                if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
-                    return Ok(false);
-                }
-                match client.reconnect_if_stale(failed_gen).await {
-                    Ok(_) => {
-                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                            "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
-                            client.host(),
-                            client.port(),
-                            fmt_bytes_short(disk_offset)
-                        )));
-                    }
-                    Err(re) => {
-                        if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
-                            return Err(re);
+                let Some(decision) = retry.try_schedule_retry(disk_offset) else {
+                    let suffix = retry.failure_suffix();
+                    return Err(match e {
+                        MubError::Sftp(msg) if !suffix.is_empty() => {
+                            MubError::Sftp(format!("{msg}{suffix}"))
                         }
-                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                            "SFTP: reconnect attempt {attempt}/{MAX_FILE_RETRIES} failed ({re}); will retry..."
-                        )));
-                    }
+                        other => other,
+                    });
+                };
+                if !reconnect_after_drop(
+                    client,
+                    failed_gen,
+                    remote_path,
+                    "open",
+                    &e.to_string(),
+                    disk_offset,
+                    &mut retry,
+                    decision,
+                    pause,
+                    cancel,
+                    progress_tx,
+                )
+                .await?
+                {
+                    return Ok(false);
                 }
                 continue;
             }
@@ -605,37 +791,33 @@ async fn download_single_file(
                     Some(r) => format!("{e} ({r})"),
                     None => e.to_string(),
                 };
-                if !is_retryable_io_error(&e) || attempt >= MAX_FILE_RETRIES {
+                if !is_retryable_io_error(&e) {
                     return Err(MubError::Sftp(format!(
                         "Seek failed for '{remote_path}' at {disk_offset}: {err_detail}"
                     )));
                 }
-                attempt += 1;
-                let delay_secs = (2u64 << (attempt - 1).min(4)).min(30);
-                let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                    "SFTP: seek dropped on '{remote_path}' ({err_detail}); reconnecting in {delay_secs}s (attempt {attempt}/{MAX_FILE_RETRIES}, resuming from {})...",
-                    fmt_bytes_short(disk_offset)
-                )));
-                if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
+                let Some(decision) = retry.try_schedule_retry(disk_offset) else {
+                    return Err(MubError::Sftp(format!(
+                        "Seek failed for '{remote_path}' at {disk_offset}{}: {err_detail}",
+                        retry.failure_suffix()
+                    )));
+                };
+                if !reconnect_after_drop(
+                    client,
+                    failed_gen,
+                    remote_path,
+                    "seek",
+                    &err_detail,
+                    disk_offset,
+                    &mut retry,
+                    decision,
+                    pause,
+                    cancel,
+                    progress_tx,
+                )
+                .await?
+                {
                     return Ok(false);
-                }
-                match client.reconnect_if_stale(failed_gen).await {
-                    Ok(_) => {
-                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                            "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
-                            client.host(),
-                            client.port(),
-                            fmt_bytes_short(disk_offset)
-                        )));
-                    }
-                    Err(re) => {
-                        if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
-                            return Err(re);
-                        }
-                        let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                            "SFTP: reconnect attempt {attempt}/{MAX_FILE_RETRIES} failed ({re}); will retry..."
-                        )));
-                    }
                 }
                 continue;
             }
@@ -656,7 +838,7 @@ async fn download_single_file(
         };
         let mut writer = BufWriter::with_capacity(DOWNLOAD_CHUNK_BYTES, local_file);
         let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
-        let mut retry_err_detail: Option<String> = None;
+        let mut retry_err: Option<(String, u64, RetryDecision)> = None;
 
         loop {
             if check_pause_cancel(pause, cancel).await {
@@ -674,19 +856,25 @@ async fn download_single_file(
                         Some(r) => format!("{e} ({r})"),
                         None => e.to_string(),
                     };
-                    if !is_retryable_io_error(&e) || attempt >= MAX_FILE_RETRIES {
-                        let _ = writer.flush().await;
+                    let resume_from = tokio::fs::metadata(&part_path)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(file_bytes_counted);
+                    if !is_retryable_io_error(&e) {
                         drop(writer);
-                        let suffix = if attempt > 0 {
-                            format!(" after {attempt} reconnect attempt(s)")
-                        } else {
-                            String::new()
-                        };
                         return Err(MubError::Sftp(format!(
-                            "Read failed for '{remote_path}'{suffix}: {err_detail}"
+                            "Read failed for '{remote_path}'{}: {err_detail}",
+                            retry.failure_suffix()
                         )));
                     }
-                    retry_err_detail = Some(err_detail);
+                    let Some(decision) = retry.try_schedule_retry(resume_from) else {
+                        drop(writer);
+                        return Err(MubError::Sftp(format!(
+                            "Read failed for '{remote_path}'{}: {err_detail}",
+                            retry.failure_suffix()
+                        )));
+                    };
+                    retry_err = Some((err_detail, resume_from, decision));
                     break;
                 }
             };
@@ -699,39 +887,25 @@ async fn download_single_file(
             file_bytes_counted = file_bytes_counted.saturating_add(n as u64);
         }
 
-        if let Some(err_detail) = retry_err_detail {
+        if let Some((err_detail, resume_from, decision)) = retry_err {
             drop(writer);
             drop(remote_file);
-            attempt += 1;
-            let delay_secs = (2u64 << (attempt - 1).min(4)).min(30);
-            let resume_from = tokio::fs::metadata(&part_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                "SFTP: connection dropped on '{remote_path}' ({err_detail}); reconnecting in {delay_secs}s (attempt {attempt}/{MAX_FILE_RETRIES}, resuming from {})...",
-                fmt_bytes_short(resume_from)
-            )));
-            if sleep_with_cancel(Duration::from_secs(delay_secs), pause, cancel).await {
+            if !reconnect_after_drop(
+                client,
+                failed_gen,
+                remote_path,
+                "connection",
+                &err_detail,
+                resume_from,
+                &mut retry,
+                decision,
+                pause,
+                cancel,
+                progress_tx,
+            )
+            .await?
+            {
                 return Ok(false);
-            }
-            match client.reconnect_if_stale(failed_gen).await {
-                Ok(_) => {
-                    let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                        "SFTP: reconnected to {}:{} — resuming '{remote_path}' from {}",
-                        client.host(),
-                        client.port(),
-                        fmt_bytes_short(resume_from)
-                    )));
-                }
-                Err(re) => {
-                    if !is_retryable_mub_error(&re) || attempt >= MAX_FILE_RETRIES {
-                        return Err(re);
-                    }
-                    let _ = progress_tx.send(SftpProgressEvent::Log(format!(
-                        "SFTP: reconnect attempt {attempt}/{MAX_FILE_RETRIES} failed ({re}); will retry..."
-                    )));
-                }
             }
             continue;
         }
@@ -1604,5 +1778,111 @@ mod timeline_tests {
         );
         assert!(zip_timestamp("world-2026-02-31.zip").is_none());
         assert!(zip_timestamp("world-2026-12-13.txt").is_none());
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn test_policy() -> RetryPolicy {
+        RetryPolicy {
+            max_stalled_retries: 6,
+            progress_reset_bytes: 1024 * 1024,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn stalled_drops_stop_after_max_retries_with_exponential_backoff() {
+        let mut state = RetryState::new(test_policy(), 0);
+        let expected_secs = [2, 4, 8, 16, 30, 30];
+        for (i, secs) in expected_secs.into_iter().enumerate() {
+            let decision = state
+                .try_schedule_retry(0)
+                .unwrap_or_else(|| panic!("expected retry #{}", i + 1));
+            assert_eq!(decision.delay, Duration::from_secs(secs));
+            assert_eq!(decision.reset_after_bytes, None);
+            assert_eq!(state.total_reconnects, i + 1);
+            assert_eq!(state.stalled_attempts, i + 1);
+        }
+        assert!(state.try_schedule_retry(0).is_none());
+        assert_eq!(state.failure_suffix(), " after 6 reconnect attempt(s)");
+    }
+
+    #[test]
+    fn forward_progress_resets_stalled_budget_and_backoff() {
+        let mib = 1024 * 1024;
+        let mut state = RetryState::new(test_policy(), 0);
+
+        // First drop after 2 MiB advances high-water mark and waits base backoff.
+        let d1 = state.try_schedule_retry(2 * mib).unwrap();
+        assert_eq!(d1.delay, Duration::from_secs(2));
+        assert_eq!(d1.reset_after_bytes, None);
+
+        // Subsequent drops making >= 1 MiB progress keep resetting stalled_attempts and backoff.
+        for i in 2..=10 {
+            let d = state.try_schedule_retry(i as u64 * 2 * mib).unwrap();
+            assert_eq!(d.delay, Duration::from_secs(2));
+            assert_eq!(d.reset_after_bytes, Some(2 * mib));
+            assert_eq!(state.stalled_attempts, 1);
+            assert_eq!(state.total_reconnects, i);
+            assert_eq!(state.attempt_label(), format!("attempt 1/6, total #{i}"));
+        }
+
+        // Now stall at the last offset: 5 more retries remain (total 6 stalled attempts).
+        for stalled in 2..=6 {
+            let d = state.try_schedule_retry(20 * mib).unwrap();
+            assert_eq!(state.stalled_attempts, stalled);
+            assert_eq!(d.reset_after_bytes, None);
+        }
+        assert!(state.try_schedule_retry(20 * mib).is_none());
+        assert_eq!(state.failure_suffix(), " after 15 reconnect attempt(s)");
+    }
+
+    #[test]
+    fn cumulative_sub_threshold_progress_and_final_attempt_recovery_reset_budget() {
+        let kib = 1024;
+        let mib = 1024 * kib;
+        let mut state = RetryState::new(test_policy(), 10 * mib);
+
+        // Six drops advancing 0 bytes from resumed offset exhaust stalled_attempts.
+        for _ in 0..6 {
+            assert!(state.try_schedule_retry(10 * mib).is_some());
+        }
+        // Final attempt downloads 1 MiB before dropping: retry budget must reset.
+        let recovered = state.try_schedule_retry(11 * mib).unwrap();
+        assert_eq!(recovered.delay, Duration::from_secs(2));
+        assert_eq!(recovered.reset_after_bytes, Some(mib));
+        assert_eq!(state.stalled_attempts, 1);
+        assert_eq!(state.total_reconnects, 7);
+
+        // Cumulative 512 KiB drops reset once total advance reaches 1 MiB.
+        let d_half = state.try_schedule_retry(11 * mib + 512 * kib).unwrap();
+        assert_eq!(d_half.reset_after_bytes, None);
+        assert_eq!(state.stalled_attempts, 2);
+        let d_full = state.try_schedule_retry(12 * mib).unwrap();
+        assert_eq!(d_full.reset_after_bytes, Some(mib));
+        assert_eq!(state.stalled_attempts, 1);
+        assert_eq!(state.total_reconnects, 9);
+    }
+
+    #[test]
+    fn shrinking_offset_never_lowers_high_water_mark() {
+        let mib = 1024 * 1024;
+        let mut state = RetryState::new(test_policy(), 5 * mib);
+        // Simulate remote file resizing back to 0 repeatedly.
+        for _ in 0..6 {
+            assert!(state.try_schedule_retry(2 * mib).is_some());
+        }
+        assert!(state.try_schedule_retry(2 * mib).is_none());
+    }
+
+    #[test]
+    fn retryable_message_matches_windows_forcibly_closed() {
+        assert!(is_retryable_message(
+            "An existing connection was forcibly closed by the remote host. (os error 10054)"
+        ));
     }
 }

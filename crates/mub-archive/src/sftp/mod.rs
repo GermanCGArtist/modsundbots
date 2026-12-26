@@ -217,6 +217,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct FaultInject {
         fail_first_conn_after_bytes: Option<u64>,
+        fail_every_conn_after_bytes: Option<u64>,
+        max_drop_conns: usize,
         conn_counter: Arc<AtomicUsize>,
         second_conn_first_offset: Arc<AtomicU64>,
     }
@@ -413,8 +415,7 @@ mod tests {
             {
                 let _ = slot.compare_exchange(u64::MAX, offset, Ordering::SeqCst, Ordering::SeqCst);
             }
-            if self.conn_id == 1
-                && let Some(limit) = self.fail_after_bytes
+            if let Some(limit) = self.fail_after_bytes
                 && self.bytes_served >= limit
             {
                 if let Some(tx) = self.drop_tx.take() {
@@ -428,7 +429,7 @@ mod tests {
                 .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|_| russh_sftp::protocol::StatusCode::Failure)?;
-            let max_chunk = if self.conn_id == 1 && self.fail_after_bytes.is_some() {
+            let max_chunk = if self.fail_after_bytes.is_some() {
                 32 * 1024
             } else {
                 256 * 1024
@@ -526,10 +527,21 @@ mod tests {
                 let _ = session.channel_success(channel_id);
                 let sess_handle = session.handle();
                 let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+                let fail_after_bytes = if let Some(limit) = self.fault.fail_every_conn_after_bytes {
+                    if self.fault.max_drop_conns == 0 || self.conn_id <= self.fault.max_drop_conns {
+                        Some(limit)
+                    } else {
+                        None
+                    }
+                } else if self.conn_id == 1 {
+                    self.fault.fail_first_conn_after_bytes
+                } else {
+                    None
+                };
                 let fs_handler = TestSftpFs::new(
                     self.root.clone(),
                     self.conn_id,
-                    self.fault.fail_first_conn_after_bytes,
+                    fail_after_bytes,
                     Some(drop_tx),
                     Some(Arc::clone(&self.fault.second_conn_first_offset)),
                 );
@@ -839,6 +851,7 @@ mod tests {
             fail_first_conn_after_bytes: Some(128 * 1024),
             conn_counter: Arc::clone(&conn_counter),
             second_conn_first_offset: Arc::clone(&second_conn_first_offset),
+            ..Default::default()
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1026,6 +1039,207 @@ mod tests {
         assert_eq!(snap_ids.len(), 2, "expected 2 snapshots, got {snap_ids:?}");
         assert!(snap_ids.contains("Day_1"), "missing Day_1 in {snap_ids:?}");
         assert!(snap_ids.contains("Day_2"), "missing Day_2 in {snap_ids:?}");
+
+        let _ = client.disconnect().await;
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_download_survives_more_than_six_drops_when_making_progress() {
+        use russh::server::Server as _;
+
+        let dir = std::env::temp_dir().join(format!("mub_sftp_many_drops_{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote_server");
+        let dest = dir.join("downloads");
+        fs::create_dir_all(&remote_root).unwrap();
+
+        let payload: Vec<u8> = (0..(1280 * 1024))
+            .map(|i| ((i * 29 + 13) % 251) as u8)
+            .collect();
+        fs::write(remote_root.join("archive.zip"), &payload).unwrap();
+
+        let host_key = russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let mut srv_cfg = russh::server::Config {
+            auth_rejection_time: std::time::Duration::from_millis(20),
+            ..Default::default()
+        };
+        srv_cfg.keys.push(host_key);
+
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let fault = FaultInject {
+            fail_every_conn_after_bytes: Some(128 * 1024),
+            max_drop_conns: 8,
+            conn_counter: Arc::clone(&conn_counter),
+            second_conn_first_offset: Arc::new(AtomicU64::new(u64::MAX)),
+            ..Default::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut srv = TestSshServer {
+            root: remote_root.clone(),
+            fault,
+        };
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.run_on_socket(Arc::new(srv_cfg), &listener).await;
+        });
+
+        let client = Arc::new(
+            SftpClient::connect(
+                "127.0.0.1",
+                port,
+                "mcadmin",
+                SftpCredentials::Password("secret".into()),
+                HostKeyPolicy::AcceptAny,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let policy = download::RetryPolicy {
+            max_stalled_retries: 6,
+            progress_reset_bytes: 64 * 1024,
+            base_backoff: std::time::Duration::from_millis(10),
+            max_backoff: std::time::Duration::from_millis(50),
+        };
+        let pause = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let bytes_done = AtomicU64::new(0);
+        let resumed_bytes = AtomicU64::new(0);
+        let current_file = tokio::sync::Mutex::new(String::new());
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+
+        let ok = download::download_single_file_with_policy(
+            &client,
+            "/archive.zip",
+            &dest.join("archive.zip"),
+            payload.len() as u64,
+            policy,
+            &pause,
+            &cancel,
+            &bytes_done,
+            &resumed_bytes,
+            &current_file,
+            &ptx,
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert_eq!(fs::read(dest.join("archive.zip")).unwrap(), payload);
+        assert!(!dest.join("archive.zip.mub_part").exists());
+        assert!(
+            conn_counter.load(Ordering::SeqCst) >= 9,
+            "expected at least 9 connections (initial + 8 reconnects), got {}",
+            conn_counter.load(Ordering::SeqCst)
+        );
+
+        let mut logs = Vec::new();
+        while let Ok(ev) = prx.try_recv() {
+            if let SftpProgressEvent::Log(msg) = ev {
+                logs.push(msg);
+            }
+        }
+        assert!(
+            logs.iter().any(|l| l.contains("retry budget reset")),
+            "expected retry budget reset log line, got {logs:?}"
+        );
+
+        let _ = client.disconnect().await;
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_download_fails_after_six_stalled_reconnects() {
+        use russh::server::Server as _;
+
+        let dir = std::env::temp_dir().join(format!("mub_sftp_stalled_{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote_server");
+        let dest = dir.join("downloads");
+        fs::create_dir_all(&remote_root).unwrap();
+        fs::write(remote_root.join("stuck.zip"), vec![0x42u8; 256 * 1024]).unwrap();
+
+        let host_key = russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let mut srv_cfg = russh::server::Config {
+            auth_rejection_time: std::time::Duration::from_millis(20),
+            ..Default::default()
+        };
+        srv_cfg.keys.push(host_key);
+
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let fault = FaultInject {
+            fail_every_conn_after_bytes: Some(0),
+            max_drop_conns: 0,
+            conn_counter: Arc::clone(&conn_counter),
+            second_conn_first_offset: Arc::new(AtomicU64::new(u64::MAX)),
+            ..Default::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut srv = TestSshServer {
+            root: remote_root.clone(),
+            fault,
+        };
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.run_on_socket(Arc::new(srv_cfg), &listener).await;
+        });
+
+        let client = Arc::new(
+            SftpClient::connect(
+                "127.0.0.1",
+                port,
+                "mcadmin",
+                SftpCredentials::Password("secret".into()),
+                HostKeyPolicy::AcceptAny,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let policy = download::RetryPolicy {
+            max_stalled_retries: 6,
+            progress_reset_bytes: 64 * 1024,
+            base_backoff: std::time::Duration::from_millis(10),
+            max_backoff: std::time::Duration::from_millis(50),
+        };
+        let pause = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let bytes_done = AtomicU64::new(0);
+        let resumed_bytes = AtomicU64::new(0);
+        let current_file = tokio::sync::Mutex::new(String::new());
+        let (ptx, _prx) = mpsc::unbounded_channel();
+
+        let err = download::download_single_file_with_policy(
+            &client,
+            "/stuck.zip",
+            &dest.join("stuck.zip"),
+            256 * 1024,
+            policy,
+            &pause,
+            &cancel,
+            &bytes_done,
+            &resumed_bytes,
+            &current_file,
+            &ptx,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Read failed for '/stuck.zip' after 6 reconnect attempt(s)"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(conn_counter.load(Ordering::SeqCst), 7);
 
         let _ = client.disconnect().await;
         srv_handle.abort();
