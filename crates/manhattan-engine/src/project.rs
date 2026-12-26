@@ -106,6 +106,9 @@ pub struct Survival {
     /// Walk over dropped items after breaking/mining blocks.
     #[serde(default = "yes")]
     pub pickup_drops: bool,
+    /// The same switch as the client writes it (`pickupEnabled`): off in either means off.
+    #[serde(default = "yes")]
+    pub pickup_enabled: bool,
     /// Escape 1x1 pits, lava, and drowning shafts automatically.
     #[serde(default = "yes")]
     pub escape_enabled: bool,
@@ -142,6 +145,7 @@ impl Default for Survival {
             return_tools: true,
             auto_armor: true,
             pickup_drops: true,
+            pickup_enabled: true,
             escape_enabled: true,
             use_harlem_roads: true,
             min_tool_durability: default_min_durability(),

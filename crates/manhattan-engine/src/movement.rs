@@ -210,7 +210,7 @@ where
                     if info.is_lava() || world.is_lava(nx, ny - 1, nz) {
                         break;
                     }
-                    if info.is_water() {
+                    if info.is_wet() {
                         // a drop of 3 or more into water is a way into a pond whose walls are as high: nothing
                         // in the path climbs back out, and where the Engine may not place or break blocks
                         // (outside the job's boxes) the bots stay there. Go round.
@@ -534,7 +534,9 @@ impl Stepper {
                     && !world.is_solid(wx, wy - 1, wz)
                     && !world.is_water(wx, wy, wz)
                     && !world.is_water(wx, wy - 1, wz);
-                if nothing_there || !is_open_for_body(world, wx, wy, wz) {
+                // (its own cell, full of lava: to the middle of it, for the jump out)
+                let own_lava = (wx, wy, wz) == (bx, by, bz) && world.is_lava(wx, wy, wz);
+                if nothing_there || !own_lava && !is_open_for_body(world, wx, wy, wz) {
                     self.clear_path();
                 }
             }
@@ -994,6 +996,27 @@ mod tests {
         );
         let p = path.expect("a path");
         assert!(!p.is_empty(), "no step out of the gap between the beds");
+    }
+
+    #[test]
+    fn centres_in_a_cell_full_of_lava() {
+        let mut world = flat_test_world();
+        let lava = crate::registry::find_block_by_name("lava")
+            .unwrap()
+            .start_id;
+        world.set_block(0, -60, 0, lava);
+        let mut pose = Pose {
+            xyz: [0.55, -60.0, 0.76],
+            angles: [0.0, 0.0],
+        };
+        let mut stepper = Stepper::default();
+        for _ in 0..20 {
+            if !stepper.has_path() {
+                stepper.set_path(vec![(0, -60, 0)]);
+            }
+            stepper.tick(&mut pose, &world);
+        }
+        assert!((pose.xyz[2] - 0.5).abs() < 0.23, "{:?}", pose.xyz);
     }
 
     #[test]

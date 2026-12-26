@@ -14,6 +14,8 @@ const FLAG_LAVA: u8 = 8;
 const FLAG_FALLING: u8 = 16;
 const FLAG_UNBREAKABLE: u8 = 32;
 const FLAG_REQUIRES_TOOL: u8 = 64;
+/// Always full of water: a body swims and drowns in it. (Not in the table: set by name.)
+const FLAG_WATER_PLANT: u8 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -65,6 +67,13 @@ impl BlockInfo {
     #[inline]
     pub fn is_water(&self) -> bool {
         (self.flags & FLAG_WATER) != 0
+    }
+
+    /// Water to a body in it: water itself, and the blocks that only stand in it. (Seagrass counted as air: two bots
+    /// stood in it under water and drowned without swimming a stroke.)
+    #[inline]
+    pub fn is_wet(&self) -> bool {
+        (self.flags & (FLAG_WATER | FLAG_WATER_PLANT)) != 0
     }
 
     #[inline]
@@ -163,7 +172,14 @@ fn blocks() -> &'static [BlockInfo] {
                 end_id,
                 name,
                 hardness: (hardness_x100 as f32) / 100.0,
-                flags,
+                flags: if matches!(
+                    name,
+                    "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant" | "bubble_column"
+                ) {
+                    flags | FLAG_WATER_PLANT
+                } else {
+                    flags
+                },
                 tool,
                 source_state_id,
             });

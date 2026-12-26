@@ -554,6 +554,8 @@ struct ActiveLease {
     plug_given_up: HashSet<(i32, i32, i32)>,
     /// The fluid cell being plugged and the tick the bot started on it.
     plug_chase: Option<((i32, i32, i32), u64)>,
+    /// Sources plugged further than a block outside the boxes.
+    plugged_out: HashSet<(i32, i32, i32)>,
     /// The tick the lease was granted.
     started_tick: u64,
     /// The tick of the last 'held 60 s' skip.
@@ -570,6 +572,47 @@ struct ActiveLease {
     mine_blocks: Vec<String>,
     /// The state of a job that is not digging (see `jobs`).
     job: jobs::JobState,
+    /// Fetching the drops once the section is dug.
+    collect: Collect,
+}
+
+/// Fetching a section's drops: at most two minutes between two unloads, ten seconds without a pickup, four unloads.
+const COLLECT_TICKS: u64 = 2400;
+const COLLECT_IDLE_TICKS: u64 = 200;
+const COLLECT_TRIPS: u8 = 4;
+
+/// Where a bot stands in fetching its section's drops.
+#[derive(Default)]
+struct Collect {
+    /// the tick it began, or began again after an unload
+    since: u64,
+    /// item entities in sight, and when that count last changed
+    items: usize,
+    progress: u64,
+    item: Option<i32>,
+    given_up: HashSet<i32>,
+    trips: u8,
+    /// where it left for the chests, and until when it walks back there
+    back: Option<((i32, i32, i32), u64)>,
+    /// a section taken over from another bot was visited for the drops that one left
+    visited: bool,
+    /// times it climbed out of a hole for them
+    climbs: u8,
+    /// where it last gave drops up, and how often in a row from there
+    stuck: ((i32, i32, i32), u8),
+    done: bool,
+}
+
+/// A drop of the section: in the box, up to two blocks beside it, or fallen a little below it.
+fn drop_belongs(b: &Box3, at: [f64; 3]) -> bool {
+    let (x, y, z) = (
+        at[0].floor() as i32,
+        at[1].floor() as i32,
+        at[2].floor() as i32,
+    );
+    (b.x - 2..=b.east + 2).contains(&x)
+        && (b.z - 2..=b.south + 2).contains(&z)
+        && (b.y - 4..=b.top + 2).contains(&y)
 }
 
 struct PendingReport {
@@ -820,10 +863,23 @@ struct WorkerState {
     reach_walk_until: u64,
     /// The reach walk's goal is a pillar spot: (column x, z, the target), climbed at once on arrival.
     reach_pillar: Option<(i32, i32, (i32, i32, i32))>,
+    /// on its way out from under a roof it may not break: the pillar's column, the cell to step off to, and until when
+    climb_out: Option<((i32, i32), (i32, i32, i32), u64)>,
     /// Stepping aside out of a crowd of this Engine's bots until this tick.
     uncrowd_until: u64,
     /// The block the reach search's spot reaches: the lease's next target while it stands.
     reach_goal: Option<(i32, i32, i32)>,
+    /// The last reach walk: where to, the section's progress then, and how often in a row.
+    reach_again: ((i32, i32, i32), u64, u8),
+    /// The target it keeps until this tick, whatever else comes nearer on the way.
+    hold_target: Option<((i32, i32, i32), u64)>,
+    /// Its own block it is on the way to take down.
+    own_target: Option<(i32, i32, i32)>,
+    /// Until this tick a plug cell with no way to it is not waited for: the last one had none either.
+    plug_far_until: u64,
+    /// The next try to get out of a pool beside the job, and whether it is on its way out.
+    ashore_until: u64,
+    ashore_walk: bool,
     /// The climb's highest feet y and the tick it got there.
     reach_pillar_rise: (i32, u64),
     /// The reach search found nothing while the bot stood on a block it placed (a pillar top).
@@ -881,6 +937,8 @@ struct WorkerState {
     fight: Option<(i32, u64, f64, u64)>,
     /// a drawn bow: aimed at this mob since this tick
     bow_draw: Option<(i32, u64)>,
+    /// No shooting until this tick: another bot stood in the line of fire.
+    bow_off_until: u64,
     /// arrows let go at the fought mob since it was last hurt (a bot shot one pillager 128 times into the
     /// ground at the same aim and was shot dead meanwhile)
     shots_since_hit: u32,
@@ -930,6 +988,10 @@ struct WorkerState {
     /// blocks this bot placed (pillars, steps): taken down before a lease is reported, so a pillar built from
     /// a finished section below does not stay in the cut (the trench ended DONE with dirt columns standing)
     own_placed: HashSet<(i32, i32, i32)>,
+    /// climbing or digging its way out until this tick (`climb_wait`)
+    climb_until: u64,
+    /// the beds tried tonight and the one it is on its way to
+    sleep_beds: (Vec<[i32; 3]>, Option<[i32; 3]>),
     /// What the job under way needs from the base's chests, beside the tools and keep blocks.
     job_need: Vec<(String, u32)>,
     /// Lease clear: pillar blocks the bot stands on, the column it may ride down when stuck on top.
@@ -1059,8 +1121,15 @@ impl WorkerState {
             target_since: None,
             reach_on_own_pillar: false,
             reach_pillar: None,
+            climb_out: None,
             uncrowd_until: 0,
             reach_goal: None,
+            reach_again: ((i32::MIN, 0, 0), 0, 0),
+            hold_target: None,
+            own_target: None,
+            plug_far_until: 0,
+            ashore_until: 0,
+            ashore_walk: false,
             reach_pillar_rise: (i32::MIN, 0),
             moved_at: ([0.0; 3], 0),
             reach_search_after: 0,
@@ -1095,6 +1164,7 @@ impl WorkerState {
             mob_skip: HashMap::new(),
             fight: None,
             bow_draw: None,
+            bow_off_until: 0,
             shots_since_hit: 0,
             flee_until: 0,
             water_step_tries: ((0, i32::MIN, 0), 0),
@@ -1120,6 +1190,8 @@ impl WorkerState {
             surfacing: false,
             bridge_step: None,
             own_placed: HashSet::new(),
+            climb_until: 0,
+            sleep_beds: (Vec::new(), None),
             job_need: Vec::new(),
             pillar_cells: HashSet::new(),
             teleports: 0,
@@ -1433,6 +1505,7 @@ impl WorkerState {
                     let proj: Project = serde_json::from_str(&pjson)
                         .context("failed to parse projectJson from work_lease")?;
                     if !project_hash.is_empty() {
+                        note_areas(&project_hash, &proj);
                         self.project_cache.insert(project_hash.clone(), proj);
                     }
                 }
@@ -1508,6 +1581,7 @@ impl WorkerState {
                     chunk_key: chunk_key.clone(),
                 });
                 self.world.work_boxes = Some(work.boxes.clone());
+                self.world.foreign = other_areas(&work.boxes);
                 // (the wait for work is no time stuck: a bot dug down on the spot the moment it got its next section)
                 self.moved_at = (self.pose.xyz, self.tick_num);
                 self.chase = None;
@@ -1523,6 +1597,7 @@ impl WorkerState {
                     skipped: HashSet::new(),
                     plug_given_up: HashSet::new(),
                     plug_chase: None,
+                    plugged_out: HashSet::new(),
                     started_tick: self.tick_num,
                     held_skip_tick: 0,
                     progress_tick: 0,
@@ -1536,6 +1611,7 @@ impl WorkerState {
                         &work.schem_mode,
                         work.area_boxes,
                     ),
+                    collect: Collect::default(),
                 });
                 self.world.kept_names = work
                     .preserve
@@ -1819,6 +1895,11 @@ impl WorkerState {
                 });
             }
             CB_RESPAWN => {
+                // said again after every death: until then, or for 3 s, the server ignores where the player goes. A bot
+                // that walked off at once was put back, or kicked for floating where the server still had it
+                if self.loaded {
+                    tx_wire.send(SB_PLAYER_LOADED, &[]).await?;
+                }
                 self.pending_places.clear();
                 self.sent_pos = None;
                 self.stepper.reset();
@@ -1915,6 +1996,19 @@ impl WorkerState {
                     );
                     // the respawn point is clicked again: in a 4-bot run 27 of 32 deaths ended at the world
                     // spawn, 120 blocks from the base, so the first click had not held for most of them
+                    // back to the section's drops after it, or they stay where they lie
+                    let at = self.pose.block_pos();
+                    let there = |b: &Box3| {
+                        (b.x - 8..=b.east + 8).contains(&at.0)
+                            && (b.z - 8..=b.south + 8).contains(&at.2)
+                    };
+                    if let Some(l) = self
+                        .active_lease
+                        .as_mut()
+                        .filter(|l| l.kind == "CLEAR_AREA" && l.boxes.iter().any(there))
+                    {
+                        l.collect.back = Some((at, 0));
+                    }
                     self.spawn_bed = None;
                     self.hurt_by = None;
                     self.fight = None;
@@ -2061,6 +2155,7 @@ impl WorkerState {
             return Ok(());
         }
         self.tick_num += 1;
+        self.world.dig_only = None;
         if let Some(accept) = self.late_accept.take() {
             self.accept_tick = Some(self.tick_num);
             tx_wire.send(SB_ACCEPT_TELEPORTATION, &accept).await?;
@@ -2154,6 +2249,7 @@ impl WorkerState {
                 }
             }
         } else if self.mode == EngineMode::Worker {
+            let mut to_bed = false;
             if self.active_lease.is_none()
                 && self.pending_report.is_none()
                 && self.pending_claim.is_none()
@@ -2173,17 +2269,24 @@ impl WorkerState {
                 }
                 // the respawn point first: a bot that dies respawns at the world's spawn, hundreds of blocks
                 // from the job (a 2-bot trench run walked back through the same mobs after every death)
-                if self.positioned && self.trip.is_none() && self.step_spawn_bed(tx_wire).await? {
+                // Air, food and mobs before the bed. (Not a return: that left out the moving at the end of the tick, and a
+                // bot that died while it waited for a section stood where it came back for 80 s, under water or shot at.)
+                let bed_next = self.positioned
+                    && self.trip.is_none()
+                    && self.spawn_bed.is_none_or(|b| !b.done);
+                if bed_next && self.survive(tx_wire).await? {
+                    to_bed = true;
+                } else if bed_next && self.step_spawn_bed(tx_wire).await? {
                     self.act = Some("bed");
-                    return Ok(());
+                    to_bed = true;
                 }
                 // a base trip comes before the next section (batchBaseTrips: everything in one go)
-                if self.positioned && self.trip.is_none() && self.tick_num % 20 == 0 {
+                if !to_bed && self.positioned && self.trip.is_none() && self.tick_num % 20 == 0 {
                     if let Some(reason) = self.trip_reason(false) {
                         self.start_trip(reason);
                     }
                 }
-                if now >= self.next_claim && self.trip.is_none() {
+                if !to_bed && now >= self.next_claim && self.trip.is_none() {
                     self.claim_serial += 1;
                     let cid = format!("{}-{}", self.name, self.claim_serial);
                     let msg = claim_work_msg(&cid, self.last_project_hash.as_deref());
@@ -2200,7 +2303,7 @@ impl WorkerState {
 
             if self.active_lease.is_some() {
                 self.step_active_lease(tx_wire).await?;
-            } else if self.active_suite.is_none() && self.positioned {
+            } else if self.active_suite.is_none() && self.positioned && !to_bed {
                 // waiting for work: the last sections of the 64-bot trench left most bots idle at night and
                 // zombies killed 24 of them, standing
                 if !self.survive(tx_wire).await? {
@@ -2768,11 +2871,208 @@ impl WorkerState {
         }
     }
 
+    /// Fills one fluid cell beside or over this block, so that it can be dug. At most five of them, then it is dry.
+    async fn dry_off(
+        &mut self,
+        tx_wire: &mut WireWriter,
+        b: (i32, i32, i32),
+    ) -> Result<Option<(i32, i32, i32)>> {
+        let me = self.pose.block_pos();
+        for (dx, dy, dz) in [(0, 1, 0), (1, 0, 0), (0, 0, 1), (-1, 0, 0), (0, 0, -1)] {
+            let c = (b.0 + dx, b.1 + dy, b.2 + dz);
+            if !self.world.is_fluid(c.0, c.1, c.2)
+                || (c.0, c.2) == (me.0, me.2) && (0..=1).contains(&(c.1 - me.1))
+            {
+                continue;
+            }
+            if matches!(
+                self.try_place_block(tx_wire, c, None).await?,
+                PlaceOutcome::Placed
+            ) {
+                // (not in own_placed: taking it down would let the water back)
+                self.own_placed.remove(&c);
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Afloat outside the section with nothing to plug: to the nearest dry cell by the job. True while on the way there;
+    /// a new try every 5 s at most.
+    fn go_ashore(&mut self, feet: (i32, i32, i32)) -> bool {
+        if self.tick_num < self.ashore_until && self.ashore_walk {
+            self.ashore_walk = self.stepper.has_path();
+            return self.ashore_walk;
+        }
+        let Some(lease) = self.active_lease.as_ref() else {
+            return false;
+        };
+        if self.tick_num < self.ashore_until
+            || lease.plug_chase.is_some()
+            || in_any_box(&lease.boxes, feet.0, feet.1, feet.2)
+            || !near_boxes(&lease.boxes, feet, UPSTREAM)
+        {
+            return false;
+        }
+        self.ashore_until = self.tick_num + 100;
+        let way = shore_path(
+            &self.world,
+            &lease.boxes,
+            nearest_standable(&self.world, feet),
+        );
+        self.ashore_walk = way.is_some();
+        if let Some(way) = way {
+            crate::ledger::emit(
+                json!({"event":"ashore","worker":self.name,"pos":self.pose.xyz,"to":way.last().map(|c| [c.0,c.1,c.2])}),
+            );
+            self.stepper.set_path(way);
+            self.path_target = None;
+        }
+        self.ashore_walk
+    }
+
+    /// The way to the nearest cell a pillar leads out of, and up there. False when there is none.
+    fn start_climb_out(&mut self) -> bool {
+        let start = nearest_standable(&self.world, self.pose.block_pos());
+        let exit = |x: i32, y: i32, z: i32| shaft_exit(&self.world, (x, y, z)).is_some();
+        let Some(way) = movement::find_path(&self.world, start, exit, |_, _, _| 0, 1500) else {
+            return false;
+        };
+        let foot = way.last().copied().unwrap_or(start);
+        let Some(off) = shaft_exit(&self.world, foot)
+            .filter(|o| (o.1 - foot.1) as u32 <= self.inv.count_placeable())
+        else {
+            return false;
+        };
+        crate::ledger::emit(
+            json!({"event":"climb_out","worker":self.name,"pos":self.pose.xyz,"foot":[foot.0,foot.1,foot.2],
+            "to":[off.0,off.1,off.2]}),
+        );
+        self.climb_out = Some(((foot.0, foot.2), off, self.tick_num + 400));
+        self.stepper.set_path(way);
+        self.path_target = None;
+        true
+    }
+
+    /// In a hole with no way out on foot.
+    fn in_pocket(&self) -> bool {
+        let f = nearest_standable(&self.world, self.pose.block_pos());
+        let out =
+            |x: i32, y: i32, z: i32| (x - f.0).abs() + (z - f.2).abs() > 4 || (y - f.1).abs() > 2;
+        movement::find_path(&self.world, f, out, |_, _, _| 0, 400).is_none()
+    }
+
+    /// Under a roof it may not break (the base's floor over a creeper's hole): to the nearest place that is open above, and up
+    /// a pillar there. It stood under the roof and tried the same block for good. True when it used the tick.
+    async fn step_climb_out(
+        &mut self,
+        tx_wire: &mut WireWriter,
+        here: (i32, i32, i32),
+        target: [i32; 3],
+    ) -> Result<bool> {
+        if self.climb_out.is_none_or(|c| self.tick_num > c.2) {
+            self.climb_out = None;
+            let over = (here.0, here.1 + 2, here.2);
+            let shut = self.world.is_solid(over.0, over.1, over.2)
+                && (self.world.is_unbreakable(over.0, over.1, over.2)
+                    || self.world.touches_fluid(over.0, over.1, over.2));
+            // (or walls that take 3 s a block, without a pickaxe: a minute for steps out of a shaft, 5 s on a pillar)
+            let slow = |c: (i32, i32, i32)| {
+                self.world.is_solid(c.0, c.1, c.2)
+                    && self
+                        .world
+                        .get_block(c.0, c.1, c.2)
+                        .is_some_and(|st| self.inv.best_tool_for(st, true, false).1 > 60)
+            };
+            let ahead = (
+                here.0 + (target[0] - here.0).signum(),
+                here.2 + (target[2] - here.2).signum(),
+            );
+            let shut =
+                shut || slow((ahead.0, here.1, ahead.1)) && slow((ahead.0, here.1 + 1, ahead.1));
+            if target[1] <= here.1
+                || !shut
+                || self.tick_num % 20 != 0
+                || !self.inv.has_placeable_block(None)
+            {
+                return Ok(false);
+            }
+            return Ok(self.start_climb_out());
+        }
+        let Some((column, off, _)) = self.climb_out else {
+            return Ok(false);
+        };
+        if here == off || (here.0, here.2) != column && !self.stepper.has_path() {
+            // out, or pushed off its way
+            self.climb_out = None;
+            return Ok(false);
+        }
+        if (here.0, here.2) == column {
+            if here.1 >= off.1 {
+                if !self.stepper.has_path() {
+                    self.stepper.set_path(vec![off]);
+                    self.path_target = None;
+                }
+            } else {
+                self.stepper.clear_path();
+                let cell = self.pillar_target_cell(here.0, here.2);
+                if matches!(
+                    self.try_place_block(tx_wire, cell, None).await?,
+                    PlaceOutcome::Placed
+                ) {
+                    self.pillar_cells.insert(cell);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Walled in on all four sides, and this is a block round the bot with no lava at it: it may dig there, water or not.
+    /// (Among the blocks it had plugged the water with, a bot stood in a hole one block wide until the job timed out: no
+    /// room to jump, and every side 'wet'.)
+    fn shut_in(&self, target: (i32, i32, i32)) -> bool {
+        let f = self.pose.block_pos();
+        // (in lava already, the block over the head is the way out)
+        if target == (f.0, f.1 + 2, f.2) && self.world.is_lava(f.0, f.1, f.2) {
+            return true;
+        }
+        let solid = |x: i32, y: i32, z: i32| self.world.is_solid(x, y, z);
+        let sides = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+        let near = (target.0 - f.0).abs() + (target.2 - f.2).abs() <= 1
+            && (0..=2).contains(&(target.1 - f.1));
+        let lava = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)]
+            .iter()
+            .any(|d| {
+                self.world
+                    .is_lava(target.0 + d.0, target.1 + d.1, target.2 + d.2)
+            });
+        // (a step up counts as a way out only with room to jump)
+        let roof = solid(f.0, f.1 + 2, f.2);
+        if !near || lava {
+            return false;
+        }
+        let walled = sides.iter().all(|(dx, dz)| {
+            let (x, z) = (f.0 + dx, f.2 + dz);
+            solid(x, f.1 + 1, z) || solid(x, f.1, z) && (roof || solid(x, f.1 + 2, z))
+        });
+        // or a pocket of a few cells with no way out of it
+        walled
+            || movement::find_path(
+                &self.world,
+                f,
+                |x, y, z| (x - f.0).abs() + (z - f.2).abs() > 4 || (y - f.1).abs() > 2,
+                |_, _, _| 0,
+                400,
+            )
+            .is_none()
+    }
+
     async fn drive_break(
         &mut self,
         tx_wire: &mut WireWriter,
         target: (i32, i32, i32),
     ) -> Result<DigResult> {
+        DUG.store(true, std::sync::atomic::Ordering::Relaxed);
         let (bx, by, bz) = target;
         let state = self.world.get_block(bx, by, bz).unwrap_or(0);
         if registry::block_info(state).is_air() || registry::block_info(state).is_fluid() {
@@ -2816,6 +3116,7 @@ impl WorkerState {
         if self.active_lease.is_some()
             && !pond_log
             && !own_in_basin
+            && !self.shut_in(target)
             && self.world.touches_fluid_side_or_top(bx, by, bz)
         {
             if let Some(old) = self.pending_break.take() {
@@ -2916,8 +3217,19 @@ impl WorkerState {
             .inv
             .best_tool_for(state, self.stepper.on_ground, self.stepper.in_water)
             .1;
+        let steady = self.stepper.on_ground && !self.stepper.in_water;
         if let Some(pb) = &mut self.pending_break {
             let elapsed = self.tick_num - pb.started_tick;
+            // begun afloat, and now it stands in the dry: the server counts all of it at the speed it has at the end. It
+            // went on for the 3 minutes that stone takes under water, where 7 seconds were enough
+            let need = if pb.hurried {
+                hurried_ticks(self.inv.best_progress_for(state, true, false).1)
+            } else {
+                full
+            };
+            if steady && !pb.stop_sent && need.saturating_mul(4) < pb.expected_ticks {
+                pb.expected_ticks = need.max(2);
+            }
             let expected_now = need_now.map_or(pb.expected_ticks, |n| n.max(pb.expected_ticks));
             if pb.expected_ticks <= 1 && !pb.hurried {
                 if elapsed >= 5 {
@@ -3106,14 +3418,21 @@ impl WorkerState {
     /// Lava has run onto the bot: drop everything and step to the nearest cell clear of it. True while it burns.
     async fn leave_lava(&mut self, tx_wire: &mut WireWriter) -> Result<bool> {
         let [x, y, z] = self.pose.xyz;
-        if !movement::in_lava(&self.world, x, y, z) {
+        // (over the cell it jumped from it is not out yet: that is when the block goes under it)
+        let from = self.grounded_block_pos();
+        let hop = !self.stepper.on_ground
+            && y < f64::from(from.1) + 1.4
+            && self.world.is_lava(from.0, from.1, from.2);
+        if !hop && !movement::in_lava(&self.world, x, y, z) {
             return Ok(false);
         }
-        if let Some(old) = self.pending_break.take() {
+        let lid = (from.0, from.1 + 2, from.2);
+        if let Some(old) = self.pending_break.take_if(|b| b.pos != lid) {
             self.maybe_abort_break(tx_wire, old.pos).await?;
         }
         if self.lava_exit.is_none_or(|(_, t)| self.tick_num >= t) || !self.stepper.has_path() {
-            let here = self.pose.block_pos();
+            // (from where it jumped: a block up in the jump, there was a way that it had no more once it landed)
+            let here = from;
             let world = &self.world;
             let near_lava = |c: (i32, i32, i32)| {
                 (-1..=1).any(|dx| {
@@ -3127,17 +3446,62 @@ impl WorkerState {
                 |_, _, _| 0,
                 2000,
             );
-            crate::ledger::emit(
-                json!({"event":"leave_lava","worker":self.name,"pos":self.pose.xyz,"health":self.health,
+            if self.tick_num % 10 == 0 || path.is_some() {
+                crate::ledger::emit(
+                    json!({"event":"leave_lava","worker":self.name,"pos":self.pose.xyz,"health":self.health,
                     "to":path.as_ref().and_then(|p| p.last()).map(|c| [c.0,c.1,c.2])}),
-            );
+                );
+            }
+            let found = path.is_some();
             if let Some(p) = path {
                 self.stepper.set_path(p);
                 self.path_target = None;
             }
+            if !found {
+                self.plug_lava(tx_wire).await?;
+                // (again at once, not after a second: it burns)
+                self.lava_exit = None;
+                return Ok(true);
+            }
             self.lava_exit = Some((here, self.tick_num + 20));
         }
         Ok(true)
+    }
+
+    /// No cell clear of the lava to walk to (at the bottom of a shaft it ran into): up on blocks placed under it, or with
+    /// no room to jump the cells beside it blocked off. It called for a way out every tick and stood in the lava for good.
+    async fn plug_lava(&mut self, tx_wire: &mut WireWriter) -> Result<()> {
+        let here = self.grounded_block_pos();
+        let room = !self.world.is_solid(here.0, here.1 + 2, here.2);
+        let beside =
+            [(1, 0), (0, 1), (-1, 0), (0, -1)].map(|(dx, dz)| (here.0 + dx, here.1, here.2 + dz));
+        let cell = if room {
+            Some(here)
+        } else {
+            beside.into_iter().find(|c| {
+                self.world.is_lava(c.0, c.1, c.2)
+                    && self.world.find_place_support(c.0, c.1, c.2).is_some()
+            })
+        };
+        let Some(c) = cell else {
+            // walled in with a block over the head (its own bridge): that one away, for room to jump
+            let _ = self
+                .drive_break(tx_wire, (here.0, here.1 + 2, here.2))
+                .await?;
+            return Ok(());
+        };
+        let r = self.try_place_block(tx_wire, c, None).await?;
+        if matches!(r, PlaceOutcome::Placed) {
+            // (not in own_placed: taking it down would let the lava back)
+            self.own_placed.remove(&c);
+        }
+        if self.tick_num % 20 == 0 || matches!(r, PlaceOutcome::Placed) {
+            crate::ledger::emit(
+                json!({"event":"plug_lava","worker":self.name,"cell":[c.0,c.1,c.2],"result":format!("{r:?}"),
+                "pos":self.pose.xyz}),
+            );
+        }
+        Ok(())
     }
 
     /// Under water: swim up, and short of air mine the block over the head. True when it used the tick.
@@ -3459,6 +3823,20 @@ impl WorkerState {
             return Ok(true);
         }
         self.fight = None;
+        // out from under a roof before anything else: the next step to a chest or a bed led back under it
+        if self.climb_out.is_some() {
+            let here = self.grounded_block_pos();
+            if self
+                .step_climb_out(tx_wire, here, [here.0, here.1, here.2])
+                .await?
+            {
+                self.act = Some("walk");
+                if let Some(t) = self.trip.as_mut().filter(|t| t.chest_since > 0) {
+                    t.chest_since += 1;
+                }
+                return Ok(true);
+            }
+        }
         self.release_bow(tx_wire).await?;
         Ok(false)
     }
@@ -3551,6 +3929,9 @@ impl WorkerState {
                 false,
             )
         };
+        // its own pillar and steps last: from the first block of a pillar the nearest thing to mine was that block, so it
+        // stepped off, mined it and began again, under every block left hanging over the pit
+        let cands = without_own(cands, &self.own_placed);
         let start = nearest_standable(&self.world, self.pose.block_pos());
         // (the layer being dug first)
         let layer = if self.tick_num >= self.layers_off_until {
@@ -3609,6 +3990,30 @@ impl WorkerState {
         }
         match found.map(|(p, _)| p) {
             Some(p) if !p.is_empty() => {
+                // there twice and nothing dug since: the chase goes for the target instead (the walk to a block by a
+                // pool and the way round to the target took turns until the job timed out)
+                let to = p.last().copied().unwrap_or(start);
+                let progress = self.active_lease.as_ref().map_or(0, |l| l.progress_tick);
+                let again = if (self.reach_again.0, self.reach_again.1) == (to, progress) {
+                    self.reach_again.2 + 1
+                } else {
+                    0
+                };
+                self.reach_again = (to, progress, again);
+                if again >= 2 {
+                    crate::ledger::emit(
+                        json!({"event":"reach_again","worker":self.name,"pos":self.pose.xyz,"to":[to.0,to.1,to.2],
+                        "goal":[goal_t.0,goal_t.1,goal_t.2],"target":[target.0,target.1,target.2],
+                        "below":self.world.block_name(goal_t.0, goal_t.1 - 1, goal_t.2)}),
+                    );
+                    self.reach_again.2 = 0;
+                    self.reach_goal = None;
+                    // (kept: its way round led past a nearer block, that one's way back past this one, and the bot paced
+                    // between the two for 200 s)
+                    self.hold_target = Some((target, self.tick_num + 600));
+                    self.reach_search_after = self.tick_num + 600;
+                    return false;
+                }
                 let n = p.len() as u64;
                 if self.tick_num % 20 == 0 {
                     crate::ledger::emit(
@@ -3796,7 +4201,10 @@ impl WorkerState {
                 &lease.plug_given_up,
                 &self.pose,
                 stick,
+                near_only,
+                lease.plugged_out.len() < 96,
             ) else {
+                self.active_lease.as_mut().unwrap().plug_chase = None;
                 return Ok(false);
             };
             if near_only {
@@ -3812,6 +4220,10 @@ impl WorkerState {
             (cell, since)
         };
         self.active_lease.as_mut().unwrap().plug_chase = Some((cell, since));
+        let boxes = &self.active_lease.as_ref().unwrap().boxes;
+        let outside = !near_boxes(boxes, cell, 1);
+        // out there nothing is dug, not on the way either: up out of the pit on a pillar
+        self.world.dig_only = outside.then(|| boxes.clone());
         let give_up = |w: &mut Self, why: &str| {
             crate::ledger::emit(
                 json!({"event":"plug_give_up","worker":w.name,"cell":[cell.0,cell.1,cell.2],"why":why,
@@ -3827,13 +4239,28 @@ impl WorkerState {
             give_up(self, "timeout");
             return Ok(true);
         }
-        match self.try_place_block(tx_wire, cell, None).await? {
+        let placed = self.try_place_block(tx_wire, cell, None).await?;
+        let waited = self.tick_num - since;
+        if waited > 0 && waited % 100 == 0 {
+            crate::ledger::emit(
+                json!({"event":"plug_wait","worker":self.name,"cell":[cell.0,cell.1,cell.2],"result":format!("{placed:?}"),
+                    "pos":[self.pose.xyz[0],self.pose.xyz[1],self.pose.xyz[2]]}),
+            );
+        }
+        match placed {
             PlaceOutcome::Placed => {
                 // (not in own_placed: the end-of-section teardown would open a plug outside the boxes again)
                 self.own_placed.remove(&cell);
                 let now = self.tick_num;
                 let l = self.active_lease.as_mut().unwrap();
-                l.plug_chase = None;
+                if outside && l.plugged_out.insert(cell) {
+                    crate::ledger::emit(
+                        json!({"event":"plug_out","worker":self.name,"cell":[cell.0,cell.1,cell.2],"n":l.plugged_out.len()}),
+                    );
+                }
+                if near_only {
+                    l.plug_chase = None;
+                }
                 l.progress_tick = now;
                 self.settle_until_tick = self.tick_num + 4;
                 if self.tick_num % 20 == 0 {
@@ -3843,8 +4270,99 @@ impl WorkerState {
                     );
                 }
             }
+            PlaceOutcome::TooFar
+                if waited > 100
+                    || waited > 20
+                        && self.tick_num < self.plug_far_until
+                        && !self.stepper.has_path() =>
+            {
+                // (the next cell at once: 5 s of waiting for each cell of a pool with no way to it)
+                self.plug_far_until = self.tick_num + 200;
+                // no way there on foot (water left hanging over the pit): up to it, as to a block out of reach
+                // afloat over it, too deep to reach: the water right under the feet first, the rest from on top of that
+                let p = self.pose.block_pos();
+                if self.stepper.in_water || self.world.is_water(p.0, p.1 - 1, p.2) {
+                    let given_up = &self.active_lease.as_ref().unwrap().plug_given_up;
+                    let under = (cell.1 + 1..p.1)
+                        .rev()
+                        .take(3)
+                        .map(|y| (p.0, y, p.2))
+                        .find(|c| {
+                            self.world.is_water(c.0, c.1, c.2)
+                                && !given_up.contains(c)
+                                && self.world.find_place_support(c.0, c.1, c.2).is_some()
+                        });
+                    if let Some(c) = under.filter(|_| (p.0, p.2) == (cell.0, cell.2)) {
+                        let now = self.tick_num;
+                        self.active_lease.as_mut().unwrap().plug_chase = Some((c, now));
+                        return Ok(true);
+                    }
+                }
+                self.expire_fallback_path();
+                if !(self.stepper.has_path() && self.path_target.is_none()) {
+                    self.stepper.clear_path();
+                    self.path_target = None;
+                    let p = self.pose.block_pos();
+                    let near = (p.0 - cell.0).abs().max((p.2 - cell.2).abs()) <= 4;
+                    self.unstick_toward(tx_wire, [cell.0, cell.1, cell.2], near, true)
+                        .await?;
+                }
+            }
             PlaceOutcome::TooFar => {
                 self.walk_toward(cell);
+            }
+            PlaceOutcome::NeedJumpWait if waited > 60 && !self.stepper.has_path() => {
+                // it stands in the cell and cannot jump clear of it: a step aside, from the water also up onto the bank
+                let p = self.pose.block_pos();
+                let sides = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+                let solid = |c: (i32, i32, i32)| self.world.is_solid(c.0, c.1, c.2);
+                let lid = (p.0, p.1 + 2, p.2);
+                let up = if self.stepper.in_water && !solid(lid) {
+                    2
+                } else {
+                    0
+                };
+                let aside = (0..=up)
+                    .flat_map(|dy| sides.map(|(dx, dz)| (p.0 + dx, p.1 + dy, p.2 + dz)))
+                    .find(|&(x, y, z)| {
+                        solid((x, y - 1, z))
+                            && !solid((x, y, z))
+                            && !solid((x, y + 1, z))
+                            && !self.world.is_lava(x, y, z)
+                    });
+                if let Some(c) = aside {
+                    self.stepper.set_path(vec![c]);
+                    self.path_target = None;
+                } else {
+                    // walled in: the block over its head, for room to jump, or afloat with that open a step in the wall
+                    let wall = sides
+                        .iter()
+                        .flat_map(|(dx, dz)| [1, 2].map(|dy| (p.0 + dx, p.1 + dy, p.2 + dz)))
+                        .find(|&c| {
+                            solid(c) && !self.world.is_unbreakable(c.0, c.1, c.2) && self.shut_in(c)
+                        });
+                    let dig = if solid(lid) || !self.stepper.in_water {
+                        Some(lid)
+                    } else {
+                        wall
+                    };
+                    let shut = match dig {
+                        Some(c) => matches!(self.drive_break(tx_wire, c).await?, DigResult::Wet),
+                        None => true,
+                    };
+                    if shut {
+                        // that one stays (water behind it): out of here the way there is, and back from the other side
+                        let out = |x: i32, y: i32, z: i32| {
+                            (x - p.0).abs() + (z - p.2).abs() > 2 && !self.world.is_fluid(x, y, z)
+                        };
+                        if let Some(way) =
+                            movement::find_path(&self.world, p, out, |_, _, _| 0, 400)
+                        {
+                            self.stepper.set_path(way);
+                            self.path_target = None;
+                        }
+                    }
+                }
             }
             PlaceOutcome::NoBlocks if self.fetch_drop_for_blocks() => {}
             PlaceOutcome::NoSupport => give_up(self, "no support"),
@@ -3899,7 +4417,8 @@ impl WorkerState {
         }
         let stalled = self.stall_ticks((center.0, center.1 + 8192, center.2), d);
         self.expire_fallback_path();
-        let reached = if stalled > 100 {
+        let reached = if stalled > self.climb_wait() && !self.keeps_its_way(center, stalled) {
+            self.climb_until = self.tick_num + 60;
             if !(self.stepper.has_path() && self.path_target.is_none()) {
                 self.stepper.clear_path();
                 self.path_target = None;
@@ -3968,6 +4487,193 @@ impl WorkerState {
         Ok(())
     }
 
+    /// The drops the bot can still fetch for its section: in its boxes or right beside them, nearest first.
+    fn nearest_section_drop(&self) -> Option<(i32, [f64; 3], f64)> {
+        let lease = self.active_lease.as_ref()?;
+        let p = self.pose.xyz;
+        self.entities
+            .by_id
+            .values()
+            .filter(|e| {
+                e.is_item
+                    && !lease.collect.given_up.contains(&e.id)
+                    && lease.boxes.iter().any(|b| drop_belongs(b, e.xyz))
+            })
+            .map(|e| {
+                let d = ((e.xyz[0] - p[0]).powi(2)
+                    + (e.xyz[1] - p[1]).powi(2)
+                    + (e.xyz[2] - p[2]).powi(2))
+                .sqrt();
+                // (the drop it is on its way to stays the target: two about as far off would take turns)
+                let going = lease.collect.item == Some(e.id);
+                (e.id, e.xyz, d, if going { d - 1.5 } else { d })
+            })
+            .filter(|(_, _, d, _)| *d <= 28.0)
+            .min_by(|a, b| a.3.total_cmp(&b.3))
+            .map(|(id, xyz, d, _)| (id, xyz, d))
+    }
+
+    /// Whether a walk leads to any of the section's drops that are not given up.
+    fn drop_in_walk(&self) -> bool {
+        let Some(lease) = self.active_lease.as_ref() else {
+            return false;
+        };
+        let cells: HashSet<(i32, i32, i32)> = self
+            .entities
+            .by_id
+            .values()
+            .filter(|e| {
+                e.is_item
+                    && !lease.collect.given_up.contains(&e.id)
+                    && lease.boxes.iter().any(|b| drop_belongs(b, e.xyz))
+            })
+            .map(|e| {
+                nearest_standable(
+                    &self.world,
+                    (
+                        e.xyz[0].floor() as i32,
+                        e.xyz[1].floor() as i32,
+                        e.xyz[2].floor() as i32,
+                    ),
+                )
+            })
+            .collect();
+        way_to_any(
+            &self.world,
+            nearest_standable(&self.world, self.pose.block_pos()),
+            &cells,
+        )
+    }
+
+    /// The section is dug: walk over its drops before it is reported (the project's `pickupEnabled`). Only walks,
+    /// never digs or builds for a drop. With a full inventory it goes to the dump chests, the section held, and
+    /// comes back for the rest. True while the bot is at it.
+    fn step_collect(&mut self) -> bool {
+        let now = self.tick_num;
+        let Some(base) = self.base.as_ref().map(|b| b.1.clone()) else {
+            return false;
+        };
+        if !base.pickup || self.active_lease.as_ref().is_none_or(|l| l.collect.done) {
+            return false;
+        }
+        let next = self.nearest_section_drop();
+        let items = self.entities.by_id.values().filter(|e| e.is_item).count();
+        let full = self.inv.free_player_slots() == 0;
+        let dump_due = full && self.trip_dump_due(&base, false);
+        let Some(lease) = &mut self.active_lease else {
+            return false;
+        };
+        let c = &mut lease.collect;
+        if c.since == 0 {
+            c.since = now;
+            c.items = items;
+            c.progress = now;
+        }
+        if items != c.items {
+            c.items = items;
+            c.progress = now;
+        }
+        let trip = dump_due && next.is_some() && c.trips < COLLECT_TRIPS;
+        // (the last block's drop comes a moment after the block is gone, and can be picked up half a second later)
+        let waiting = next.is_none() && now < c.since + 12;
+        if !waiting
+            && !trip
+            && (next.is_none()
+                || full
+                || now > c.since + COLLECT_TICKS
+                || now > c.progress + COLLECT_IDLE_TICKS)
+        {
+            c.done = true;
+            c.item = None;
+            crate::ledger::emit(
+                json!({"event":"collected","worker":self.name,"chunk":lease.chunk_key,
+                "ticks":now - c.since,"trips":c.trips,"given_up":c.given_up.len(),"full":full,"left":next.is_some()}),
+            );
+            self.stepper.clear_path();
+            self.path_target = None;
+            self.chase = None;
+            return false;
+        }
+        lease.progress_tick = now;
+        self.act = Some("collect");
+        if trip {
+            // the time on the way does not count
+            c.trips += 1;
+            c.since = 0;
+            c.item = None;
+            c.back = Some((self.pose.block_pos(), 0));
+            self.start_trip("dump".into());
+            return true;
+        }
+        let Some((id, xyz, dist)) = next else {
+            return true;
+        };
+        c.item = Some(id);
+        let cell = (
+            xyz[0].floor() as i32,
+            xyz[1].floor() as i32,
+            xyz[2].floor() as i32,
+        );
+        if self.stall_ticks((cell.0, cell.1 - 4096, cell.2), dist) > 60 {
+            // (from the bottom of the shaft it had dropped into it gave up 23 drops one by one, 3 s each)
+            // in a hole beside the pit with a way in and none out it still gave up 33 drops one by one, 100 s
+            let at = self.pose.block_pos();
+            let again = self.active_lease.as_mut().map_or(0, |l| {
+                let (p, n) = l.collect.stuck;
+                let same = n > 0
+                    && (p.0 - at.0).abs() <= 3
+                    && (p.1 - at.1).abs() <= 3
+                    && (p.2 - at.2).abs() <= 3;
+                l.collect.stuck = if same {
+                    (p, n.saturating_add(1))
+                } else {
+                    (at, 1)
+                };
+                l.collect.stuck.1
+            });
+            let cut_off =
+                again >= 2 && self.stepper.on_ground && (again >= 6 || !self.drop_in_walk());
+            let climbs = self.active_lease.as_ref().map_or(0, |l| l.collect.climbs);
+            if climbs < 3
+                && self.stepper.on_ground
+                && self.inv.has_placeable_block(None)
+                && (cut_off || self.in_pocket())
+                && self.start_climb_out()
+            {
+                if let Some(l) = &mut self.active_lease {
+                    l.collect.climbs += 1;
+                    l.collect.stuck.1 = 0;
+                }
+                self.chase = None;
+                return true;
+            }
+            // no closer in 3 s: leave it and the others in its cell (all of them with no way to any)
+            let in_cell: Vec<i32> = self
+                .entities
+                .by_id
+                .values()
+                .filter(|e| {
+                    e.is_item
+                        && (cut_off
+                            || [0, 1, 2]
+                                .iter()
+                                .all(|&i| e.xyz[i].floor() == xyz[i].floor()))
+                })
+                .map(|e| e.id)
+                .collect();
+            if let Some(l) = &mut self.active_lease {
+                l.collect.given_up.extend(in_cell);
+            }
+            self.stepper.clear_path();
+            self.path_target = None;
+            self.chase = None;
+            return true;
+        }
+        let goal = nearest_standable(&self.world, cell);
+        let _ = self.walk_toward_exact(goal);
+        true
+    }
+
     async fn step_lease_work(&mut self, tx_wire: &mut WireWriter) -> Result<()> {
         if self.step_uncrowd() {
             return Ok(());
@@ -3977,7 +4683,7 @@ impl WorkerState {
         }
 
         let now_millis = now_ms();
-        let (loaded, center, kind, next_target, travelling) = {
+        let (loaded, center, kind, next_target, travelling, own_next) = {
             let lease = self.active_lease.as_ref().unwrap();
             if now_millis >= lease.assignment.expires_ms {
                 self.pending_break = None;
@@ -4004,7 +4710,17 @@ impl WorkerState {
                 .fold(f64::MAX, f64::min);
             // (a margin: at 19-20 off a bot in a water pit flipped between travel's path west and work's
             // path east every few ticks and followed neither, 4 bots in a row on one section)
-            let far = box_dist > if lease.travelling { 12.0 } else { 20.0 };
+            // (on the way round to one of its blocks it goes on: 20 off travel took over and led it back)
+            let on_way = self.stepper.has_path()
+                && self
+                    .path_target
+                    .is_some_and(|t| in_any_box(&lease.boxes, t.0, t.1, t.2));
+            let far = box_dist
+                > match (lease.travelling, on_way) {
+                    (true, _) => 12.0,
+                    (_, true) => 40.0,
+                    _ => 20.0,
+                };
             let b0 = lease.boxes[0];
             let center = (
                 (b0.x + b0.east).div_euclid(2),
@@ -4058,6 +4774,17 @@ impl WorkerState {
                     {
                         self.chase.map(|c| c.0)
                     }
+                    _ if lease.kind == "CLEAR_AREA"
+                        && self.hold_target.is_some_and(|(g, until)| {
+                            self.tick_num < until
+                                && self.world.is_solid(g.0, g.1, g.2)
+                                && in_any_box(&lease.boxes, g.0, g.1, g.2)
+                                && !lease.skipped.contains(&g)
+                                && !self.world.touches_fluid_side_or_top(g.0, g.1, g.2)
+                        }) =>
+                    {
+                        self.hold_target.map(|h| h.0)
+                    }
                     // the block the reach search walked or climbed to reach goes first
                     _ if lease.kind == "CLEAR_AREA"
                         && self.reach_goal.is_some_and(|g| {
@@ -4093,33 +4820,77 @@ impl WorkerState {
                 None
             };
             // the section is clear: take down this bot's own pillars and steps nearby, top first
-            let target = if target.is_none() && loaded {
+            // (not while it fetches the drops: a drop on one side and a pillar on the other took turns every tick, and the
+            // bot paced on one spot until the job timed out)
+            let collecting = lease.collect.since > 0 && !lease.collect.done;
+            // (and only its own blocks left in the section too: from the top as well. It climbed to its bridge over the
+            // rim, mined the pillar under itself as the nearest block, and climbed again, 24 s for each block of the bridge)
+            let only_own = target.is_some_and(|t| self.own_placed.contains(&t))
+                && lease.kind == "CLEAR_AREA"
+                && clear_candidates(
+                    &self.world,
+                    &lease.boxes,
+                    &[],
+                    Some((
+                        &lease.assignment,
+                        &self.work_world,
+                        &lease.chunk_key,
+                        lease.lease_epoch,
+                        now_millis,
+                        &self.lock_boxes,
+                    )),
+                    &lease.skipped,
+                    false,
+                )
+                .iter()
+                .all(|c| self.own_placed.contains(&(c.0, c.1, c.2)));
+            let nearest = target;
+            let mut own_next = None;
+            let target = if (target.is_none() || only_own) && loaded && !collecting {
                 let feet = self.pose.block_pos();
-                self.own_placed
-                    .iter()
-                    .filter(|c| {
-                        !lease.skipped.contains(c)
+                // (the one under way stays it: the way to a block 24 off led out of the pit, past the 24, another one came
+                // first from there, and the bot turned round every few steps until the job timed out)
+                let kept = self.own_target.filter(|c| {
+                    self.own_placed.contains(c)
+                        && !lease.skipped.contains(c)
+                        && self.world.is_solid(c.0, c.1, c.2)
+                        && !self.world.touches_fluid_side_or_top(c.0, c.1, c.2)
+                        && (c.0 - feet.0).abs().max((c.2 - feet.2).abs()) <= 64
+                });
+                let top = kept.or_else(|| {
+                    self.own_placed
+                        .iter()
+                        .filter(|c| {
+                            !lease.skipped.contains(c)
                             && self.world.is_solid(c.0, c.1, c.2)
                             && !self.world.touches_fluid_side_or_top(c.0, c.1, c.2)
+                            && // (steps it left in a cave far below stay)
+                            c.1 >= feet.1 - 8
                             && (c.0 - feet.0).abs() <= 24
                             && (c.2 - feet.2).abs() <= 24
                             && !self
                                 .lock_boxes
                                 .iter()
                                 .any(|l| l.protects(&self.work_world, c.0, c.2))
-                    })
-                    .max_by_key(|c| {
-                        (
-                            c.1,
-                            std::cmp::Reverse((c.0 - feet.0).abs() + (c.2 - feet.2).abs()),
-                            *c,
-                        )
-                    })
-                    .copied()
+                        })
+                        .max_by_key(|c| {
+                            (
+                                c.1,
+                                std::cmp::Reverse((c.0 - feet.0).abs() + (c.2 - feet.2).abs()),
+                                *c,
+                            )
+                        })
+                        .copied()
+                });
+                own_next = top;
+                top.or(nearest)
             } else {
                 target
             };
             // (a section with nothing left is done from afar: 9 in 10 of the trench's sections are)
+            // (its own blocks outside the section are work wherever they are: on the way to them it stood on the last one
+            // for minutes, as travel never digs)
+            let far = far && target.is_some_and(|t| in_any_box(&lease.boxes, t.0, t.1, t.2));
             let loaded = loaded && !(far && target.is_some());
             (
                 loaded,
@@ -4127,8 +4898,10 @@ impl WorkerState {
                 lease.kind.clone(),
                 target,
                 far && target.is_some(),
+                own_next,
             )
         };
+        self.own_target = own_next;
         self.active_lease.as_mut().unwrap().travelling = travelling;
         // a far section with work: travel to its next block, not the box top's centre (in the open trench
         // that is a cell in the air, no path ends there, and a 4-bot trench bot wandered 35 off for minutes)
@@ -4154,6 +4927,45 @@ impl WorkerState {
             if let Some(pb) = self.pending_break.take() {
                 self.maybe_abort_break(tx_wire, pb.pos).await?;
             }
+            // taken over from a bot that died: all dug, seen from a hundred blocks off, and its drops (and all it carried)
+            // lay out of sight. There once before the section is reported
+            let pickup = self.base.as_ref().is_some_and(|b| b.1.pickup);
+            let me = self.pose.block_pos();
+            if let Some(l) = self.active_lease.as_mut().filter(|l| {
+                pickup && l.kind == "CLEAR_AREA" && l.lease_epoch > 1 && !l.collect.visited
+            }) {
+                l.collect.visited = true;
+                if let Some(b) = l.boxes.first().filter(|_| l.collect.back.is_none()) {
+                    let mid = ((b.x + b.east) / 2, b.y, (b.z + b.south) / 2);
+                    if (me.0 - mid.0).abs() + (me.2 - mid.2).abs() > 16 {
+                        l.collect.back = Some((mid, 0));
+                    }
+                }
+            }
+            // back from the chests to where the drops lie
+            if let Some((at, until)) = self.active_lease.as_ref().and_then(|l| l.collect.back) {
+                let p = self.pose.block_pos();
+                let near = (p.0 - at.0).abs() + (p.2 - at.2).abs() <= 8 && (p.1 - at.1).abs() <= 6;
+                let now = self.tick_num;
+                if let Some(l) = &mut self.active_lease {
+                    l.collect.back = match until {
+                        _ if near => None,
+                        0 => Some((at, now + 1200)),
+                        u if now > u => None,
+                        u => Some((at, u)),
+                    };
+                    if l.collect.back.is_some() {
+                        l.progress_tick = now;
+                    }
+                }
+                if !near && (until == 0 || now <= until) {
+                    self.act = Some("collect");
+                    return self.step_travel(tx_wire, at).await;
+                }
+            }
+            if self.step_collect() {
+                return Ok(());
+            }
             let lease = self.active_lease.take().unwrap();
             {
                 let world = &self.world;
@@ -4177,6 +4989,23 @@ impl WorkerState {
             return Ok(());
         };
 
+        // on its way to water left hanging over the pit: the bridge and the pillar it builds to get there stay until the
+        // water is plugged (it mined each of these blocks at once and placed it again, for the whole minute)
+        if kind == "CLEAR_AREA"
+            && self.own_placed.contains(&target)
+            && self
+                .active_lease
+                .as_ref()
+                .is_some_and(|l| l.plug_chase.is_some())
+        {
+            if let Some(pb) = self.pending_break.take() {
+                self.maybe_abort_break(tx_wire, pb.pos).await?;
+            }
+            if self.step_lease_plug(tx_wire, false).await? {
+                return Ok(());
+            }
+        }
+
         // swimming with the target out of reach: plug the water in reach first, a floor to stand and pillar
         // on (16-bot trench: bots in a water pit under the floor carved at its walls for 10+ minutes; the
         // plug came only once no dry block was left, and the dry ones were out of reach from the water)
@@ -4186,6 +5015,14 @@ impl WorkerState {
             || (!self.stepper.on_ground
                 && (self.world.is_fluid(feet.0, feet.1, feet.2)
                     || self.world.is_fluid(feet.0, feet.1 - 1, feet.2)));
+        // out of a pool beside the job and onto dry ground: the bot that had plugged its sources stayed in what was left
+        // of it and dug the job from there, afloat, for 150 s
+        if kind == "CLEAR_AREA" && swimming && self.go_ashore(feet) {
+            if let Some(pb) = self.pending_break.take() {
+                self.maybe_abort_break(tx_wire, pb.pos).await?;
+            }
+            return Ok(());
+        }
         if (kind == "CLEAR_AREA" || kind == "CLEAR_TREES")
             && swimming
             && self.pending_break.is_none()
@@ -4609,6 +5446,16 @@ impl WorkerState {
             if kinds.iter().any(|k| k == "food") && self.food < 14 && base.has_tools() {
                 return Some("no food".into());
             }
+            // a shovel or an axe when the section takes longer without it than the way there and back: a bot that had
+            // lost its shovel dug a section of dirt by hand for 6 minutes, a minute from a chest with shovels
+            if let Some(k) = kinds.iter().find(|k| {
+                matches!(
+                    crate::inventory::tool_category(k),
+                    Some("shovel" | "axe" | "sword")
+                ) && self.tool_pays(&base, k)
+            }) {
+                return Some(format!("no {k}"));
+            }
             return None;
         }
         if self.trip_dump_due(&base, false) {
@@ -4623,6 +5470,139 @@ impl WorkerState {
             }
         });
         (!kinds.is_empty() && have_src).then(|| format!("restock {}", kinds.join(",")))
+    }
+
+    /// Whether fetching this tool costs less time than digging the rest of the section without it.
+    fn tool_pays(&self, base: &BasePlan, kind: &str) -> bool {
+        let (Some(lease), Some(tool)) = (
+            self.active_lease.as_ref(),
+            registry::find_item_by_name(kind),
+        ) else {
+            return false;
+        };
+        if !base.has_tools() || !lease.boxes.iter().all(|b| self.world.is_box_loaded(b)) {
+            return false;
+        }
+        let me = self.pose.xyz;
+        let mid = |b: &Box3| [(b.x + b.east) / 2, b.y, (b.z + b.south) / 2];
+        let far = base
+            .tools
+            .0
+            .iter()
+            .copied()
+            .chain(base.tools.1.iter().map(mid))
+            .map(|c| (f64::from(c[0]) - me[0]).hypot(f64::from(c[2]) - me[2]))
+            .fold(f64::MAX, f64::min);
+        // ticks saved per block, by its state
+        let mut gain: HashMap<u32, u64> = HashMap::new();
+        let mut saved = 0u64;
+        for b in &lease.boxes {
+            for (x, y, z) in (b.y..=b.top).flat_map(|y| {
+                (b.z..=b.south).flat_map(move |z| (b.x..=b.east).map(move |x| (x, y, z)))
+            }) {
+                let Some(state) = self.world.get_block(x, y, z) else {
+                    continue;
+                };
+                saved += *gain.entry(state).or_insert_with(|| {
+                    let info = registry::block_info(state);
+                    // (what the tool is no good for saves nothing below; a sword counts for cobwebs, 20 s each by hand)
+                    if info.is_unbreakable() {
+                        return 0;
+                    }
+                    let without = self.inv.best_tool_for(state, true, false).1;
+                    without.saturating_sub(registry::break_ticks(
+                        state,
+                        Some(tool.id),
+                        0,
+                        None,
+                        None,
+                        true,
+                        false,
+                    ))
+                });
+            }
+        }
+        trip_pays(saved, far)
+    }
+
+    /// Whether the bot is on a planned way there, which may lead away from the target first: round the base's wall a bot
+    /// at normal speed took over 5 s to get closer, dropped its way as 'no closer' and climbed back up the wall, again
+    /// and again. Not for longer than 20 s, and not when the way ends short of the target.
+    fn keeps_its_way(&mut self, at: (i32, i32, i32), stalled: u64) -> bool {
+        let climbing = self.stepper.has_path() && self.path_target.is_none();
+        !climbing && stalled <= 400 && self.walk_toward(at)
+    }
+
+    /// Ticks without getting closer before it climbs or digs its way out: 5 s, then 1 s from step to step. Each carved
+    /// step got it closer and began the 5 s again: 5.5 s a step, over a minute out of a pit 12 deep.
+    fn climb_wait(&self) -> u64 {
+        if self.tick_num < self.climb_until {
+            20
+        } else {
+            100
+        }
+    }
+
+    /// Walks to a place at the base (chests, a bed) and climbs or digs out when that gets no closer for 5 s, as travel to
+    /// a section does. Only walking, a bot at the bottom of its own pit stood there until the step timed out.
+    async fn walk_or_climb(
+        &mut self,
+        tx_wire: &mut WireWriter,
+        at: (i32, i32, i32),
+        to_bed: bool,
+    ) -> Result<()> {
+        let d = (f64::from(at.0) + 0.5 - self.pose.xyz[0])
+            .hypot(f64::from(at.2) + 0.5 - self.pose.xyz[2]);
+        let stalled = self.stall_ticks((at.0, at.1 + 12288, at.2), d);
+        self.expire_fallback_path();
+        if stalled > 0 && stalled % 200 == 0 {
+            let p = self.pose.block_pos();
+            // from the feet's floor up, each layer: its own cell, then +x, +z, -x, -z
+            let round: Vec<String> = (-1..=3)
+                .map(|dy| {
+                    [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)]
+                        .map(|(dx, dz)| {
+                            self.world
+                                .block_name(p.0 + dx, p.1 + dy, p.2 + dz)
+                                .unwrap_or("?")
+                        })
+                        .join(" ")
+                })
+                .collect();
+            crate::ledger::emit(
+                json!({"event":"walk_wait","round":round,"dig":self.pending_break.as_ref().map(|b| b.pos),"air":self.air_supply,"water":self.stepper.in_water,"worker":self.name,"to":[at.0,at.1,at.2],"pos":self.pose.xyz,"stalled":stalled,
+                "path":self.stepper.waypoints.len(),"next":self.stepper.waypoints.front(),"bed":to_bed}),
+            );
+        }
+        // (a bed is not worth a hole in the base: near it the bot only walks, and it never digs through a build for one)
+        if stalled <= self.climb_wait() || (to_bed && d <= 16.0) || self.keeps_its_way(at, stalled)
+        {
+            self.walk_toward(at);
+            return Ok(());
+        }
+        self.climb_until = self.tick_num + 60;
+        if !(self.stepper.has_path() && self.path_target.is_none()) {
+            self.stepper.clear_path();
+            self.path_target = None;
+            self.world.let_out = !to_bed && stalled > 160;
+            self.unstick_toward(tx_wire, [at.0, at.1, at.2], d <= 6.0, true)
+                .await?;
+        }
+        if stalled > 400 {
+            // try the planner again from wherever that got it
+            self.chase = None;
+        }
+        Ok(())
+    }
+
+    /// Near the bed, nowhere to walk and no closer for 10 s: up in a loft or down in a hole under the floor. The work goes on
+    /// without the bed, and travel finds the way out. (A bot in a creeper's hole under the base looked up at the bed for 3
+    /// minutes.)
+    fn no_way_to_bed(&self) -> bool {
+        !self.stepper.has_path()
+            && self
+                .chase
+                .is_some_and(|c| c.1 <= 16.0 && self.tick_num > c.2 + 200)
     }
 
     /// Right-click a base bed once, by day or night, to make it the respawn point (the server sets it before
@@ -4680,7 +5660,8 @@ impl WorkerState {
                 finish(self, "no bed block at the project's bed spots");
                 return Ok(false);
             }
-            self.walk_toward((b[0], b[1], b[2]));
+            self.walk_or_climb(tx_wire, (b[0], b[1], b[2]), true)
+                .await?;
             return Ok(true);
         }
         // from the eye to the bed's centre, as the walk's goal and the server's reach measure it
@@ -4692,7 +5673,11 @@ impl WorkerState {
         beds.sort_by(|a, b| d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal));
         let bed = beds[0];
         if d(&bed) > 3.9 * 3.9 {
-            self.walk_toward((bed[0], bed[1], bed[2]));
+            self.walk_or_climb(tx_wire, (bed[0], bed[1], bed[2]), true)
+                .await?;
+            if self.no_way_to_bed() {
+                finish(self, "no way there");
+            }
             return Ok(true);
         }
         self.stepper.clear_path();
@@ -4765,6 +5750,7 @@ impl WorkerState {
         let night_no = (self.clock.map_or(0, |(t, _)| t)) / 24000;
         if self.sleep_tries.1 != night_no {
             self.sleep_tries = (0, night_no);
+            self.sleep_beds = (Vec::new(), None);
         }
         if self.tick_num < self.sleep_until {
             self.stepper.clear_path();
@@ -4806,13 +5792,25 @@ impl WorkerState {
                 + (f64::from(c[2]) + 0.5 - me[2]).powi(2)
         };
         beds.sort_by(|a, b| d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal));
-        // each failed try moves on to the next bed
-        let bed = beds[(self.sleep_tries.0 as usize) % beds.len()];
+        // each failed try moves on to the next bed, and it stays with that one until it has tried it (the second
+        // nearest changed with every step: a bot paced between two beds for two minutes)
+        if beds.iter().all(|b| self.sleep_beds.0.contains(b)) {
+            self.sleep_beds.0.clear();
+        }
+        let bed = next_bed(&beds, &self.sleep_beds.0, self.sleep_beds.1);
+        self.sleep_beds.1 = Some(bed);
         if d(&bed) > 3.9 * 3.9 {
             if let Some(pb) = self.pending_break.take() {
                 self.maybe_abort_break(tx_wire, pb.pos).await?;
             }
-            self.walk_toward((bed[0], bed[1], bed[2]));
+            self.walk_or_climb(tx_wire, (bed[0], bed[1], bed[2]), true)
+                .await?;
+            if self.no_way_to_bed() {
+                self.sleep_tries.0 = 8;
+                crate::ledger::emit(
+                    json!({"event":"sleep","worker":self.name,"bed":bed,"why":"no way there","pos":self.pose.xyz}),
+                );
+            }
             return Ok(true);
         }
         self.stepper.clear_path();
@@ -4843,6 +5841,8 @@ impl WorkerState {
             )
             .await?;
         self.sleep_tries.0 += 1;
+        self.sleep_beds.0.push(bed);
+        self.sleep_beds.1 = None;
         self.sleep_until = self.tick_num + 60;
         crate::ledger::emit(
             json!({"event":"sleep","worker":self.name,"bed":bed,"try":self.sleep_tries.0,"tod":tod}),
@@ -4864,6 +5864,8 @@ impl WorkerState {
     }
 
     async fn end_trip(&mut self, tx_wire: &mut WireWriter, why: &str) -> Result<()> {
+        // (leave to dig out through a build was for the way: the section held meanwhile goes on without it)
+        self.world.let_out = false;
         self.close_container_if_open(tx_wire).await?;
         let Some(trip) = self.trip.take() else {
             return Ok(());
@@ -4878,7 +5880,11 @@ impl WorkerState {
         let mut unmet = Vec::new();
         if let Some(base) = base {
             // the dump chests are full: no dump trip for 10 minutes
-            if self.trip_dump_due(&base, false) {
+            // (or as good as full: 50 s of clicks freed two slots, or five, and the bot went again and again)
+            let stuffed = trip.dumped > 0
+                && self.inv.free_player_slots() <= 8
+                && self.inv.has_trip_dumpable(&self.trip_keep(&base));
+            if stuffed || self.trip_dump_due(&base, false) {
                 self.trip_unmet_until
                     .insert("dump".to_owned(), self.tick_num + 12_000);
                 unmet.push("dump".to_owned());
@@ -5027,7 +6033,8 @@ impl WorkerState {
                         .find(|b| !self.world.is_box_loaded(b))
                         .copied()
                         .unwrap_or(src.1[0]);
-                    self.walk_toward(((b.x + b.east) / 2, b.top + 1, (b.z + b.south) / 2));
+                    let at = ((b.x + b.east) / 2, b.top + 1, (b.z + b.south) / 2);
+                    self.walk_or_climb(tx_wire, at, false).await?;
                     return Ok(());
                 }
             }
@@ -5057,9 +6064,11 @@ impl WorkerState {
             return Ok(());
         }
         if !self.ensure_chest_open(tx_wire, chest).await? {
-            let far = (f64::from(chest[0]) + 0.5 - self.pose.xyz[0])
-                .hypot(f64::from(chest[2]) + 0.5 - self.pose.xyz[2])
-                > 3.0;
+            let d = [0, 1, 2].map(|i| {
+                f64::from(chest[i]) + 0.5 - self.pose.xyz[i] - if i == 1 { 1.62 } else { 0.0 }
+            });
+            // (or right over it: in a hole under the floor it waited 20 s at each of the chests above its head)
+            let far = d[0].hypot(d[2]) > 3.0 || d[0].hypot(d[1]).hypot(d[2]) > 3.9;
             if now > since + 100 && far && !self.stepper.has_path() {
                 // no way there on foot (down in the pit it was digging or filling, or the build closed round it)
                 self.world.let_out = now > since + 160;
@@ -5274,6 +6283,18 @@ impl WorkerState {
             let missing = self.shots_since_hit >= 6;
             // out of reach and no longer getting closer (on the rim above, across water), or far: shoot,
             // unless 6 arrows in a row missed it (into an edge the straight line clears)
+            let held = self
+                .bow_draw
+                .is_some_and(|(id, t0)| id == mob.id && now > t0 + 62);
+            if held {
+                // another bot has stood in the line of fire for 2 s: up to the mob instead, 5 s at most
+                self.bow_off_until = now + 100;
+                if let Some(f) = &mut self.fight {
+                    f.3 = now;
+                }
+            }
+            let bow = bow && now >= self.bow_off_until;
+            let closer = if held { now } else { closer };
             if bow
                 && shot
                 && !missing
@@ -7228,8 +8249,76 @@ impl WorkerState {
         if self.held_ticks > 0 {
             return Ok(());
         }
-        let here = self.grounded_block_pos();
+        let mut here = self.grounded_block_pos();
+        let afloat = !self.stepper.on_ground
+            && (self.stepper.in_water
+                || self
+                    .world
+                    .is_water(here.0, (self.pose.xyz[1] - 0.3).floor() as i32, here.2));
+        if afloat {
+            // (bobbing at the surface it is in one cell and the one over it by turns: it began on another block each time)
+            here.1 = (self.pose.xyz[1] + 0.25).floor() as i32;
+        }
+        if self.step_climb_out(tx_wire, here, target).await? {
+            return Ok(());
+        }
         let mut branch: String = String::new();
+        // afloat with the way out to be dug: under water and off the ground that takes up to 25 times as long. The water that
+        // runs in blocked off first, or a block to stand on
+        if afloat && self.active_lease.is_some() && self.inv.has_placeable_block(None) {
+            let lid = (here.0, here.1 + 2, here.2);
+            let sides = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+            let water = |c: &(i32, i32, i32)| {
+                self.world.is_water(c.0, c.1, c.2)
+                    && self.world.find_place_support(c.0, c.1, c.2).is_some()
+            };
+            let cell = if self.world.is_solid(lid.0, lid.1, lid.2) {
+                [1, 0]
+                    .into_iter()
+                    .flat_map(|dy| sides.map(|(dx, dz)| (here.0 + dx, here.1 + dy, here.2 + dz)))
+                    .find(water)
+                    .filter(|_| self.shut_in(lid))
+            } else {
+                let walled = sides
+                    .iter()
+                    .any(|(dx, dz)| self.world.is_solid(here.0 + dx, here.1 + 1, here.2 + dz));
+                let head_out = !self.world.is_water(here.0, here.1 + 1, here.2);
+                Some((here.0, here.1 - 1, here.2)).filter(|c| walled && head_out && water(c))
+            };
+            if let Some(c) = cell {
+                let r = self.try_place_block(tx_wire, c, None).await?;
+                if matches!(r, PlaceOutcome::Placed) {
+                    crate::ledger::emit(
+                        json!({"event":"water_block","worker":self.name,"cell":[c.0,c.1,c.2],"pos":self.pose.xyz}),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        // in rock with nothing to dig it but its hands: straight up on a pillar, one block to dig for each it rises
+        // (a step takes three, 25 s of them: 80 s for the first five)
+        let allow_pillar = allow_pillar || {
+            let slow = |x: i32, y: i32, z: i32| {
+                self.world.is_solid(x, y, z)
+                    && self
+                        .world
+                        .get_block(x, y, z)
+                        .is_some_and(|st| self.inv.best_tool_for(st, true, false).1 > 60)
+            };
+            let (dx, dz) = (target[0] - here.0, target[2] - here.2);
+            let (sx, sz) = if dx.abs() >= dz.abs() {
+                (dx.signum(), 0)
+            } else {
+                (0, dz.signum())
+            };
+            let lid = (here.0, here.1 + 2, here.2);
+            !self.stepper.in_water
+                && slow(here.0 + sx, here.1, here.2 + sz)
+                && slow(here.0 + sx, here.1 + 1, here.2 + sz)
+                && !(self.world.is_solid(lid.0, lid.1, lid.2)
+                    && (self.world.is_unbreakable(lid.0, lid.1, lid.2)
+                        || self.world.touches_fluid(lid.0, lid.1, lid.2)))
+        };
         // a gap to bridge: the floor ahead toward the target is missing
         let gap_ahead = {
             let (sx, sz) = ((target[0] - here.0).signum(), (target[2] - here.2).signum());
@@ -7279,6 +8368,23 @@ impl WorkerState {
                 ) {
                     self.pillar_cells.insert(cell);
                 }
+                return Ok(());
+            }
+        }
+        // water beside the block over its head: that blocked off first, and with no way to it steps up the side, not a pillar
+        // (it stood under one for 80 s and did nothing)
+        let lid = (here.0, here.1 + 2, here.2);
+        // (not under one it may not dig, the base's floor: with steps up the side the bots dug themselves into the wall of the
+        // hole and stood there for minutes, step_climb_out leads out through the opening)
+        let lid_wet = self.active_lease.is_some()
+            && self.world.is_solid(lid.0, lid.1, lid.2)
+            && !self.world.is_unbreakable(lid.0, lid.1, lid.2)
+            && self.world.touches_fluid(lid.0, lid.1, lid.2);
+        if lid_wet && allow_pillar && target[1] > here.1 + 1 {
+            if let Some(c) = self.dry_off(tx_wire, lid).await? {
+                crate::ledger::emit(
+                    json!({"event":"lid_dry","worker":self.name,"cell":[c.0,c.1,c.2],"pos":self.pose.xyz}),
+                );
                 return Ok(());
             }
         }
@@ -7333,7 +8439,11 @@ impl WorkerState {
             self.stepper.set_path(vec![sup]);
             self.path_target = None;
             branch = format!("center {sup:?}");
-        } else if target[1] < here.1 && dig_down_safe(&self.world, here) {
+        } else if target[1] < here.1
+            && dig_down_safe(&self.world, here)
+            // (a block that holds water back stays: on from its top)
+            && !(self.active_lease.is_some() && self.world.touches_fluid_side_or_top(here.0, here.1 - 1, here.2))
+        {
             // No walkable way down (a pillar, a pit's rim): mine the block under the feet and
             // ride it down, like the client's descend move.
             self.stepper.clear_path();
@@ -7342,6 +8452,7 @@ impl WorkerState {
                 .await?;
             branch = format!("dig_down {r:?}");
         } else if allow_pillar
+            && !lid_wet
             && target[1] > here.1 + 1
             && self.inv.has_placeable_block(None)
             // a pillar starts from the cell at the feet: one far below (swimming over deep water, standing on
@@ -7476,6 +8587,34 @@ impl WorkerState {
                     }
                 }
             }
+            // a step up that needs a block it may not dig (lava or water beside it, bedrock) never comes: it tried the same
+            // one every 5 s for good. Another side, the ones toward the target first
+            if target[1] > here.1 && (ahead_x, ahead_z) != (0, 0) {
+                let closed = |dx: i32, dz: i32| {
+                    let (x, y, z) = (here.0 + dx, here.1, here.2 + dz);
+                    let stuck = |c: (i32, i32, i32)| {
+                        self.world.is_solid(c.0, c.1, c.2)
+                            && (self.world.is_unbreakable(c.0, c.1, c.2)
+                                || self.world.is_kept(c.0, c.1, c.2)
+                                || self.world.touches_fluid(c.0, c.1, c.2))
+                    };
+                    self.world.is_solid(x, y, z)
+                        && [(here.0, y + 2, here.2), (x, y + 1, z), (x, y + 2, z)]
+                            .into_iter()
+                            .any(stuck)
+                };
+                if closed(ahead_x, ahead_z) {
+                    let mut sides = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+                    sides.sort_by_key(|&(dx, dz)| {
+                        (target[0] - here.0 - dx).abs() + (target[2] - here.2 - dz).abs()
+                    });
+                    if let Some(&(dx, dz)) = sides.iter().find(|&&(dx, dz)| {
+                        self.world.is_solid(here.0 + dx, here.1, here.2 + dz) && !closed(dx, dz)
+                    }) {
+                        (ahead_x, ahead_z) = (dx, dz);
+                    }
+                }
+            }
             let head = (here.0 + ahead_x, here.1 + 1, here.2 + ahead_z);
             let feet = (here.0 + ahead_x, here.1, here.2 + ahead_z);
             let breakable = |w: &World, c: (i32, i32, i32)| {
@@ -7492,7 +8631,26 @@ impl WorkerState {
                     head,
                 ]
                 .into_iter()
-                .find(|&c| breakable(&self.world, c))
+                .find(|&c| {
+                    // (shut in, a wet block as well: afloat under one, a bot stepped at the ledge beside it for good)
+                    breakable(&self.world, c)
+                        || self.world.is_solid(c.0, c.1, c.2)
+                            && !self.world.is_unbreakable(c.0, c.1, c.2)
+                            && self.shut_in(c)
+                })
+            } else if self.world.is_solid(feet.0, feet.1, feet.2)
+                && self.active_lease.is_some()
+                && !breakable(&self.world, feet)
+                && [
+                    head,
+                    (head.0, head.1 + 1, head.2),
+                    (here.0, here.1 + 2, here.2),
+                ]
+                .iter()
+                .all(|c| !self.world.is_solid(c.0, c.1, c.2))
+            {
+                // one block it may not dig (water behind it) and room over it: up onto it
+                None
             } else if self.world.is_solid(head.0, head.1, head.2) {
                 Some(head)
             } else if self.world.is_solid(feet.0, feet.1, feet.2) {
@@ -7500,9 +8658,29 @@ impl WorkerState {
             } else {
                 None
             };
+            let under = (here.0, here.1 - 1, here.2);
+            let wet_under = (ahead_x, ahead_z) == (0, 0)
+                && target[1] < here.1
+                && self.active_lease.is_some()
+                && self.world.is_solid(under.0, under.1, under.2)
+                && self
+                    .world
+                    .touches_fluid_side_or_top(under.0, under.1, under.2);
             if let Some(block_pos) = to_break {
                 let r = self.drive_break(tx_wire, block_pos).await?;
                 branch = format!("carve {block_pos:?} {r:?}");
+                if matches!(r, DigResult::Wet) {
+                    // not with the water behind it: that blocked off first (it stood before the block until it gave up)
+                    branch = format!(
+                        "dry_off {block_pos:?} {:?}",
+                        self.dry_off(tx_wire, block_pos).await?
+                    );
+                }
+            } else if wet_under {
+                branch = format!(
+                    "dry_off {under:?} {:?}",
+                    self.dry_off(tx_wire, under).await?
+                );
             } else if !self.stepper.on_ground && !self.stepper.in_water {
                 // mid-jump the feet read a block high, and a step "one up" from there is two: wait to land
                 branch = "step_in airborne".to_string();
@@ -7541,7 +8719,27 @@ impl WorkerState {
                         && (self.world.is_water(landing.0, landing.1, landing.2)
                             || f64::from(d - 1 - 3) <= f64::from(self.health) - 6.0)
                 });
-                if floor_near || survivable {
+                // never into lava, nor onto it: a bot climbed out of a shaft through the lava it had just left, for good
+                // (its own cell, the head's, or the first cell under it that is not air)
+                let under = (1..=4).map(|d| (step.0, step.1 - d, step.2)).find(|c| {
+                    self.world.is_solid(c.0, c.1, c.2) || self.world.is_fluid(c.0, c.1, c.2)
+                });
+                let lava = [Some(step), Some((step.0, step.1 + 1, step.2)), under]
+                    .into_iter()
+                    .flatten()
+                    .find(|c| self.world.is_lava(c.0, c.1, c.2));
+                if let Some(c) = lava {
+                    let r = self.try_place_block(tx_wire, c, None).await?;
+                    self.own_placed.remove(&c);
+                    branch = format!("plug_lava {c:?} {r:?}");
+                    // deep in a shaft with nothing beside it to hold a block: a floor over it, on from the one it stands on
+                    // (four bots stood in their tunnel before one until the time ran out)
+                    let floor = (step.0, step.1 - 1, step.2);
+                    if !matches!(r, PlaceOutcome::Placed | PlaceOutcome::Cooldown) && floor != c {
+                        let r = self.try_place_block(tx_wire, floor, None).await?;
+                        branch = format!("cover_lava {floor:?} {r:?}");
+                    }
+                } else if floor_near || survivable {
                     branch = format!("step_in {step:?}");
                     self.stepper.set_path(vec![step]);
                     self.path_target = None;
@@ -7858,6 +9056,55 @@ impl WorkerState {
     }
 }
 
+/// The blocks to clear without the ones the bot placed itself, or all of them when there are no others.
+fn without_own(
+    cands: Vec<(i32, i32, i32, i32)>,
+    own: &HashSet<(i32, i32, i32)>,
+) -> Vec<(i32, i32, i32, i32)> {
+    let others: Vec<_> = cands
+        .iter()
+        .copied()
+        .filter(|c| !own.contains(&(c.0, c.1, c.2)))
+        .collect();
+    if others.is_empty() { cands } else { others }
+}
+
+/// Whether a walk to the chests `far` blocks off and back pays for `saved` ticks of digging: at walking speed, with
+/// 15 s at the chests, and half as much again for a way that is not straight.
+fn trip_pays(saved: u64, far: f64) -> bool {
+    saved as f64 > (far * 2.0 / 4.3 * 20.0 + 300.0) * 1.5
+}
+
+/// Where a pillar in this cell leads out: the cell beside its top to step off to, 2 to 16 up, with the way there open.
+fn shaft_exit(world: &World, foot: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
+    let open = |x: i32, y: i32, z: i32| world.is_passable(x, y, z) && !world.is_fluid(x, y, z);
+    if !world.is_solid(foot.0, foot.1 - 1, foot.2) || !open(foot.0, foot.1, foot.2) {
+        return None;
+    }
+    (1..=16)
+        .take_while(|k| open(foot.0, foot.1 + k + 1, foot.2))
+        .filter(|k| *k >= 2)
+        .find_map(|k| {
+            [(1, 0), (0, 1), (-1, 0), (0, -1)]
+                .map(|(dx, dz)| (foot.0 + dx, foot.1 + k, foot.2 + dz))
+                .into_iter()
+                .find(|c| {
+                    world.is_solid(c.0, c.1 - 1, c.2)
+                        && open(c.0, c.1, c.2)
+                        && open(c.0, c.1 + 1, c.2)
+                })
+        })
+}
+
+/// The bed to try next: the one it is on its way to, else the nearest not tried yet (`beds` is sorted by distance).
+fn next_bed(beds: &[[i32; 3]], tried: &[[i32; 3]], on_the_way: Option<[i32; 3]>) -> [i32; 3] {
+    let free = |b: &[i32; 3]| !tried.contains(b);
+    on_the_way
+        .filter(|b| beds.contains(b) && free(b))
+        .or_else(|| beds.iter().copied().find(free))
+        .unwrap_or(beds[0])
+}
+
 /// The server takes 10 blocks between two of its ticks, however long those are, then it puts the bot back.
 const MAX_LEAD: f64 = 8.2;
 
@@ -7912,6 +9159,8 @@ struct BasePlan {
     restock: bool,
     dump_on: bool,
     dump_free_below: u32,
+    /// walk over the drops of a dug section
+    pickup: bool,
     /// the project's beds (bed and bed pool): a bot sets its respawn point at one
     beds: Vec<[i32; 3]>,
     sleep: bool,
@@ -7973,6 +9222,7 @@ impl BasePlan {
             restock: sv.restock_enabled,
             dump_on: sv.dump_enabled,
             dump_free_below: sv.dump_free_slots_below,
+            pickup: sv.pickup_enabled && sv.pickup_drops,
             sleep: sv.sleep_enabled,
             beds: pl
                 .bed
@@ -8028,7 +9278,8 @@ fn near_segment(a: [f64; 3], b: [f64; 3], p: [f64; 3], r: f64) -> bool {
         return false;
     }
     let t = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2;
-    if !(0.0..=1.0).contains(&t) {
+    // (one right beside the shooter is not in the way: two bots side by side held their shots for each other for a minute)
+    if !(0.0..=1.0).contains(&t) || t * len2.sqrt() < 0.8 {
         return false;
     }
     let c = [
@@ -8640,6 +9891,8 @@ fn pick_lease_plug_cell(
     given_up: &HashSet<(i32, i32, i32)>,
     pose: &Pose,
     stick: Option<(i32, i32, i32)>,
+    near_only: bool,
+    upstream: bool,
 ) -> Option<(i32, i32, i32)> {
     if let Some(c) = stick {
         if world.is_fluid(c.0, c.1, c.2)
@@ -8651,7 +9904,11 @@ fn pick_lease_plug_cell(
     }
     let (px, py, pz) = (pose.xyz[0], pose.xyz[1], pose.xyz[2]);
     let mut best: Option<(f64, (i32, i32, i32))> = None;
+    let mut running: Vec<(i32, i32, i32)> = Vec::new();
     let mut consider = |c: (i32, i32, i32)| {
+        if !near_only && world.is_fluid(c.0, c.1, c.2) && !world.is_fluid_source(c.0, c.1, c.2) {
+            running.push(c);
+        }
         if given_up.contains(&c)
             || !world.is_fluid(c.0, c.1, c.2)
             || world.find_place_support(c.0, c.1, c.2).is_none()
@@ -8661,11 +9918,21 @@ fn pick_lease_plug_cell(
         let d2 = (f64::from(c.0) + 0.5 - px).powi(2)
             + (f64::from(c.1) + 0.5 - py).powi(2)
             + (f64::from(c.2) + 0.5 - pz).powi(2);
+        // the sources first, wherever they are, then the water that falls from one, from the ground up to it: running
+        // water comes back as long as its source is there (one bot plugged 300 cells of it again and again for four
+        // minutes, 41 sources a few blocks over it)
+        let source = world.is_fluid_source(c.0, c.1, c.2);
+        let under_source = || {
+            (1..=16)
+                .take_while(|k| world.is_fluid(c.0, c.1 + k, c.2))
+                .any(|k| world.is_fluid_source(c.0, c.1 + k, c.2))
+        };
         let score = d2
-            - if world.is_fluid_source(c.0, c.1, c.2) {
-                20.0
-            } else {
-                0.0
+            - match (near_only, source) {
+                (true, true) => 20.0,
+                (false, true) => 2e6,
+                (false, false) if under_source() => 1e6,
+                _ => 0.0,
             };
         if best.is_none_or(|b| score < b.0 || (score == b.0 && c < b.1)) {
             best = Some((score, c));
@@ -8696,6 +9963,115 @@ fn pick_lease_plug_cell(
                         }
                     }
                 }
+            }
+        }
+    }
+    let at_source = best.is_some_and(|(_, c)| world.is_fluid_source(c.0, c.1, c.2));
+    if upstream && !near_only && !at_source {
+        if let Some(c) = source_upstream(world, boxes, given_up, pose, running) {
+            return Some(c);
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Whether a walk leads to one of these cells.
+fn way_to_any(world: &World, start: (i32, i32, i32), cells: &HashSet<(i32, i32, i32)>) -> bool {
+    movement::find_path(
+        world,
+        start,
+        |x, y, z| cells.contains(&(x, y, z)),
+        |_, _, _| 0,
+        8000,
+    )
+    .is_some_and(|p| cells.contains(p.last().unwrap_or(&start)))
+}
+
+/// The way out of the water to the nearest dry cell with ground under it, within 4 blocks of the boxes.
+fn shore_path(
+    world: &World,
+    boxes: &[Box3],
+    start: (i32, i32, i32),
+) -> Option<Vec<(i32, i32, i32)>> {
+    let dry = |x: i32, y: i32, z: i32| {
+        near_boxes(boxes, (x, y, z), 4)
+            && world.is_solid(x, y - 1, z)
+            && !world.is_fluid(x, y, z)
+            && !world.is_fluid(x, y + 1, z)
+    };
+    movement::find_path(world, start, dry, |_, _, _| 0, 800).filter(|p| !p.is_empty())
+}
+
+/// How far outside its boxes a job plugs the sources that run into it.
+const UPSTREAM: i32 = 8;
+
+/// Within so many blocks of the boxes, beside or over them.
+fn near_boxes(boxes: &[Box3], c: (i32, i32, i32), r: i32) -> bool {
+    boxes.iter().any(|b| {
+        (b.x - r..=b.east + r).contains(&c.0)
+            && (b.y - 1..=b.top + r).contains(&c.1)
+            && (b.z - r..=b.south + r).contains(&c.2)
+    })
+}
+
+/// The nearest source that feeds the running fluid of a section, looked for upstream (sideways and up) as far as 8
+/// blocks outside the boxes. Only sources that run out are found, never the inside of a lake,
+/// none on kept land or in the area of another job, and none at all where more than 40 run in (a sea, a river). Without it a pool two
+/// blocks beside the job ran back in for good, and two bots plugged the floor of the pit over and over for 5 minutes.
+fn source_upstream(
+    world: &World,
+    boxes: &[Box3],
+    given_up: &HashSet<(i32, i32, i32)>,
+    pose: &Pose,
+    mut open: Vec<(i32, i32, i32)>,
+) -> Option<(i32, i32, i32)> {
+    let near = |c, r| near_boxes(boxes, c, r);
+    let mut leaks = 0;
+    // two of them out of reach for a minute each: enough, plug what runs in
+    let missed = given_up
+        .iter()
+        .filter(|&&c| !near(c, 1) && world.is_fluid_source(c.0, c.1, c.2))
+        .count();
+    if open.is_empty() || missed >= 2 {
+        return None;
+    }
+    let mut seen: HashSet<(i32, i32, i32)> = open.iter().copied().collect();
+    let mut best: Option<(f64, (i32, i32, i32))> = None;
+    while let Some((x, y, z)) = open.pop() {
+        for c in [
+            (x, y + 1, z),
+            (x + 1, y, z),
+            (x - 1, y, z),
+            (x, y, z + 1),
+            (x, y, z - 1),
+        ] {
+            if !world.is_fluid(c.0, c.1, c.2) || !near(c, UPSTREAM) || !seen.insert(c) {
+                continue;
+            }
+            if !world.is_fluid_source(c.0, c.1, c.2) {
+                if seen.len() < 4000 {
+                    open.push(c);
+                }
+                continue;
+            }
+            leaks += 1;
+            if leaks > 40 {
+                return None;
+            }
+            if world.foreign.iter().any(|b| b.covers(c.0, c.1, c.2)) {
+                continue;
+            }
+            if given_up.contains(&c)
+                || world.is_protected(c.0, c.1, c.2)
+                || world.find_place_support(c.0, c.1, c.2).is_none()
+            {
+                continue;
+            }
+            let d2 = (f64::from(c.0) + 0.5 - pose.xyz[0]).powi(2)
+                + (f64::from(c.1) + 0.5 - pose.xyz[1]).powi(2)
+                + (f64::from(c.2) + 0.5 - pose.xyz[2]).powi(2);
+            if best.is_none_or(|b| d2 < b.0 || (d2 == b.0 && c < b.1)) {
+                best = Some((d2, c));
             }
         }
     }
@@ -9145,6 +10521,54 @@ pub fn fast_from_env() -> Option<bool> {
     std::env::var("MANHATTAN_FAST").ok().map(|v| v != "0")
 }
 
+type JobAreas = HashMap<String, Vec<Vec<Box3>>>;
+
+/// The areas of every project a bot of this process has been given, by the project's hash.
+fn job_areas() -> &'static std::sync::Mutex<JobAreas> {
+    static AREAS: std::sync::OnceLock<std::sync::Mutex<JobAreas>> = std::sync::OnceLock::new();
+    AREAS.get_or_init(Default::default)
+}
+
+fn note_areas(hash: &str, project: &Project) {
+    let areas = project
+        .places
+        .areas
+        .values()
+        .map(|a| a.iter().map(|b| Box3::from_bounds(*b)).collect())
+        .collect();
+    if let Ok(mut m) = job_areas().lock() {
+        m.insert(hash.to_owned(), areas);
+    }
+}
+
+/// The boxes of all areas but the one these boxes are part of.
+fn other_areas(own: &[Box3]) -> Vec<Box3> {
+    let meets = |a: &Box3| {
+        own.iter().any(|b| {
+            a.x <= b.east
+                && b.x <= a.east
+                && a.y <= b.top
+                && b.y <= a.top
+                && a.z <= b.south
+                && b.z <= a.south
+        })
+    };
+    job_areas().lock().map_or_else(
+        |_| Vec::new(),
+        |m| {
+            m.values()
+                .flatten()
+                .filter(|a| !a.iter().any(meets))
+                .flatten()
+                .copied()
+                .collect()
+        },
+    )
+}
+
+/// A bot has begun to dig: the tests count from here, a slow server start does not shift what they do.
+pub static DUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Turns fast mode on or off for every bot of this process, the running ones from their next tick.
 pub fn set_fast(on: bool) {
     FAST.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -9405,6 +10829,78 @@ mod tests {
     }
 
     #[test]
+    fn a_body_swims_among_water_plants() {
+        for (name, wet) in [
+            ("water", true),
+            ("tall_seagrass", true),
+            ("kelp_plant", true),
+            ("sea_pickle", false),
+            ("lava", false),
+            ("short_grass", false),
+        ] {
+            let info = (0..40_000)
+                .map(registry::block_info)
+                .find(|b| b.name == name)
+                .unwrap();
+            assert_eq!(info.is_wet(), wet, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_shovel_is_fetched_when_that_is_quicker() {
+        // a section of dirt by hand, 14 ticks a block more than with a shovel
+        assert!(trip_pays(1500 * 14, 150.0));
+        // a few blocks, or chests far away
+        assert!(!trip_pays(60 * 14, 150.0));
+        assert!(!trip_pays(1500 * 14, 2000.0));
+    }
+
+    #[test]
+    fn a_sword_counts_for_cobwebs() {
+        let web = crate::registry::find_block_by_name("cobweb")
+            .unwrap()
+            .start_id;
+        let dirt = crate::registry::find_block_by_name("dirt")
+            .unwrap()
+            .start_id;
+        let sword = crate::registry::find_item_by_name("iron_sword").unwrap().id;
+        let ticks =
+            |state, tool| crate::registry::break_ticks(state, tool, 0, None, None, true, false);
+        assert!(ticks(web, None) >= 400 && ticks(web, Some(sword)) <= 10);
+        assert_eq!(ticks(dirt, None), ticks(dirt, Some(sword)));
+    }
+
+    #[test]
+    fn its_own_pillar_is_cleared_last() {
+        let own: HashSet<_> = [(0, 60, 0)].into();
+        let (pillar, left) = ((0, 60, 0, 1), (3, 68, 0, 1));
+        assert_eq!(without_own(vec![pillar, left], &own), vec![left]);
+        assert_eq!(without_own(vec![pillar], &own), vec![pillar]);
+    }
+
+    #[test]
+    fn it_stays_with_a_bed_until_it_has_tried_it() {
+        let (a, b, c) = ([0, 64, 0], [3, 64, 0], [9, 64, 0]);
+        // a tried: b is next, and stays next when the walk there makes c the nearer one
+        assert_eq!(next_bed(&[a, b, c], &[a], None), b);
+        assert_eq!(next_bed(&[c, b, a], &[a], Some(b)), b);
+        assert_eq!(next_bed(&[b, a, c], &[a, b], None), c);
+        // the bed it was on its way to is gone
+        assert_eq!(next_bed(&[a, c], &[a], Some(b)), c);
+    }
+
+    #[test]
+    fn a_sections_drops_are_the_ones_in_it_and_right_beside_it() {
+        let b = Box3::from_bounds([0, 60, 0, 15, 69, 15]);
+        for at in [[8.5, 64.0, 8.5], [-1.5, 60.0, 8.0], [17.9, 57.1, 15.0]] {
+            assert!(drop_belongs(&b, at), "{at:?}");
+        }
+        for at in [[-2.1, 60.0, 8.0], [8.0, 55.9, 8.0], [8.0, 60.0, 18.1]] {
+            assert!(!drop_belongs(&b, at), "{at:?}");
+        }
+    }
+
+    #[test]
     fn hurried_digs_stop_when_the_server_takes_them() {
         // (ticks passed + 1) * progress >= 0.7, and not a tick earlier
         for p in [0.95f32, 0.755, 0.7, 0.69, 0.35, 0.1778, 0.05, 0.004] {
@@ -9418,6 +10914,18 @@ mod tests {
 
     #[test]
     fn near_segment_sees_a_bot_in_the_line_of_fire() {
+        assert!(!super::near_segment(
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.3, 0.0, 1.0],
+            1.3
+        ));
+        assert!(super::near_segment(
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.3
+        ));
         assert!(super::near_segment(
             [0.0, 0.0, 0.0],
             [10.0, 0.0, 0.0],
@@ -9492,6 +11000,219 @@ mod tests {
             }
         }
         world
+    }
+
+    #[test]
+    fn a_source_is_plugged_before_the_water_that_runs_from_it() {
+        let mut world = world_with_floor();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        let floor = -61;
+        let (source, flow) = ((6, floor + 1, 6), (1, floor + 1, 1));
+        world.set_block(source.0, source.1, source.2, water);
+        world.set_block(flow.0, flow.1, flow.2, water + 3);
+        let b = Box3 {
+            x: 0,
+            y: floor + 1,
+            z: 0,
+            east: 7,
+            top: floor + 4,
+            south: 7,
+        };
+        let mut pose = Pose::default();
+        pose.xyz = [0.5, f64::from(floor + 1), 0.5];
+        let pick = |near| {
+            super::pick_lease_plug_cell(&world, &[b], &HashSet::new(), &pose, None, near, true)
+        };
+        assert_eq!(pick(false), Some(source));
+        assert_eq!(pick(true), Some(flow));
+    }
+
+    #[test]
+    fn running_water_is_followed_to_its_source_outside_the_job() {
+        let mut world = world_with_floor();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        let y = -60;
+        // the job ends at x 5, the source lies at x 9 and runs in; another at x 12 runs nowhere near
+        for x in 4..9 {
+            world.set_block(x, y, 4, water + (9 - x) as u32);
+        }
+        world.set_block(9, y, 4, water);
+        world.set_block(12, y, 12, water);
+        let b = Box3 {
+            x: 0,
+            y,
+            z: 0,
+            east: 5,
+            top: y + 3,
+            south: 7,
+        };
+        let mut pose = Pose::default();
+        pose.xyz = [4.5, f64::from(y), 3.5];
+        let mut given_up = HashSet::new();
+        let pick = |w: &World, g: &HashSet<_>, near| {
+            super::pick_lease_plug_cell(w, &[b], g, &pose, None, near, true)
+        };
+        assert_eq!(pick(&world, &given_up, false), Some((9, y, 4)));
+        assert!(
+            pick(&world, &given_up, true).is_some_and(|c| c.0 <= 6),
+            "at hand only: no walk to it"
+        );
+        // not on kept land, not in the area of another job
+        let there = Box3 {
+            x: 9,
+            y,
+            z: 4,
+            east: 9,
+            top: y,
+            south: 4,
+        };
+        world.kept_boxes = vec![there];
+        assert!(
+            pick(&world, &given_up, false).is_some_and(|c| c.0 <= 6),
+            "protected"
+        );
+        world.kept_boxes.clear();
+        world.foreign = vec![there];
+        assert!(
+            pick(&world, &given_up, false).is_some_and(|c| c.0 <= 6),
+            "another job"
+        );
+        world.foreign.clear();
+        // the section has had its share of blocks out there
+        let c = super::pick_lease_plug_cell(&world, &[b], &given_up, &pose, None, false, false);
+        assert!(c.is_some_and(|c| c.0 <= 6), "no more upstream");
+        given_up.insert((9, y, 4));
+        assert!(
+            pick(&world, &given_up, false).is_some_and(|c| c.0 <= 6),
+            "out of reach: what runs in"
+        );
+    }
+
+    #[test]
+    fn drops_beyond_a_wall_are_no_walk_away() {
+        let mut world = world_with_floor();
+        let stone = crate::registry::find_block_by_name("stone")
+            .unwrap()
+            .start_id;
+        let y = -60;
+        let cells: HashSet<_> = [(12, y, 4), (13, y, 5)].into_iter().collect();
+        assert!(super::way_to_any(&world, (4, y, 4), &cells));
+        for a in 1..=7 {
+            for h in 0..3 {
+                for (x, z) in [(1, a), (7, a), (a, 1), (a, 7)] {
+                    world.set_block(x, y + h, z, stone);
+                }
+            }
+        }
+        assert!(!super::way_to_any(&world, (4, y, 4), &cells));
+    }
+
+    #[test]
+    fn the_way_out_of_a_pool_ends_on_dry_ground() {
+        let mut world = world_with_floor();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        let y = -60;
+        for x in 6..10 {
+            for z in 0..8 {
+                world.set_block(x, y, z, water);
+            }
+        }
+        let b = Box3 {
+            x: 0,
+            y,
+            z: 0,
+            east: 4,
+            top: y + 3,
+            south: 7,
+        };
+        let way = super::shore_path(&world, &[b], (8, y, 4)).unwrap();
+        let &(x, _, z) = way.last().unwrap();
+        assert!(
+            !world.is_fluid(x, y, z) && world.is_solid(x, y - 1, z),
+            "{way:?}"
+        );
+    }
+
+    #[test]
+    fn a_sea_beside_the_job_is_not_dammed() {
+        let mut world = world_with_floor();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        let y = -60;
+        // a shore 14 long and 4 deep that runs in over 3 blocks
+        for z in 0..14 {
+            for h in 0..4 {
+                for x in 5..9 {
+                    world.set_block(x, y + h, z, water + (9 - x) as u32);
+                }
+                for x in 9..14 {
+                    world.set_block(x, y + h, z, water);
+                }
+            }
+        }
+        let b = Box3 {
+            x: 0,
+            y,
+            z: 0,
+            east: 5,
+            top: y + 3,
+            south: 13,
+        };
+        let mut pose = Pose::default();
+        pose.xyz = [4.5, f64::from(y), 3.5];
+        let c =
+            super::pick_lease_plug_cell(&world, &[b], &HashSet::new(), &pose, None, false, true);
+        assert!(c.is_some_and(|c| c.0 <= 6), "{c:?}");
+    }
+
+    #[test]
+    fn plugging_outside_the_job_digs_only_in_the_job() {
+        let mut world = world_with_floor();
+        let b = Box3 {
+            x: 0,
+            y: -61,
+            z: 0,
+            east: 5,
+            top: -58,
+            south: 7,
+        };
+        assert!(!world.is_kept(7, -61, 4));
+        world.dig_only = Some(vec![b]);
+        assert!(world.is_kept(7, -61, 4) && !world.is_kept(5, -61, 4));
+    }
+
+    #[test]
+    fn the_areas_of_other_jobs_are_known() {
+        let at = |x: i32| Box3 {
+            x,
+            y: 0,
+            z: 900_000,
+            east: x + 9,
+            top: 9,
+            south: 900_009,
+        };
+        super::job_areas()
+            .lock()
+            .unwrap()
+            .insert("own".into(), vec![vec![at(0), at(10)], vec![at(40)]]);
+        super::job_areas()
+            .lock()
+            .unwrap()
+            .insert("other".into(), vec![vec![at(60)]]);
+        let mut x: Vec<i32> = super::other_areas(&[at(0)])
+            .iter()
+            .filter(|b| b.z == 900_000)
+            .map(|b| b.x)
+            .collect();
+        x.sort_unstable();
+        assert_eq!(x, [40, 60]);
     }
 
     #[test]
