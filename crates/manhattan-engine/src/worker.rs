@@ -880,6 +880,8 @@ struct WorkerState {
     /// The next try to get out of a pool beside the job, and whether it is on its way out.
     ashore_until: u64,
     ashore_walk: bool,
+    /// the block it may dig though its own water is beside it (see `only_own_water`)
+    wade: Option<(i32, i32, i32)>,
     /// The climb's highest feet y and the tick it got there.
     reach_pillar_rise: (i32, u64),
     /// The reach search found nothing while the bot stood on a block it placed (a pillar top).
@@ -1130,6 +1132,7 @@ impl WorkerState {
             plug_far_until: 0,
             ashore_until: 0,
             ashore_walk: false,
+            wade: None,
             reach_pillar_rise: (i32::MIN, 0),
             moved_at: ([0.0; 3], 0),
             reach_search_after: 0,
@@ -3117,6 +3120,7 @@ impl WorkerState {
             && !pond_log
             && !own_in_basin
             && !self.shut_in(target)
+            && self.wade != Some(target)
             && self.world.touches_fluid_side_or_top(bx, by, bz)
         {
             if let Some(old) = self.pending_break.take() {
@@ -3415,6 +3419,21 @@ impl WorkerState {
         Ok(DigResult::Breaking)
     }
 
+    /// Gravel or sand has come down on the bot and it stands in it: that dug away first. Its pillar's cell counted as built
+    /// (it is solid) and it waited 50 s to rise, then suffocated under the next one. True when it used the tick.
+    async fn dig_free(&mut self, tx_wire: &mut WireWriter) -> Result<bool> {
+        let Some(c) = buried_in(&self.world, self.pose.xyz) else {
+            return Ok(false);
+        };
+        let r = self.drive_break(tx_wire, c).await?;
+        if self.tick_num % 20 == 0 {
+            crate::ledger::emit(
+                json!({"event":"dig_free","worker":self.name,"cell":[c.0,c.1,c.2],"pos":self.pose.xyz,"result":format!("{r:?}")}),
+            );
+        }
+        Ok(matches!(r, DigResult::Breaking | DigResult::Done))
+    }
+
     /// Lava has run onto the bot: drop everything and step to the nearest cell clear of it. True while it burns.
     async fn leave_lava(&mut self, tx_wire: &mut WireWriter) -> Result<bool> {
         let [x, y, z] = self.pose.xyz;
@@ -3507,6 +3526,9 @@ impl WorkerState {
     /// Under water: swim up, and short of air mine the block over the head. True when it used the tick.
     async fn drown_guard(&mut self, tx_wire: &mut WireWriter) -> Result<bool> {
         if self.leave_lava(tx_wire).await? {
+            return Ok(true);
+        }
+        if self.dig_free(tx_wire).await? {
             return Ok(true);
         }
         let feet = self.pose.block_pos();
@@ -8658,6 +8680,9 @@ impl WorkerState {
             } else {
                 None
             };
+            let step_shut = (to_break.is_none() && target[1] > here.1)
+                .then(|| step_up_shut(&self.world, here, feet))
+                .flatten();
             let under = (here.0, here.1 - 1, here.2);
             let wet_under = (ahead_x, ahead_z) == (0, 0)
                 && target[1] < here.1
@@ -8667,14 +8692,33 @@ impl WorkerState {
                     .world
                     .touches_fluid_side_or_top(under.0, under.1, under.2);
             if let Some(block_pos) = to_break {
-                let r = self.drive_break(tx_wire, block_pos).await?;
+                // wet only from the water it stands in, which it cannot block off: it stood there for 45 s
+                self.wade = Some(block_pos)
+                    .filter(|&b| only_own_water(&self.world, self.pose.block_pos(), b));
+                let r = self.drive_break(tx_wire, block_pos).await;
+                self.wade = None;
+                let r = r?;
                 branch = format!("carve {block_pos:?} {r:?}");
                 if matches!(r, DigResult::Wet) {
                     // not with the water behind it: that blocked off first (it stood before the block until it gave up)
-                    branch = format!(
-                        "dry_off {block_pos:?} {:?}",
-                        self.dry_off(tx_wire, block_pos).await?
-                    );
+                    let dry = self.dry_off(tx_wire, block_pos).await?;
+                    branch = format!("dry_off {block_pos:?} {dry:?}");
+                }
+            } else if let Some(shut) = step_shut {
+                // the step up needs a block away that it may not dig (lava behind it): it stepped at it for 95 s. Up on a
+                // block of its own, or what runs in behind it blocked off
+                let cell = self.pillar_target_cell(here.0, here.2);
+                let open = !self.world.is_solid(here.0, here.1 + 2, here.2) && cell.1 >= here.1 - 1;
+                let r = if open && self.inv.has_placeable_block(None) {
+                    self.try_place_block(tx_wire, cell, None).await?
+                } else {
+                    PlaceOutcome::NoBlocks
+                };
+                branch = format!("over {shut:?} {r:?}");
+                if matches!(r, PlaceOutcome::Placed) {
+                    self.pillar_cells.insert(cell);
+                } else if !matches!(r, PlaceOutcome::NeedJumpWait | PlaceOutcome::Cooldown) {
+                    branch = format!("dry_off {shut:?} {:?}", self.dry_off(tx_wire, shut).await?);
                 }
             } else if wet_under {
                 branch = format!(
@@ -8751,7 +8795,14 @@ impl WorkerState {
                         .await?;
                     branch = format!("ledge_down {r:?}");
                 } else {
-                    branch = format!("step_in ledge {step:?}");
+                    // no floor, no safe way down and no other way tried: a floor block there, stepped on next (dug out of
+                    // the ground over a deep pit, a bot stood on its ledge for the whole 5 minutes)
+                    let floor = (step.0, step.1 - 1, step.2);
+                    let r = self.try_place_block(tx_wire, floor, None).await?;
+                    if matches!(r, PlaceOutcome::Placed) {
+                        self.bridge_step = Some((floor, self.tick_num + 60));
+                    }
+                    branch = format!("step_in ledge {step:?} {r:?}");
                 }
             } else {
                 branch = format!("carve_nothing head={head:?} feet={feet:?}");
@@ -9975,6 +10026,45 @@ fn pick_lease_plug_cell(
     best.map(|b| b.1)
 }
 
+/// Whether the only fluid at the sides and the top of a block beside the bot is the water in the bot's own two cells.
+/// Never a block of the floor: that would let the water down.
+fn only_own_water(world: &World, me: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
+    let own = |c: (i32, i32, i32)| (c.0, c.2) == (me.0, me.2) && (0..=1).contains(&(c.1 - me.1));
+    b.1 >= me.1
+        && [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)]
+            .into_iter()
+            .map(|(dx, dy, dz)| (b.0 + dx, b.1 + dy, b.2 + dz))
+            .filter(|c| world.is_fluid(c.0, c.1, c.2))
+            .all(|c| own(c) && world.is_water(c.0, c.1, c.2))
+}
+
+/// The gravel or sand the bot stands in: over its eyes first, then at its feet.
+fn buried_in(world: &World, at: [f64; 3]) -> Option<(i32, i32, i32)> {
+    let (x, z) = (at[0].floor() as i32, at[2].floor() as i32);
+    [at[1] + 1.62, at[1]]
+        .into_iter()
+        .map(|y| (x, y.floor() as i32, z))
+        .find(|c| world.is_solid(c.0, c.1, c.2) && world.is_falling(c.0, c.1, c.2))
+}
+
+/// What is in the way of a step up onto the block at `feet`, beside `here`: there, over there, or over its own head.
+fn step_up_shut(
+    world: &World,
+    here: (i32, i32, i32),
+    feet: (i32, i32, i32),
+) -> Option<(i32, i32, i32)> {
+    if !world.is_solid(feet.0, feet.1, feet.2) {
+        return None;
+    }
+    [
+        (feet.0, feet.1 + 1, feet.2),
+        (feet.0, feet.1 + 2, feet.2),
+        (here.0, here.1 + 2, here.2),
+    ]
+    .into_iter()
+    .find(|c| world.is_solid(c.0, c.1, c.2))
+}
+
 /// Whether a walk leads to one of these cells.
 fn way_to_any(world: &World, start: (i32, i32, i32), cells: &HashSet<(i32, i32, i32)>) -> bool {
     movement::find_path(
@@ -11090,6 +11180,160 @@ mod tests {
             pick(&world, &given_up, false).is_some_and(|c| c.0 <= 6),
             "out of reach: what runs in"
         );
+    }
+
+    #[test]
+    fn gravel_that_came_down_on_the_bot_is_dug_first() {
+        let mut world = world_with_floor();
+        let id = |n: &str| crate::registry::find_block_by_name(n).unwrap().start_id;
+        assert_eq!(super::buried_in(&world, [4.5, -60.0, 4.5]), None);
+        world.set_block(4, -61, 4, id("gravel"));
+        assert_eq!(super::buried_in(&world, [4.5, -60.0, 4.5]), None);
+        world.set_block(4, -60, 4, id("gravel"));
+        assert_eq!(
+            super::buried_in(&world, [4.5, -60.0, 4.5]),
+            Some((4, -60, 4))
+        );
+        world.set_block(4, -59, 4, id("sand"));
+        assert_eq!(
+            super::buried_in(&world, [4.5, -60.0, 4.5]),
+            Some((4, -59, 4))
+        );
+        // (a stair or a path it stands in is no burial)
+        world.set_block(5, -60, 4, id("stone"));
+        assert_eq!(super::buried_in(&world, [5.5, -60.0, 4.5]), None);
+    }
+
+    #[test]
+    fn the_water_it_stands_in_does_not_hold_the_bot() {
+        let mut world = world_with_floor();
+        let id = |n: &str| crate::registry::find_block_by_name(n).unwrap().start_id;
+        let (me, side) = ((4, -60, 4), (5, -60, 4));
+        world.set_block(4, -60, 4, id("water"));
+        world.set_block(5, -60, 4, id("stone"));
+        assert!(super::only_own_water(&world, me, side));
+        // not the floor, not with other water behind it, never with lava
+        assert!(!super::only_own_water(&world, me, (4, -61, 4)));
+        world.set_block(6, -60, 4, id("water"));
+        assert!(!super::only_own_water(&world, me, side));
+        world.set_block(6, -60, 4, 0);
+        world.set_block(4, -60, 4, id("lava"));
+        assert!(!super::only_own_water(&world, me, side));
+    }
+
+    /// What a bot does on a one-block ledge high over the ground, on its way west with bridging off: the block it placed.
+    async fn off_the_ledge(
+        blocks: bool,
+        change: impl FnOnce(&mut World),
+    ) -> Option<(i32, i32, i32)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let _server = listener.accept().await.unwrap();
+        let mut wire = super::WireWriter {
+            compression: None,
+            enc: None,
+            tx: client.into_split().1,
+        };
+        let stone = crate::registry::find_block_by_name("stone")
+            .unwrap()
+            .start_id;
+        let mut bot = super::WorkerState::new(
+            "ledge",
+            &super::BotRunConfig {
+                host: "localhost".into(),
+                port: 25565,
+                identity: super::BotIdentity::Offline {
+                    username: "ledge".into(),
+                },
+                mode: Default::default(),
+                tags: Vec::new(),
+            },
+            None,
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
+        bot.world = world_with_floor();
+        bot.world.set_block(4, -21, 4, stone);
+        bot.world.set_block(4, -18, 4, stone);
+        change(&mut bot.world);
+        bot.pose.xyz = [4.5, -20.0, 4.5];
+        bot.stepper.on_ground = true;
+        bot.health = 20.0;
+        if blocks {
+            let item_id = crate::registry::find_item_by_name("cobblestone")
+                .unwrap()
+                .id;
+            bot.inv.slots[36] = Some(crate::inventory::SlotItem {
+                item_id,
+                count: 8,
+                efficiency: 0,
+            });
+        }
+        bot.unstick_toward(&mut wire, [1, -20, 4], false, false)
+            .await
+            .unwrap();
+        assert!(bot.pending_places.len() <= 1);
+        bot.pending_places.first().map(|p| p.target)
+    }
+
+    #[tokio::test]
+    async fn a_ledge_gets_a_floor_block_only_with_no_other_way_off() {
+        let stone = crate::registry::find_block_by_name("stone")
+            .unwrap()
+            .start_id;
+        let floor = (3, -21, 4);
+        assert_eq!(off_the_ledge(true, |_| {}).await, Some(floor));
+        // a floor two under the step, a drop it survives, ground close under its own block: no block
+        assert_eq!(
+            off_the_ledge(true, |w| {
+                w.set_block(3, -23, 4, stone);
+            })
+            .await,
+            None
+        );
+        assert_eq!(
+            off_the_ledge(true, |w| {
+                w.set_block(3, -30, 4, stone);
+            })
+            .await,
+            None
+        );
+        assert_eq!(
+            off_the_ledge(true, |w| {
+                w.set_block(4, -23, 4, stone);
+            })
+            .await,
+            None
+        );
+        // never on protected or locked land, and none without blocks
+        let kept = Box3 {
+            x: 3,
+            y: -64,
+            z: 4,
+            east: 3,
+            top: 300,
+            south: 4,
+        };
+        assert_eq!(
+            off_the_ledge(true, |w| w.kept_boxes = vec![kept]).await,
+            None
+        );
+        assert_eq!(off_the_ledge(false, |_| {}).await, None);
+    }
+
+    #[test]
+    fn a_step_up_behind_a_block_is_shut() {
+        let mut world = world_with_floor();
+        let stone = crate::registry::find_block_by_name("stone")
+            .unwrap()
+            .start_id;
+        let (here, feet) = ((4, -60, 4), (5, -60, 4));
+        assert_eq!(super::step_up_shut(&world, here, feet), None);
+        world.set_block(5, -60, 4, stone);
+        assert_eq!(super::step_up_shut(&world, here, feet), None);
+        world.set_block(5, -59, 4, stone);
+        assert_eq!(super::step_up_shut(&world, here, feet), Some((5, -59, 4)));
     }
 
     #[test]
