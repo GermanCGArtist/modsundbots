@@ -487,16 +487,39 @@ pub fn init(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
 fn lock_repo(
     root: &Path,
     allow_repair_marker: bool,
     wait: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<File> {
+    lock_repo_with_mode(root, LockMode::Exclusive, allow_repair_marker, wait, cancel)
+}
+
+pub(crate) fn lock_repo_with_mode(
+    root: &Path,
+    mode: LockMode,
+    allow_repair_marker: bool,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<File> {
     let marker = root.join("SOHO");
-    let mut lock = match File::options().read(true).write(true).open(&marker) {
+    let mut lock = match match mode {
+        LockMode::Shared => File::options().read(true).open(&marker),
+        LockMode::Exclusive => File::options().read(true).write(true).open(&marker),
+    } {
         Ok(f) => f,
-        Err(err) if allow_repair_marker && err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err)
+            if matches!(mode, LockMode::Exclusive)
+                && allow_repair_marker
+                && err.kind() == std::io::ErrorKind::NotFound =>
+        {
             let valid = root
                 .read_dir()?
                 .filter_map(Result::ok)
@@ -532,7 +555,11 @@ fn lock_repo(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             bail!("cancelled");
         }
-        match fs2::FileExt::try_lock_exclusive(&lock) {
+        let locked = match mode {
+            LockMode::Shared => fs2::FileExt::try_lock_shared(&lock),
+            LockMode::Exclusive => fs2::FileExt::try_lock_exclusive(&lock),
+        };
+        match locked {
             Ok(()) => break,
             Err(err) if is_lock_contention(&err) => {
                 if Instant::now() >= deadline {
@@ -548,12 +575,12 @@ fn lock_repo(
             }
         }
     }
-    // On Windows a second handle cannot read a locked range, even in this process.
+    // On Windows a second handle cannot read an exclusively locked range, even in this process.
     use std::io::Seek;
     lock.seek(std::io::SeekFrom::Start(0))?;
     let mut version = Vec::new();
     lock.read_to_end(&mut version)?;
-    if allow_repair_marker && version.is_empty() {
+    if matches!(mode, LockMode::Exclusive) && allow_repair_marker && version.is_empty() {
         lock.write_all(b"1")?;
         lock.sync_all()?;
     } else {
@@ -564,7 +591,17 @@ fn lock_repo(
 
 /// List snapshots and total disk usage in a Soho repository.
 pub fn list(root: &Path) -> Result<RepoStats> {
-    let _lock = lock_repo(root, false, Duration::from_secs(5), None)?;
+    list_with_cancel(root, Duration::from_secs(60), None)
+}
+
+/// List snapshots and total disk usage in a Soho repository using a shared read lock,
+/// waiting up to `wait` for any active writer to finish.
+pub fn list_with_cancel(
+    root: &Path,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<RepoStats> {
+    let _lock = lock_repo_with_mode(root, LockMode::Shared, false, wait, cancel)?;
     let dirs = generations(root)?;
     let generation_count = dirs.len();
     let (mut snapshots, damaged): (Vec<SnapSummary>, Vec<String>) =

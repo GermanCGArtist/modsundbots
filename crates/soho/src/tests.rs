@@ -262,7 +262,28 @@ fn lock_repo_waits_for_release_and_honors_cancel() -> Result<()> {
     let cancelled = AtomicBool::new(true);
     let err = lock_repo(&repo, false, Duration::from_secs(5), Some(&cancelled)).unwrap_err();
     assert!(err.to_string().contains("cancelled"));
+    let err = list_with_cancel(&repo, Duration::from_secs(5), Some(&cancelled)).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
     drop(lock);
+
+    // Concurrent shared read locks must coexist, while excluding writers.
+    let shared_a =
+        lock_repo_with_mode(&repo, LockMode::Shared, false, Duration::from_secs(5), None)?;
+    let shared_b =
+        lock_repo_with_mode(&repo, LockMode::Shared, false, Duration::from_secs(5), None)?;
+    assert_eq!(
+        list_with_cancel(&repo, Duration::from_secs(1), None)?
+            .snapshots
+            .len(),
+        0
+    );
+    let writer_err = lock_repo(&repo, false, Duration::from_millis(200), None).unwrap_err();
+    assert!(
+        writer_err.to_string().contains("busy"),
+        "unexpected err: {writer_err}"
+    );
+    drop(shared_a);
+    drop(shared_b);
 
     fs::remove_dir_all(root)?;
     Ok(())
@@ -358,6 +379,13 @@ fn read_only_repo_api_reads_files_and_chunks() -> Result<()> {
     )?;
 
     let repo = Repo::open(&repo_dir)?;
+    // Repo::open keeps only a shared read lock after indexing, so list() must not block.
+    assert_eq!(
+        list_with_cancel(&repo_dir, Duration::from_millis(200), None)?
+            .snapshots
+            .len(),
+        1
+    );
     let ids: Vec<&str> = repo.ids().collect();
     assert_eq!(ids, vec!["Day_01"]);
 

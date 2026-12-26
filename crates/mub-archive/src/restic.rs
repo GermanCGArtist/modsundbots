@@ -143,6 +143,16 @@ pub async fn list_snapshots(
     cfg: &ArchiveRepoConfig,
     source: RepoSource,
 ) -> Result<Vec<ArchiveSnapshot>> {
+    list_snapshots_with_cancel(tools_dir, cfg, source, None).await
+}
+
+/// Like [`list_snapshots`], but stops waiting for a local Soho lock when `cancel` is set.
+pub(crate) async fn list_snapshots_with_cancel(
+    tools_dir: &Path,
+    cfg: &ArchiveRepoConfig,
+    source: RepoSource,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<ArchiveSnapshot>> {
     if cfg.engine == ArchiveEngine::Soho {
         if source == RepoSource::GoogleDrive {
             return Err(MubError::Launch(
@@ -153,10 +163,23 @@ pub async fn list_snapshots(
             .local_repo_path
             .clone()
             .ok_or_else(|| MubError::Launch("No local repository path configured.".into()))?;
-        let stats = tokio::task::spawn_blocking(move || soho::list(&local_repo))
-            .await
-            .map_err(|e| MubError::Launch(format!("Soho list task failed: {e}")))?
-            .map_err(|e| MubError::Launch(format!("Soho list failed: {e}")))?;
+        let stats = tokio::task::spawn_blocking(move || {
+            soho::list_with_cancel(
+                &local_repo,
+                std::time::Duration::from_secs(60),
+                cancel.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| MubError::Launch(format!("Soho list task failed: {e}")))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg == "cancelled" {
+                MubError::ArchiveCancelled
+            } else {
+                MubError::Launch(format!("Soho list failed: {msg}"))
+            }
+        })?;
         return Ok(soho_stats_to_snapshots(&stats));
     }
     let target = cfg.target_for(source)?;

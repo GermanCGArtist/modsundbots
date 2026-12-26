@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::index::build_index;
 use crate::mapped::map_load;
 use crate::restore::{Reader, assemble};
-use crate::{Entry, H, Snap, Store, hash, lock_repo, meta};
+use crate::{Entry, H, LockMode, Snap, Store, hash, lock_repo, lock_repo_with_mode, meta};
 
 /// BLAKE3 of some content.
 pub type Hash = [u8; 32];
@@ -139,12 +139,28 @@ impl Repo {
     /// Open a repository for reading. Builds or refreshes the optional lookup index
     /// (`soho index`) if it is missing or older than the newest snapshot.
     pub fn open(root: &Path) -> Result<Self> {
-        let lock = lock_repo(root, false, Duration::from_secs(10), None)?;
-        let (st, names) = match map_load(root) {
-            Ok(x) => x,
-            Err(_) => {
-                build_index(root)?;
-                map_load(root)?
+        let mut attempts = 0;
+        let (lock, (st, names)) = loop {
+            let lock =
+                lock_repo_with_mode(root, LockMode::Shared, false, Duration::from_secs(60), None)?;
+            match map_load(root) {
+                Ok(loaded) => break (lock, loaded),
+                Err(_) => {
+                    drop(lock);
+                    let ex_lock = lock_repo(root, false, Duration::from_secs(60), None)?;
+                    match map_load(root) {
+                        Ok(loaded) if attempts >= 2 => break (ex_lock, loaded),
+                        Ok(_) => {}
+                        Err(_) => {
+                            build_index(root)?;
+                            if attempts >= 2 {
+                                break (ex_lock, map_load(root)?);
+                            }
+                        }
+                    }
+                    drop(ex_lock);
+                    attempts += 1;
+                }
             }
         };
         let ids = names

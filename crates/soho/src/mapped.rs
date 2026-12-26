@@ -101,7 +101,7 @@ pub(crate) fn compile_map(root: &Path) -> Result<()> {
 
 pub(crate) fn map_load(root: &Path) -> Result<(Store, Vec<(String, String)>)> {
     let f = File::open(root.join(MAP_NAME))?;
-    // The exclusive repo lock prevents replacement by other Soho commands.
+    // A shared or exclusive repo lock prevents replacement by other Soho commands.
     let bytes = unsafe { memmap2::Mmap::map(&f)? };
     let n = bytes.len().checked_sub(32).context("short index")?;
     ensure!(hash(&bytes[..n]) == bytes[n..], "bad index checksum");

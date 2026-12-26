@@ -1328,19 +1328,34 @@ pub async fn download_and_archive_from_sftp(
         } else {
             super::super::RepoSource::GoogleDrive
         };
-        let mut existing_day_tags =
-            match super::super::list_snapshots(&tools_dir, &cfg, source).await {
-                Ok(snapshots) => snapshots
-                    .into_iter()
-                    .filter_map(|s| s.day_tag)
-                    .collect::<HashSet<_>>(),
-                Err(error) => {
-                    let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
-                        "SFTP archive could not read the destination timeline: {error}"
-                    )));
-                    return;
-                }
-            };
+        let mut existing_day_tags = match super::super::restic::list_snapshots_with_cancel(
+            &tools_dir,
+            &cfg,
+            source,
+            Some(Arc::clone(&cancel)),
+        )
+        .await
+        {
+            Ok(snapshots) => snapshots
+                .into_iter()
+                .filter_map(|s| s.day_tag)
+                .collect::<HashSet<_>>(),
+            Err(MubError::ArchiveCancelled) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Completed {
+                    processed: 0,
+                    total_raw: 0,
+                    total_packed_added: 0,
+                    cancelled: true,
+                });
+                return;
+            }
+            Err(error) => {
+                let _ = progress_tx.send(ArchiveProgressEvent::Error(format!(
+                    "SFTP archive could not read the destination timeline: {error}"
+                )));
+                return;
+            }
+        };
         let ordered = ordered_remote_paths(remote_paths);
         let total_remote = ordered.len();
         let mut total_processed = 0usize;
