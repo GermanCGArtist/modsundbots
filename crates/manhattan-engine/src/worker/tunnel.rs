@@ -358,7 +358,6 @@ fn close_to(boxes: &[Box3], c: Cell, r: i32) -> Vec<Box3> {
             east: b.east.min(c.0 + r),
             top: b.top.min(c.1 + r),
             south: b.south.min(c.2 + r),
-            ..*b
         })
         .filter(|b| b.x <= b.east && b.y <= b.top && b.z <= b.south)
         .collect()

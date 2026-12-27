@@ -499,8 +499,8 @@ fn way_out(
 ) -> Option<Vec<Pos>> {
     let ground = |x: i32, z: i32| {
         (start.1..start.1 + 160)
-            .filter(|&y| world.is_solid(x, y, z))
-            .last()
+            .rev()
+            .find(|&y| world.is_solid(x, y, z))
             .unwrap_or(start.1)
             + 1
     };
