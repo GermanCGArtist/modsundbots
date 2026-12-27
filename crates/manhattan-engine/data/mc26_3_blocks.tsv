@@ -145,8 +145,8 @@
 2367	2367	red_shrub	0	2	none	-1
 2368	2368	short_dry_grass	0	2	none	-1
 2369	2369	tall_dry_grass	0	2	none	-1
-2370	2370	seagrass	0	2	none	-1
-2371	2372	tall_seagrass	0	2	none	-1
+2370	2370	seagrass	0	4	none	-1
+2371	2372	tall_seagrass	0	4	none	-1
 2373	2384	piston	150	0	pickaxe	-1
 2385	2408	piston_head	150	0	pickaxe	-1
 2409	2409	white_wool	80	0	shears	-1
@@ -830,8 +830,8 @@
 18416	18416	green_concrete_powder	50	16	shovel	-1
 18417	18417	red_concrete_powder	50	16	shovel	-1
 18418	18418	black_concrete_powder	50	16	shovel	-1
-18419	18444	kelp	0	2	none	-1
-18445	18445	kelp_plant	0	2	none	-1
+18419	18444	kelp	0	4	none	-1
+18445	18445	kelp_plant	0	4	none	-1
 18446	18446	dried_kelp_block	50	0	hoe	-1
 18447	18458	turtle_egg	50	0	none	-1
 18459	18461	sniffer_egg	50	0	none	-1
@@ -884,7 +884,7 @@
 18648	18648	potted_bamboo	0	0	none	-1
 18649	18649	void_air	0	1	none	-1
 18650	18650	cave_air	0	1	none	-1
-18651	18652	bubble_column	0	2	none	-1
+18651	18652	bubble_column	0	4	none	-1
 18653	18732	polished_granite_stairs	150	64	pickaxe	-1
 18733	18812	smooth_red_sandstone_stairs	200	64	pickaxe	-1
 18813	18892	mossy_stone_brick_stairs	150	64	pickaxe	-1

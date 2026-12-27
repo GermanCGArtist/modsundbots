@@ -77,7 +77,8 @@ pub enum PlayerActionKind {
     ChangeDestroyDirection = 1,
     AbortDestroyBlock = 2,
     StopDestroyBlock = 3,
-    ReleaseUseItem = 5,
+    // (26.3: 4 drops the stack in hand, 5 one of it)
+    ReleaseUseItem = 6,
 }
 
 #[repr(u8)]
@@ -241,6 +242,20 @@ pub fn encode_swap_to_hotbar(state_id: i32, inv_slot: i16, hotbar_slot: i8) -> V
     out.extend(var(2)); // ContainerInput::SWAP = 2
     out.extend(var(0)); // changedSlots map len = 0
     out.push(0); // carriedItem HashedStack empty
+    out
+}
+
+/// Asks for the player's whole inventory: the server sends it after a click with an old state number, and this click
+/// (outside the window, with nothing on the cursor) does nothing else.
+pub fn encode_resync(state_id: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend(var(0)); // player containerId = 0
+    out.extend(var_i32((state_id + 1000) & 0x7fff));
+    out.extend((-999i16).to_be_bytes());
+    out.push(0); // left button
+    out.extend(var(0)); // ContainerInput::PICKUP = 0
+    out.extend(var(0)); // changedSlots map len = 0
+    out.push(0); // carriedItem empty
     out
 }
 

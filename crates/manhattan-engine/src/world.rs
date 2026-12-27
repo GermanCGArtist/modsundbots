@@ -96,7 +96,15 @@ pub struct World {
     /// The areas of other jobs: no water is plugged there.
     pub foreign: Vec<Box3>,
     /// While a source outside the job is being plugged: nothing is dug but in these boxes.
+    pub plug_only: Option<Vec<Box3>>,
+    /// Tunnel work: nothing but these boxes and the bot's own blocks is dug (`is_kept`).
     pub dig_only: Option<Vec<Box3>>,
+    /// At work in a tunnel: the lowest and highest cell to stand in by column, in the tunnel and close beside it. A bot
+    /// went up the hillside, or out by a shaft of fallen sand, and dug the top layer from there; another went down into
+    /// a cave under the floor and stood there for minutes.
+    pub roof: Option<crate::fasthash::FxHashMap<(i32, i32), (i32, i32)>>,
+    /// Blocks this bot placed to get about: pillars, steps, bridges.
+    pub own_placed: std::collections::HashSet<(i32, i32, i32)>,
 }
 
 /// A block that holds items, which would be lost or strewn about.
@@ -181,8 +189,25 @@ impl World {
             .is_some_and(|b| b.is_air() || b.is_passable())
     }
 
+    /// In a column of the tunnel being worked in, or up to 5 beside it.
+    pub fn by_tunnel(&self, x: i32, z: i32) -> bool {
+        self.roof.as_ref().is_some_and(|r| r.contains_key(&(x, z)))
+    }
+
+    pub fn off_tunnel(&self, x: i32, y: i32, z: i32) -> bool {
+        self.roof.as_ref().is_some_and(|r| {
+            r.get(&(x, z))
+                .is_some_and(|(low, top)| y < *low || y > *top)
+        })
+    }
+
     pub fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
         self.info(x, y, z).is_some_and(BlockInfo::is_solid)
+    }
+
+    /// Solid and no fence or wall: a floor to stand on.
+    pub fn holds(&self, x: i32, y: i32, z: i32) -> bool {
+        self.info(x, y, z).is_some_and(|b| b.is_solid() && !b.tall)
     }
 
     pub fn is_water(&self, x: i32, y: i32, z: i32) -> bool {
@@ -217,9 +242,16 @@ impl World {
     pub fn is_kept(&self, x: i32, y: i32, z: i32) -> bool {
         self.is_protected(x, y, z)
             || self
-                .dig_only
+                .plug_only
                 .as_ref()
                 .is_some_and(|w| !w.iter().any(|b| b.covers(x, y, z)))
+            || self.dig_only.as_ref().is_some_and(|d| {
+                // (torches light the tunnel: they stay)
+                (!d.iter().any(|b| b.covers(x, y, z)) && !self.own_placed.contains(&(x, y, z)))
+                    || self
+                        .block_name(x, y, z)
+                        .is_some_and(|n| n.ends_with("torch"))
+            })
             || self.work_boxes.as_ref().is_some_and(|w| {
                 !w.iter().any(|b| b.covers(x, y, z))
                     && self.block_name(x, y, z).is_some_and(holds_items)
@@ -285,6 +317,32 @@ impl World {
         self.info(x, y, z).map(|b| b.name)
     }
 
+    /// Water that only runs along the dug tunnel. It holds nothing back and dries up once the leak is closed: plugged
+    /// where it ran, it became wall after wall across the tunnel.
+    pub fn runs_in_tunnel(&self, x: i32, y: i32, z: i32) -> bool {
+        self.dig_only.as_ref().is_some_and(|d| d.iter().any(|b| b.covers(x, y, z)))
+            // (a plant in water lets water out like a source)
+            && self.info(x, y, z).is_some_and(|b| b.name == "water")
+            && !self.is_fluid_source(x, y, z)
+    }
+
+    fn holds_fluid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.leaks(x, y, z) && !self.runs_in_tunnel(x, y, z)
+    }
+
+    /// Fluid; beside a tunnel also a plant in water. (Water ran in for the rest of the job from a glow lichen.)
+    pub fn leaks(&self, x: i32, y: i32, z: i32) -> bool {
+        self.is_fluid(x, y, z)
+            || self.dig_only.is_some()
+                && !self.is_solid(x, y, z)
+                && self.get_block(x, y, z).is_some_and(|s| {
+                    matches!(
+                        registry::block_info(s).name,
+                        "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass"
+                    ) || registry::state_values(s).contains(&("waterlogged", "true"))
+                })
+    }
+
     pub fn touches_fluid(&self, x: i32, y: i32, z: i32) -> bool {
         [
             (1, 0, 0),
@@ -295,13 +353,51 @@ impl World {
             (0, 0, -1),
         ]
         .into_iter()
-        .any(|(dx, dy, dz)| self.is_fluid(x + dx, y + dy, z + dz))
+        .any(|(dx, dy, dz)| self.holds_fluid(x + dx, y + dy, z + dz))
     }
 
     pub fn touches_fluid_side_or_top(&self, x: i32, y: i32, z: i32) -> bool {
         [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)]
             .into_iter()
-            .any(|(dx, dy, dz)| self.is_fluid(x + dx, y + dy, z + dz))
+            .any(|(dx, dy, dz)| self.holds_fluid(x + dx, y + dy, z + dz))
+    }
+
+    /// A change at `c` (its block dug, or one placed) brings sand or gravel down that hangs beside it with nothing under
+    /// it, as it often does in a cave's wall, and with that opens a fluid: a bot dug one gravel block of a wall, the
+    /// rest of it fell, and the pond behind ran into the finished pit (S1 End Portal: 4,000 cells of water).
+    pub fn loosens_fluid(&self, c: (i32, i32, i32), dug: bool) -> bool {
+        let mut gone = Vec::new();
+        if dug {
+            gone.push(c);
+        }
+        let mut open = vec![c];
+        while let Some(p) = open.pop() {
+            for (dx, dy, dz) in [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ] {
+                let n = (p.0 + dx, p.1 + dy, p.2 + dz);
+                let under = (n.0, n.1 - 1, n.2);
+                if !self.is_falling(n.0, n.1, n.2)
+                    || gone.contains(&n)
+                    || (self.is_solid(under.0, under.1, under.2) || under == c && !dug)
+                        && !gone.contains(&under)
+                {
+                    continue;
+                }
+                // (more than that comes down: nobody knows what it opens)
+                if self.touches_fluid_side_or_top(n.0, n.1, n.2) || gone.len() > 200 {
+                    return true;
+                }
+                gone.push(n);
+                open.push(n);
+            }
+        }
+        false
     }
 
     pub fn adjacent_fluid_cells(&self, x: i32, y: i32, z: i32) -> Vec<(i32, i32, i32)> {
@@ -315,7 +411,7 @@ impl World {
         ]
         .into_iter()
         .map(|(dx, dy, dz)| (x + dx, y + dy, z + dz))
-        .filter(|&(nx, ny, nz)| self.is_fluid(nx, ny, nz))
+        .filter(|&(nx, ny, nz)| self.holds_fluid(nx, ny, nz))
         .collect()
     }
 
@@ -502,6 +598,18 @@ pub fn decode_chunk_packet(mut data: &[u8]) -> Result<(i32, i32, ChunkColumn)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_work_digs_its_boxes_and_own_blocks_only() {
+        let mut w = World::default();
+        assert!(!w.is_kept(5, 70, 5));
+        w.dig_only = Some(vec![Box3::from_bounds([0, 64, 0, 9, 67, 3])]);
+        assert!(!w.is_kept(5, 64, 2) && !w.is_kept(9, 67, 3));
+        assert!(w.is_kept(5, 68, 2) && w.is_kept(10, 64, 2) && w.is_kept(5, 63, 2));
+        w.own_placed.insert((10, 64, 2));
+        assert!(!w.is_kept(10, 64, 2) && w.is_kept(10, 65, 2));
+        assert!(w.is_unbreakable(5, 68, 2));
+    }
     use crate::wire::{pack_block_pos, var};
 
     fn push_varlong(out: &mut Vec<u8>, mut v: u64) {

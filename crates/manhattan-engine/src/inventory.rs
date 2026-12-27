@@ -766,6 +766,27 @@ impl Inventory {
         }
     }
 
+    /// A shield is in the other hand.
+    pub fn shield_ready(&self) -> bool {
+        self.slots[45]
+            .as_ref()
+            .and_then(|s| item_info(s.item_id))
+            .is_some_and(|i| i.name == "shield")
+    }
+
+    /// The slot of a shield to take into the other hand, when that hand is empty.
+    pub fn shield_to_equip(&self) -> Option<usize> {
+        if self.slots[45].is_some() || self.open_container.is_some() {
+            return None;
+        }
+        (9..45).find(|&i| {
+            self.slots[i]
+                .as_ref()
+                .and_then(|s| item_info(s.item_id))
+                .is_some_and(|i| i.name == "shield")
+        })
+    }
+
     pub fn apply_local_swap(&mut self, inv_slot: u8, hotbar_slot: u8) {
         let a = usize::from(inv_slot);
         let b = 36 + usize::from(hotbar_slot.min(8));

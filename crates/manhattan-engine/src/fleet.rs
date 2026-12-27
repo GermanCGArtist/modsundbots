@@ -262,6 +262,30 @@ pub struct WorkGrant {
     pub claim_id: Option<String>,
     #[serde(default)]
     pub done_chunk_keys: Vec<String>,
+    /// Only with a section of a tunnel.
+    #[serde(default)]
+    pub tunnel: Option<TunnelGrant>,
+}
+
+/// A section of a tunnel: the bot digs nothing but `boxes` and what lies in the open part.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TunnelGrant {
+    /// false: dig the boxes; true: close the holes, clear what is left, set the torches.
+    pub finish: bool,
+    pub boxes: Vec<[i32; 6]>,
+    pub open: Vec<[i32; 6]>,
+    /// Ways in: the opening's cell, then the cell to go to in the tunnel.
+    pub ways: Vec<[i32; 6]>,
+    /// Every opening of the tunnel, also those that do not lead to the section: the way out from another part of it.
+    pub exits: Vec<[i32; 3]>,
+    pub seal: Vec<[i32; 3]>,
+    pub torches: Vec<[i32; 3]>,
+}
+
+/// Whether this Engine takes sections of tunnels (MANHATTAN_NO_TUNNEL=1: as one from before they were known).
+pub fn knows_tunnels() -> bool {
+    std::env::var("MANHATTAN_NO_TUNNEL").map_or(true, |v| v != "1")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -302,6 +326,7 @@ pub fn hello_msg(mode: &str, tags: &[String]) -> Value {
             "schema": SCHEMA,
             "release": RELEASE,
             "policy": POLICY,
+            "tunnels": knows_tunnels(),
         }
     })
 }

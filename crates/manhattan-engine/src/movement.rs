@@ -29,12 +29,12 @@ pub fn is_open_for_body(world: &World, x: i32, y: i32, z: i32) -> bool {
 pub fn is_standable(world: &World, x: i32, y: i32, z: i32) -> bool {
     is_open_for_body(world, x, y, z)
         && is_open_for_body(world, x, y + 1, z)
-        && (world.is_solid(x, y - 1, z) || world.is_water(x, y, z) || world.is_water(x, y - 1, z))
+        && (world.holds(x, y - 1, z) || world.is_water(x, y, z) || world.is_water(x, y - 1, z))
 }
 
 #[allow(dead_code)]
 pub fn is_standable_dry(world: &World, x: i32, y: i32, z: i32) -> bool {
-    world.is_solid(x, y - 1, z) && world.is_passable(x, y, z) && world.is_passable(x, y + 1, z)
+    world.holds(x, y - 1, z) && world.is_passable(x, y, z) && world.is_passable(x, y + 1, z)
 }
 
 /// Whether the player's box at this position is free of blocks and lava.
@@ -134,7 +134,9 @@ where
         if g > nodes.get(&cur).map_or(i32::MAX, |n| n.0) {
             continue;
         }
-        if goal_fn(cur.0, cur.1, cur.2) {
+        if goal_fn(cur.0, cur.1, cur.2)
+            && (world.roof.is_none() || !world.off_tunnel(cur.0, cur.1, cur.2))
+        {
             return Some(reconstruct(&nodes, cur, start));
         }
         expanded += 1;
@@ -145,13 +147,25 @@ where
         let g = g + world.danger_cost(cur.0, cur.2);
 
         let (x, y, z) = cur;
+        // (not up on a tunnel's roof; from there it may go down)
+        if world.roof.is_some()
+            && cur != start
+            && world.off_tunnel(x, y, z)
+            && !world.off_tunnel(start.0, start.1, start.2)
+        {
+            continue;
+        }
         let cur_h = heuristic(x, y, z);
+        // (half a way that leaves the tunnel ends on the hill over the target: the bot was called back and went again,
+        // for ten minutes)
+        let leaves =
+            world.roof.is_some() && !world.by_tunnel(x, z) && world.by_tunnel(start.0, start.2);
         if world.is_water(x, y + 1, z) {
-            if cur_h < best_wet_h {
+            if !leaves && cur_h < best_wet_h {
                 best_wet_h = cur_h;
                 best_wet = cur;
             }
-        } else if cur != start && cur_h < best_partial_h {
+        } else if !leaves && cur != start && cur_h < best_partial_h {
             best_partial_h = cur_h;
             best_partial = cur;
         }
@@ -201,6 +215,9 @@ where
                 );
             }
             // Drop down 1..=3 onto solid ground, or up to 35 into water!
+            // (into a tunnel dug down at its mouth also 4 or 5: a heart at most, and rock beside it may not be cut to a
+            // step. A bot stood on the ledge over its section for 165 s)
+            let deepest = if world.dig_only.is_some() { 5 } else { 3 };
             if is_open_for_body(world, nx, y, nz) && is_open_for_body(world, nx, y + 1, nz) {
                 for drop in 1..=35 {
                     let ny = y - drop;
@@ -226,18 +243,19 @@ where
                         }
                         break;
                     }
-                    if drop <= 3 && is_standable(world, nx, ny, nz) {
+                    if drop <= deepest && is_standable(world, nx, ny, nz) {
                         push_neighbor(
                             cur,
                             (nx, ny, nz),
-                            g + 12 + drop * 2,
+                            g + 12 + drop * 2 + if drop > 3 { 200 } else { 0 },
                             &heuristic,
                             &mut nodes,
                             &mut open,
                         );
                         break;
                     }
-                    if !info.is_passable() {
+                    // (air is no "passable" block: with that alone no drop of 2 or 3 was ever found)
+                    if !info.is_air() && !info.is_passable() {
                         break;
                     }
                 }
@@ -1285,6 +1303,142 @@ mod tests {
         assert!(!stepper.has_path());
     }
 
+    /// A round tunnel with a ledge two blocks up on either side: from the one, where the bot set a torch, it has
+    /// to get near the other.
+    #[test]
+    fn leaves_the_ledge_of_a_round_tunnel() {
+        let mut world = flat_test_world();
+        for z in -8..=8 {
+            for x in 0..=10 {
+                for y in -60..=-52 {
+                    let low = if (3..=7).contains(&x) {
+                        -60
+                    } else if x == 2 || x == 8 {
+                        -58
+                    } else if x == 1 || x == 9 {
+                        -57
+                    } else {
+                        0
+                    };
+                    if y < low {
+                        world.set_block(x, y, z, 9);
+                    }
+                }
+            }
+        }
+        let torch = crate::registry::find_block_by_name("torch")
+            .unwrap()
+            .start_id;
+        world.set_block(8, -58, 0, torch);
+        let near = |x: i32, y: i32, z: i32| {
+            (f64::from(x) - 2.0).powi(2)
+                + (f64::from(y) + 1.62 + 57.5).powi(2)
+                + f64::from(z).powi(2)
+                <= 3.7 * 3.7
+        };
+        let path = find_path(
+            &world,
+            (8, -58, 0),
+            near,
+            |x, y, z| ((x - 2).abs() + (y + 58).abs() + z.abs()) * 10,
+            4000,
+        )
+        .unwrap();
+        let mut pose = Pose {
+            xyz: [8.5, -58.0, 0.5],
+            angles: [0.0, 0.0],
+        };
+        for stride in [0.0, 1.5] {
+            let mut stepper = Stepper {
+                on_ground: true,
+                stride,
+                ..Default::default()
+            };
+            stepper.set_path(path.clone());
+            pose.xyz = [8.5, -58.0, 0.5];
+            for _ in 0..80 {
+                stepper.tick(&mut pose, &world);
+            }
+            let at = pose.block_pos();
+            assert!(
+                near(at.0, at.1, at.2),
+                "stride {stride}: at {at:?}, path {path:?}"
+            );
+        }
+    }
+
+    /// Onto the ledge at the mouth of a wide tunnel, from the ground before it.
+    #[test]
+    fn steps_up_on_the_ledge_at_a_mouth() {
+        let mut world = flat_test_world();
+        for z in 0..=15 {
+            for x in 8..=9 {
+                for y in -60..=-50 {
+                    if x == 9 || y == -60 || y > -55 {
+                        world.set_block(x, y, z, 9);
+                    }
+                }
+            }
+        }
+        for stride in [0.0, 1.5, 4.0] {
+            let mut pose = Pose {
+                xyz: [8.5, -60.0, -0.5],
+                angles: [0.0, 0.0],
+            };
+            let mut stepper = Stepper {
+                on_ground: true,
+                stride,
+                ..Default::default()
+            };
+            stepper.set_path((0..=9).map(|z| (8, -59, z)).collect());
+            for _ in 0..90 {
+                stepper.tick(&mut pose, &world);
+            }
+            assert_eq!(pose.block_pos(), (8, -59, 9), "stride {stride}");
+        }
+    }
+
+    /// From a ledge five over the floor of a tunnel, never elsewhere.
+    #[test]
+    fn drops_five_into_a_tunnel() {
+        let mut world = flat_test_world();
+        for z in 0..=15 {
+            for x in 0..=6 {
+                for y in -60..=-56 {
+                    world.set_block(x, y, z, 9);
+                }
+            }
+        }
+        let goal = |w: &World| {
+            find_path(
+                w,
+                (6, -55, 5),
+                |x, y, z| (x, y, z) == (9, -60, 5),
+                |x, _, _| (x - 9).abs() * 10,
+                5000,
+            )
+        };
+        assert!(goal(&world).is_none_or(|p| p.last() != Some(&(9, -60, 5))));
+        world.dig_only = Some(Vec::new());
+        let path = goal(&world).unwrap();
+        for stride in [0.0, 1.5, 4.0] {
+            let mut pose = Pose {
+                xyz: [6.5, -55.0, 5.5],
+                angles: [0.0, 0.0],
+            };
+            let mut stepper = Stepper {
+                on_ground: true,
+                stride,
+                ..Default::default()
+            };
+            stepper.set_path(path.clone());
+            for _ in 0..80 {
+                stepper.tick(&mut pose, &world);
+            }
+            assert_eq!(pose.block_pos(), (9, -60, 5), "stride {stride}");
+        }
+    }
+
     #[test]
     fn drops_a_path_whose_step_was_dug_away() {
         let mut world = flat_test_world();
@@ -1491,6 +1645,27 @@ mod tests {
                 &trail[..trail.len().min(12)]
             );
         }
+    }
+
+    #[test]
+    fn half_a_way_stays_in_the_tunnel() {
+        let mut world = flat_test_world();
+        let (sx, sy, sz) = (5, -60, 5);
+        let goal = (14, sy + 20, 5);
+        let far = |w: &World| {
+            let h = |x: i32, y: i32, z: i32| {
+                ((x - goal.0).abs() + (y - goal.1).abs() + (z - goal.2).abs()) * 10
+            };
+            find_path(w, (sx, sy, sz), |x, y, z| (x, y, z) == goal, h, 5000)
+                .and_then(|p| p.last().map(|c| c.0))
+        };
+        assert_eq!(far(&world), Some(14));
+        world.roof = Some(
+            (0..=8)
+                .flat_map(|x| (0..=10).map(move |z| ((x, z), (sy - 2, sy + 4))))
+                .collect(),
+        );
+        assert_eq!(far(&world), Some(8));
     }
 
     #[test]
