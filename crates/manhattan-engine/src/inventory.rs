@@ -48,6 +48,9 @@ pub struct Inventory {
     pub fatigue_amp: Option<u8>,
     pub efficiency_ench_id: Option<usize>,
     pub open_container: Option<OpenContainer>,
+    /// The window this bot closed last and how many slots of its own it had. What the server wrote to it before it heard
+    /// of that is still on its way, and it does not write it again.
+    pub closed: Option<(usize, usize)>,
 }
 
 impl Default for Inventory {
@@ -61,6 +64,7 @@ impl Default for Inventory {
             fatigue_amp: None,
             efficiency_ench_id: None,
             open_container: None,
+            closed: None,
         }
     }
 }
@@ -119,6 +123,19 @@ impl Inventory {
         Ok(())
     }
 
+    /// Closes the open container on this side; its id, for the server.
+    pub fn close_container(&mut self) -> Option<usize> {
+        let c = self.open_container.take()?;
+        self.closed = Some((c.id, c.slot_count));
+        Some(c.id)
+    }
+
+    /// The player's slot behind slot `u` of the window closed last.
+    fn late_slot(&self, cid: usize, u: usize) -> Option<usize> {
+        let (id, own) = self.closed?;
+        (id == cid && (own..own + 36).contains(&u)).then(|| 9 + u - own)
+    }
+
     /// An open container whose contents have arrived.
     pub fn open_container_loaded(&self) -> bool {
         self.open_container.as_ref().is_some_and(|c| c.loaded)
@@ -150,6 +167,16 @@ impl Inventory {
                             self.slots[9 + pk] = stack;
                             self.server_writes[9 + pk] = self.server_writes[9 + pk].wrapping_add(1);
                         }
+                    }
+                    if !patch_ok {
+                        break;
+                    }
+                }
+            } else if self.closed.is_some_and(|c| c.0 == cid) {
+                for i in 0..len {
+                    let (stack, patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+                    if let Some(s) = self.late_slot(cid, i) {
+                        self.server_wrote(s, stack);
                     }
                     if !patch_ok {
                         break;
@@ -200,6 +227,12 @@ impl Inventory {
                         }
                     }
                 }
+            } else if let Some(s) = usize::try_from(slot)
+                .ok()
+                .and_then(|u| self.late_slot(cid, u))
+            {
+                let (stack, _patch_ok) = decode_item_stack(&mut data, self.efficiency_ench_id)?;
+                self.server_wrote(s, stack);
             }
             return Ok(());
         }
@@ -1208,5 +1241,33 @@ mod tests {
         let dump_choice = inv.find_dumpable_player_slot_in_container().unwrap();
         assert_eq!(dump_choice, (3, 0, (27 + 3) as i16));
         assert_eq!(inv.find_container_item("oak_sapling"), Some((3, 0, 0, 64)));
+    }
+    #[test]
+    fn what_the_server_wrote_to_a_window_just_closed_still_counts() {
+        let torch = find_item_by_name("torch").unwrap().id;
+        let slot = |cid: usize, slot: i16| {
+            let mut p = var(cid);
+            p.extend(var(1));
+            p.extend(slot.to_be_bytes());
+            p.extend(var(64));
+            p.extend(var(torch as usize));
+            p.extend([var(0), var(0)].concat());
+            p
+        };
+        let mut inv = Inventory::default();
+        // a chest: 27 slots of its own, then the player's
+        inv.apply_open_screen(&[var(3), var(2)].concat()).unwrap();
+        assert_eq!(inv.close_container(), Some(3));
+        inv.apply_set_slot(&slot(3, 2)).unwrap();
+        inv.apply_set_slot(&slot(4, 30)).unwrap();
+        assert_eq!(
+            inv.count_item_named("torch"),
+            0,
+            "in the chest, or another window"
+        );
+        inv.apply_set_slot(&slot(3, 27)).unwrap();
+        inv.apply_set_slot(&slot(3, 62)).unwrap();
+        assert!(inv.slots[9].is_some() && inv.slots[44].is_some());
+        assert_eq!(inv.count_item_named("torch"), 128);
     }
 }

@@ -666,7 +666,7 @@ fn flood_layer(world: &World, boxes: &[Box3]) -> Vec<Pos> {
 }
 
 /// Only air and fluid between the eye and `to` (a bucket's click stops at anything else, grass too).
-fn sees(world: &World, eye: [f64; 3], to: [f64; 3]) -> bool {
+pub(super) fn sees(world: &World, eye: [f64; 3], to: [f64; 3]) -> bool {
     let d = [to[0] - eye[0], to[1] - eye[1], to[2] - eye[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let n = (len / 0.04).ceil().max(1.0) as i32;

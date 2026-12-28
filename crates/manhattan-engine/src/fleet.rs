@@ -281,6 +281,9 @@ pub struct TunnelGrant {
     pub exits: Vec<[i32; 3]>,
     pub seal: Vec<[i32; 3]>,
     pub torches: Vec<[i32; 3]>,
+    /// Only in a strip mine: ores to take once a face of one is uncovered, and the way in, from the entrance on.
+    pub ores: Vec<String>,
+    pub route: Vec<[i32; 3]>,
 }
 
 /// Whether this Engine takes sections of tunnels (MANHATTAN_NO_TUNNEL=1: as one from before they were known).
@@ -327,6 +330,7 @@ pub fn hello_msg(mode: &str, tags: &[String]) -> Value {
             "release": RELEASE,
             "policy": POLICY,
             "tunnels": knows_tunnels(),
+            "stripMines": knows_tunnels(),
         }
     })
 }
