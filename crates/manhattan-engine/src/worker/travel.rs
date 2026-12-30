@@ -55,6 +55,17 @@ pub(super) fn over_the_wall(
         .then_some(top)
 }
 
+/// Half a minute out of blocks and after drops, without a break: `chase` is since when, and when last. (With several out of
+/// reach the nearest changed all the time, and the limit for each began anew: 4 minutes in a flooded hole without a block,
+/// and no trip for more. Water check sea-06)
+pub(super) fn chased_long(chase: &mut (u64, u64), now: u64) -> bool {
+    if now > chase.1 + 40 {
+        chase.0 = now;
+    }
+    chase.1 = now;
+    now > chase.0 + 600
+}
+
 impl WorkerState {
     /// Afloat outside the section with nothing to plug: to the nearest dry cell by the job. True while on the way there;
     /// a new try every 5 s at most.
@@ -396,6 +407,9 @@ impl WorkerState {
     /// Out of blocks to seal with: walk to the nearest dropped item within 20 (the area's mined blocks lie
     /// where they fell). False when there is none, or after 15 s without getting closer to it.
     pub(super) fn fetch_drop_for_blocks(&mut self) -> bool {
+        if chased_long(&mut self.drop_chase, self.tick_num) {
+            return false;
+        }
         let p = self.pose.xyz;
         let ignored = self
             .active_suite
@@ -1390,6 +1404,35 @@ impl WorkerState {
 
     pub(super) fn walk_toward_exact(&mut self, goal: (i32, i32, i32)) -> bool {
         self.walk_to(goal, false)
+    }
+
+    /// On the way to a cell at most 2 beside `at` and one above or below it. False with no way there.
+    pub(super) fn walk_beside(&mut self, at: (i32, i32, i32)) -> bool {
+        if self.path_target == Some(at) && self.stepper.has_path() {
+            return true;
+        }
+        let start = nearest_standable(&self.world, self.pose.block_pos());
+        let beside = |x: i32, y: i32, z: i32| {
+            (x - at.0).abs() <= 2
+                && (z - at.2).abs() <= 2
+                && (y - at.1).abs() <= 1
+                && (x, z) != (at.0, at.2)
+        };
+        let path = movement::find_path(
+            &self.world,
+            start,
+            beside,
+            |x, y, z| ((x - at.0).abs() + (y - at.1).abs() + (z - at.2).abs()) * 10,
+            path_budget(start, at, TRAVEL_NODES),
+        );
+        match path {
+            Some(p) if p.last().is_some_and(|&(x, y, z)| beside(x, y, z)) => {
+                self.path_target = Some(at);
+                self.stepper.set_path(p);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Path to the goal cell, or with `any_y` to its column at any height.

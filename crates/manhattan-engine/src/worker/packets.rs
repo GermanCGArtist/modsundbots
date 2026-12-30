@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// The overworld's place in the server's list of clocks (the End's is the next).
+const OVERWORLD_CLOCK: i64 = 0;
+
+/// The game time, and the total ticks of each clock by its id. They come in any order: with the End's first a world was at
+/// midday for the bots while it was night, none went to bed, and nine died on the way to the S1 End Portal in 6 minutes.
+fn read_clocks(mut b: &[u8]) -> Option<(i64, Vec<(i64, i64)>)> {
+    let game = i64::from_be_bytes(b.get(..8)?.try_into().ok()?);
+    b = &b[8..];
+    let mut clocks = Vec::new();
+    for _ in 0..num(&mut b).unwrap_or(0) {
+        let (Ok(id), Ok(t)) = (num(&mut b), crate::wire::read_varlong_u64(&mut b)) else {
+            break;
+        };
+        clocks.push((id as i64, t as i64));
+        // (partial tick and rate, two floats)
+        let Some(rest) = b.get(8..) else { break };
+        b = rest;
+    }
+    Some((game, clocks))
+}
+
 impl WorkerState {
     pub(super) fn update_snapshot_active(&mut self, snapshot: &Value) {
         if let Some(jobs) = snapshot["jobs"].as_array() {
@@ -261,6 +282,9 @@ impl WorkerState {
                 self.moved_at = (self.pose.xyz, self.tick_num);
                 self.chase = None;
                 self.target_since = None;
+                if kind_upper == "CLEAR_AREA" {
+                    fill::note_digging(&work.boxes);
+                }
                 self.active_lease = Some(ActiveLease {
                     job_id,
                     project_hash,
@@ -275,6 +299,7 @@ impl WorkerState {
                     spared: HashMap::new(),
                     own_since: None,
                     aim: None,
+                    near: false,
                     heading: None,
                     plugged_out: HashSet::new(),
                     started_tick: self.tick_num,
@@ -289,7 +314,9 @@ impl WorkerState {
                         work.placement,
                         &work.schem_mode,
                         work.area_boxes,
-                    ),
+                    )
+                    .with_fluids(&work.kind.to_ascii_uppercase(), work.params.get("fluids"))
+                    .with_caves(work.params.get("caves")),
                     collect: Collect::default(),
                     tunnel,
                 });
@@ -304,6 +331,7 @@ impl WorkerState {
                 }
                 self.world.let_out = false;
                 self.job_need.clear();
+                self.last_load = self.first_load();
                 self.set_kept_boxes();
                 self.pending_break = None;
                 self.path_target = None;
@@ -401,10 +429,10 @@ impl WorkerState {
             CB_BLOCK_UPDATE => {
                 let (pos, state) = self.world.apply_block_update(b)?;
                 self.gone_ahead.retain(|g| g.pos != pos);
-                self.pending_places
-                    .iter_mut()
-                    .filter(|p| p.target == pos)
-                    .for_each(|p| p.ahead_of = None);
+                for p in self.pending_places.iter_mut().filter(|p| p.target == pos) {
+                    p.ahead_of = None;
+                    self.told_seq = self.told_seq.max(p.seq);
+                }
                 if registry::block_info(state).is_air()
                     && self.pending_break.as_ref().is_some_and(|pb| pb.pos == pos)
                 {
@@ -465,13 +493,19 @@ impl WorkerState {
                 let _ = self.inv.apply_container_close(b);
             }
             CB_CONTAINER_SET_CONTENT => {
+                let before = self.inv.writes();
                 let _ = self.inv.apply_set_content(b);
+                self.count_under_way(before);
             }
             CB_CONTAINER_SET_SLOT => {
+                let before = self.inv.writes();
                 let _ = self.inv.apply_set_slot(b);
+                self.count_under_way(before);
             }
             CB_SET_PLAYER_INVENTORY => {
+                let before = self.inv.writes();
                 let _ = self.inv.apply_set_player_inventory(b);
+                self.count_under_way(before);
             }
             CB_UPDATE_MOB_EFFECT => {
                 let _ = self.inv.apply_update_mob_effect(self.entity_id, b);
@@ -707,24 +741,15 @@ impl WorkerState {
                 }
             }
             CB_SET_TIME => {
-                // game time (long), then the clocks: a count, and per clock its registry id, total ticks
-                // (VarLong), partial tick and rate (floats); the overworld's is the first
-                if b.len() > 8 {
-                    self.game_time = i64::from_be_bytes(b[..8].try_into().unwrap());
-                    let mut c = &b[8..];
-                    if let Ok(n) = num(&mut c) {
-                        if n > 0 {
-                            if let (Ok(_id), Ok(t)) =
-                                (num(&mut c), crate::wire::read_varlong_u64(&mut c))
-                            {
-                                if self.clock.is_none() {
-                                    crate::ledger::emit(
-                                        json!({"event":"clock","worker":self.name,"total":t as i64,"clocks":n,"len":b.len()}),
-                                    );
-                                }
-                                self.clock = Some((t as i64, self.tick_num));
-                            }
-                        }
+                if let Some((game, clocks)) = read_clocks(b) {
+                    self.game_time = game;
+                    if self.clock.is_none() {
+                        crate::ledger::emit(
+                            json!({"event":"clock","worker":self.name,"clocks":clocks}),
+                        );
+                    }
+                    if let Some((_, t)) = clocks.iter().find(|(id, _)| *id == OVERWORLD_CLOCK) {
+                        self.clock = Some((*t, self.tick_num));
                     }
                 }
             }
@@ -743,5 +768,38 @@ impl WorkerState {
             crate::ledger::emit(json!({"event":"ready","worker":self.name,"chunk":true}));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_clock_is_read_with_its_id_in_any_order() {
+        let long = |mut v: u64| {
+            let mut o = Vec::new();
+            while v > 127 {
+                o.push((v & 127) as u8 | 128);
+                v >>= 7;
+            }
+            o.push(v as u8);
+            o
+        };
+        let mut b = 673_077_363_i64.to_be_bytes().to_vec();
+        b.push(2);
+        for (id, t) in [(1_u8, 189_679_936), (0, 1_013_678_035)] {
+            b.push(id);
+            b.extend(long(t));
+            b.extend([0; 8]);
+        }
+        // as long as the packet of the real world
+        assert_eq!(b.len(), 36);
+        assert_eq!(
+            read_clocks(&b),
+            Some((673_077_363, vec![(1, 189_679_936), (0, 1_013_678_035)]))
+        );
+        assert_eq!(read_clocks(&b[..8]), Some((673_077_363, vec![])));
+        assert_eq!(read_clocks(&b[..5]), None);
     }
 }

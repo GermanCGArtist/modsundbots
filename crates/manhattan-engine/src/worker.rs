@@ -10,7 +10,7 @@ use crate::fleet::{
     CHANNEL, MSG_WELCOME, PACKET_CHUNK, PacketReassembler, WelcomeBody, WorkGrant,
     chunk_report_msg, claim_work_msg, heartbeat_msg, hello_msg, phase_ack_msg,
 };
-use crate::inventory::{Inventory, SlotChoice, decode_login_entity_id};
+use crate::inventory::{Inventory, SlotChoice, SlotOp, decode_login_entity_id};
 use crate::movement::{self, Stepper, is_standable, look_at};
 use crate::project::{Project, SectionWork, resolve_section_work};
 use crate::protection::Protection;
@@ -153,6 +153,7 @@ pub enum BotEvent {
 mod base;
 mod blocks;
 mod combat;
+mod fill;
 mod jobs;
 mod lease;
 mod mine;
@@ -575,6 +576,8 @@ struct ActiveLease {
     own_since: Option<u64>,
     /// Where the bot is headed (x, z) while the section is far off.
     aim: Option<(i32, i32)>,
+    /// It has come near: `aim` stays off until it is well away again.
+    near: bool,
     /// The block the bot travels to.
     heading: Option<(i32, i32, i32)>,
     /// Sources plugged further than a block outside the boxes.
@@ -922,6 +925,8 @@ struct WorkerState {
     health: f32,
     food: i32,
     air_supply: i32,
+    /// Air the way up from where it dives takes, and when that was looked at.
+    air_need: (u64, i64),
     /// the server's LivingEntity flags for this bot: 0x01 = using an item
     living_flags: u8,
     /// eats in a row the server did not start (the next goes 30 s later)
@@ -1022,8 +1027,18 @@ struct WorkerState {
     pillar_jump_until: u64,
     /// The last pillar block was just placed: the chase it is for places the next one at once until then.
     pillar_next_until: u64,
+    /// How often in a row the server refused a block in a cell, and when last (see `refused_here`).
+    refused_at: HashMap<(i32, i32, i32), (u32, u64)>,
+    /// Where the bot has been standing on its section, and for how many ticks with nothing done.
+    still: ([f64; 3], u32),
+    /// The section it goes to from straight above: the caves toward it led nowhere, and it has climbed out of them.
+    from_above: Option<(i32, i32, i32)>,
+    /// Out of blocks and after drops: since when, and when last.
+    drop_chase: (u64, u64),
     /// Short of air on a dive: up until it is back.
     surfacing: bool,
+    /// The block over a bot that others closed in while they filled: it may dig it (`break_out`).
+    way_up: Option<(i32, i32, i32)>,
     /// The bridge block just placed, and until when the chase it is for keeps its target and steps onto it.
     bridge_step: Option<((i32, i32, i32), u64)>,
     /// blocks this bot placed (pillars, steps): taken down before a lease is reported, so a pillar built from
@@ -1034,6 +1049,8 @@ struct WorkerState {
     sleep_beds: (Vec<[i32; 3]>, Option<[i32; 3]>),
     /// What the job under way needs from the base's chests, beside the tools and keep blocks.
     job_need: Vec<(String, u32)>,
+    /// `first_load` of the last section taken: a trip before the next one brings as much.
+    last_load: Vec<(String, u32)>,
     /// The tunnel the last section was in, while the bot may still stand in it, and since when.
     left_tunnel: Option<(Vec<Box3>, u64)>,
     /// In a strip mine: the way from its entrance to where the bot is (empty: outside).
@@ -1064,6 +1081,12 @@ struct WorkerState {
     gone_ahead: Vec<GoneAhead>,
     /// A dig ended or a block was placed this tick: there is time for the next one in it.
     acted_now: bool,
+    /// The last placement the server has answered with what is in the cell (it does so at once, the ack comes a tick later).
+    told_seq: i32,
+    /// Clicks under way that change slots: sequence number, when, what.
+    slot_ops: Vec<(i32, u64, SlotOp)>,
+    /// The neighbour the next block is placed against (none: whichever holds it).
+    click_on: Option<((i32, i32, i32), Direction)>,
     /// following the way to air (drown_guard)
     to_air: bool,
     dry: jobs::DryWay,
@@ -1197,6 +1220,7 @@ impl WorkerState {
             health: 20.0,
             food: 20,
             air_supply: 300,
+            air_need: (0, 0),
             living_flags: 0,
             eat_fail: 0,
             lease_eat_until: 0,
@@ -1254,7 +1278,12 @@ impl WorkerState {
                 .is_some(),
             pillar_jump_until: 0,
             pillar_next_until: 0,
+            refused_at: HashMap::new(),
+            still: ([0.0; 3], 0),
+            from_above: None,
+            drop_chase: (0, 0),
             surfacing: false,
+            way_up: None,
             bridge_step: None,
             climb_until: 0,
             sleep_beds: (Vec::new(), None),
@@ -1266,6 +1295,7 @@ impl WorkerState {
             stranded: None,
             rest_until: 0,
             job_need: Vec::new(),
+            last_load: Vec::new(),
             pillar_cells: HashSet::new(),
             teleports: 0,
             sent_pos: None,
@@ -1278,6 +1308,9 @@ impl WorkerState {
             pending_break: None,
             gone_ahead: Vec::new(),
             acted_now: false,
+            told_seq: 0,
+            slot_ops: Vec::new(),
+            click_on: None,
             to_air: false,
             dry: jobs::DryWay::default(),
             refused_run: 0,
@@ -1635,7 +1668,9 @@ impl WorkerState {
                 if !self.survive(tx_wire).await? {
                     if self.trip.is_some() {
                         self.step_trip(tx_wire).await?;
-                    } else if !self.step_off_island(tx_wire).await? {
+                    } else if !self.break_out(tx_wire).await?
+                        && !self.step_off_island(tx_wire).await?
+                    {
                         self.make_room();
                     }
                 }
@@ -1700,7 +1735,7 @@ impl WorkerState {
             }
             if self
                 .lead
-                .oldest()
+                .newest()
                 .is_none_or(|t| self.tick_num > t + 100 && !self.server_quiet())
             {
                 self.mark_position(tx_wire).await?;
@@ -1915,10 +1950,15 @@ impl Lead {
         self.marks.front().map(|m| m.2)
     }
 
-    /// (a mark 100 ticks old is lost, with all before it)
+    fn newest(&self) -> Option<u64> {
+        self.marks.back().map(|m| m.2)
+    }
+
+    /// (one the server lost is made up for by the answer to the next. Old ones were dropped here: with a server 5 s
+    /// behind each answer came for a mark already gone, and bots were held for 18 s under water)
     fn marked(&mut self, seq: i32, tick: u64) {
-        while self.marks.front().is_some_and(|m| tick > m.2 + 100) {
-            self.marks.pop_front();
+        if self.marks.len() >= 256 {
+            self.marks.remove(128);
         }
         self.marks.push_back((seq, self.gone, tick));
     }
@@ -2045,6 +2085,8 @@ struct Trip {
     idx: usize,
     chest_since: u64,
     started: u64,
+    /// Ticks it may take.
+    limit: u64,
     click_cd: u64,
     same_slot: (i16, u32),
     /// items the bot carried when it last clicked: the next click waits for the inventory to change (or
@@ -2415,8 +2457,43 @@ fn kick_or(err: anyhow::Error, rx: &mut mpsc::Receiver<Result<Vec<u8>>>) -> anyh
     err
 }
 
+tokio::task_local! {
+    /// The server the bot of this task is on (`server_id`).
+    static SERVER: u32;
+}
+
+/// The launcher has bots on several servers at once, where the same cell is another place and every server has a job 1. What
+/// the bots of one server share goes by this.
+fn server_here() -> u32 {
+    SERVER.try_with(|s| *s).unwrap_or(0)
+}
+
+fn server_id(host: &str, port: u16) -> u32 {
+    static IDS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u32>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut ids = IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let next = ids.len() as u32 + 1;
+    *ids.entry(format!("{}:{port}", host.to_lowercase()))
+        .or_insert(next)
+}
+
 /// Runs one connection. `joined_at` is set once the server let the bot into the game.
 pub(crate) async fn run_bot_for(
+    viewer_id: &str,
+    cfg: BotRunConfig,
+    cancel: watch::Receiver<bool>,
+    events: mpsc::UnboundedSender<BotEvent>,
+    joined_at: &mut Option<Instant>,
+) -> Result<()> {
+    let server = server_id(&cfg.host, cfg.port);
+    SERVER
+        .scope(server, run_on(viewer_id, cfg, cancel, events, joined_at))
+        .await
+}
+
+async fn run_on(
     viewer_id: &str,
     cfg: BotRunConfig,
     mut cancel: watch::Receiver<bool>,
@@ -2437,7 +2514,10 @@ pub(crate) async fn run_bot_for(
     let compression = io.compression;
     let enc = io.enc;
     let mut dec = io.dec;
-    let (mut rx_half, tx_half) = io.socket.into_split();
+    let (rx_half, tx_half) = io.socket.into_split();
+    // (a fill sends each bot thousands of small packets a second: read one by one, two calls each, a bot on a busy machine
+    // fell behind, heard nothing for up to 26 s, and was dropped by the server under water)
+    let mut rx_half = tokio::io::BufReader::with_capacity(256 * 1024, rx_half);
     let mut writer = WireWriter {
         compression,
         enc,

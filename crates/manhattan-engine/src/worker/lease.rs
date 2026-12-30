@@ -2,6 +2,51 @@
 
 use super::*;
 
+/// Whether a section this far off is one to head for over ground.
+fn still_far(dist: f64, near: bool) -> bool {
+    dist > if near { 96.0 } else { 64.0 }
+}
+
+/// The middle of a section to fill, whatever height the way there aims at: that is never under the bot itself. (One bobbed in
+/// a flooded shaft: with each wave the aim was one higher or lower, and the count of time with no way began anew.)
+pub(super) fn fill_middle(boxes: &[Box3], center: (i32, i32, i32)) -> (i32, i32, i32) {
+    boxes.first().map_or(center, |b| {
+        (
+            (b.x + b.east).div_euclid(2),
+            (b.y + b.top).div_euclid(2),
+            (b.z + b.south).div_euclid(2),
+        )
+    })
+}
+
+/// Whether a section with its middle at `y` is no climb from height `me`, and close.
+pub(super) fn below_here(y: i32, me: i32, d: f64) -> bool {
+    // (about as high counts: 2 lower and 40 off under rock, a bot dug itself out three times instead of on. S1 End Portal)
+    y < me + 8 && d < 130.0
+}
+
+/// Stuck on the way, a bot digs one to its section: in a clear job from anywhere in the pit, in a fill down to one close by.
+/// (The bot of a lowest section was killed on the way, and all round it was filled up meanwhile. What was left of the caves
+/// ended 14 off: one bot after the other climbed in, dug its way out again and gave the section back. S1 End Portal)
+pub(super) fn digs_to_section(clear: bool, down: bool, d: f64) -> bool {
+    clear || down && d < 40.0
+}
+
+/// Five minutes of work within 4 blocks with nothing dug or placed. (A jump on the spot is no way.)
+pub(super) fn stands_still(still: &mut ([f64; 3], u32), me: [f64; 3], acts: bool) -> bool {
+    let moved = (0..3).any(|i| (still.0[i] - me[i]).abs() > 4.0);
+    if moved || acts {
+        *still = (me, 0);
+        return false;
+    }
+    still.1 += 1;
+    if still.1 > 6000 {
+        still.1 = 0;
+        return true;
+    }
+    false
+}
+
 impl WorkerState {
     pub(super) async fn step_active_lease(&mut self, tx_wire: &mut WireWriter) -> Result<()> {
         if self.survive(tx_wire).await? {
@@ -772,14 +817,42 @@ impl WorkerState {
             l.travel_best.1 = now;
             return Ok(());
         }
-        if (!clear || self.dry.leaving()) && self.step_way_out(tx_wire).await? {
+        // (it had not worked under rock yet, and knew of no way it may dig: fallen into a flooded mineshaft under the fill it
+        // went round in there for minutes, on its way to a section 80 higher. S1 Airport)
+        let fill = self
+            .active_lease
+            .as_ref()
+            .is_some_and(|l| l.kind == "FILL_WATER");
+        // (at its water the bot goes from cell to cell this way too: those are no far section, and each new one is a new try. One on
+        // the shore was taken for stuck and stood there. flow-06)
+        let far = fill && self.active_lease.as_ref().is_some_and(|l| l.travelling);
+        let mid = if far {
+            fill_middle(&self.active_lease.as_ref().unwrap().boxes, center)
+        } else {
+            center
+        };
+        if fill {
+            self.may_dig_out();
+        }
+        let d = (f64::from(center.0) + 0.5 - self.pose.xyz[0])
+            .hypot(f64::from(center.2) + 0.5 - self.pose.xyz[2]);
+        // (to a section under it out is the wrong way: it dug itself up to the grass, climbed down into the pit again and
+        // dug itself up again, for 7 minutes. S1 End Portal)
+        let me = self.pose.block_pos().1;
+        let down = if far {
+            below_here(mid.1, me, d)
+        } else {
+            center.1 + 4 < me && d < 130.0
+        };
+        if self.from_above.is_some_and(|c| c != mid || !down) {
+            self.from_above = None;
+        }
+        if (!(clear || down) || self.dry.leaving()) && self.step_way_out(tx_wire).await? {
             return Ok(());
         }
         // no closer for 5 s (no way out of the pit the job dug: the walls are higher than a step):
         // goto's fallbacks, carve steps or pillar, toward the lease. The 64-bot trench ended with
         // dozens of bots standing in the pit with no path to their next lease.
-        let d = (f64::from(center.0) + 0.5 - self.pose.xyz[0])
-            .hypot(f64::from(center.2) + 0.5 - self.pose.xyz[2]);
         // 3 minutes without getting 8 closer: hand the section back for a bot that can get there (a
         // 64-bot trench bot sat in a stone pit 196 off for the rest of the run, holding the last lease)
         let gave_up = {
@@ -811,13 +884,27 @@ impl WorkerState {
             .await?;
             return Ok(());
         }
-        let stalled = self.stall_ticks((center.0, center.1 + 8192, center.2), d);
+        // (it climbed out of the caves: not into them again, but down from over the section)
+        if self.from_above.is_some() && d <= 6.0 {
+            if self.step_work_way(tx_wire, mid).await? || !self.no_work_way() {
+                return Ok(());
+            }
+            self.from_above = None;
+        }
+        let stalled = self.stall_ticks((mid.0, mid.1 + 8192, mid.2), d);
         self.expire_fallback_path();
-        if clear
+        // (from under rock only: one on the shore built itself a way through the water, 22 blocks outside the area. flow-06)
+        let own_way =
+            clear || far && digs_to_section(clear, down, d) && stalled > 60 && self.under_cover();
+        if (clear || down)
             && stalled > 60
             && d < 130.0
-            && (self.step_work_way(tx_wire, center).await? || self.step_way_out(tx_wire).await?)
+            && (own_way && self.step_work_way(tx_wire, mid).await?
+                || self.step_way_out(tx_wire).await?)
         {
+            if far && self.dry.leaving() {
+                self.from_above = Some(mid);
+            }
             return Ok(());
         }
         let reached = if stalled > self.climb_wait() && !self.keeps_its_way(center, stalled) {
@@ -839,7 +926,13 @@ impl WorkerState {
             }
             false
         } else {
-            self.walk_toward(center)
+            let over = self.from_above.and_then(|c| {
+                (c.1..c.1 + 200)
+                    .rev()
+                    .find(|&y| self.world.is_solid(c.0, y, c.2))
+                    .map(|y| (c.0, y + 1, c.2))
+            });
+            self.walk_toward(over.unwrap_or(center))
         };
         if self.tick_num % 40 == 0 {
             let (bx, by, bz) = self.pose.block_pos();
@@ -1097,6 +1190,27 @@ impl WorkerState {
         }
 
         let now = self.tick_num;
+        // (whatever it is that holds it, and whatever counts as progress there: three bots held their sections for up to 70
+        // minutes, jumping on the spot, and twelve waited for these. S1 End Portal)
+        let acts = self.pending_break.is_some()
+            || now <= self.last_dig_tick.max(self.last_place_tick) + 40;
+        if stands_still(&mut self.still, self.pose.xyz, acts) {
+            crate::ledger::emit(
+                json!({"event":"lease_unreached","worker":self.name,"why":"stood still","pos":self.pose.xyz,
+                "ground":self.stepper.on_ground,"dry":format!("{:?}", self.dry)}),
+            );
+            let lease = self.active_lease.take().unwrap();
+            self.chase = None;
+            self.stepper.clear_path();
+            return self
+                .report_lease(
+                    tx_wire,
+                    lease,
+                    "DEFERRED".to_owned(),
+                    "stood still for 5 minutes".to_owned(),
+                )
+                .await;
+        }
         if let Some(l) = self.active_lease.as_mut().filter(|l| !l.spared.is_empty()) {
             let over: Vec<_> = l
                 .spared
@@ -1271,7 +1385,11 @@ impl WorkerState {
             let nearest = target;
             let target = target.filter(|t| {
                 // (not the one it was sent to from its footing, below: the two took turns, and two bots stood still for good)
-                !only_own || long || self.reach_goal == Some(*t)
+                // (nor away from a dig that has begun: its pillar and a block above it took turns every tick for three minutes)
+                !only_own
+                    || long
+                    || self.reach_goal == Some(*t)
+                    || self.pending_break.as_ref().is_some_and(|p| p.pos == *t)
             });
             // the section is clear: take down this bot's own pillars and steps nearby, top first
             // (not while it fetches the drops: a drop on one side and a pillar on the other took turns every tick, and the
@@ -1366,12 +1484,15 @@ impl WorkerState {
         };
         // from far off over ground, a section that is not loaded yet too: aimed at one 40 down, the way led through the caves
         // between the base and it (S1 End Portal, a dozen bots)
-        let far_off = (f64::from(center.0) - self.pose.xyz[0])
-            .hypot(f64::from(center.2) - self.pose.xyz[2])
-            > 64.0;
+        let far_off =
+            (f64::from(center.0) - self.pose.xyz[0]).hypot(f64::from(center.2) - self.pose.xyz[2]);
         // (and at one place all the way: 100 off the section came into sight and went out of it again every few steps, its next
         // block one way and its middle the other, and a bot ran to and fro there for minutes)
+        // (near it stays near until it is well away: the way down to a section at the bottom of the pit led two steps back, over
+        // the 64 again, and three bots went to and fro there for 3 minutes each. S1 End Portal)
         let l = self.active_lease.as_mut().unwrap();
+        let far_off = still_far(far_off, l.near);
+        l.near = !far_off;
         l.aim = if far_off {
             l.aim.or(Some((center.0, center.2)))
         } else {
@@ -1904,6 +2025,9 @@ impl WorkerState {
                 let held = self
                     .chase
                     .is_some_and(|c| c.0 == target && self.tick_num > c.2 + 60);
+                if kind == "CLEAR_AREA" && self.step_off_work_island(tx_wire).await? {
+                    return Ok(());
+                }
                 if held
                     && kind == "CLEAR_AREA"
                     && self.stepper.on_ground
@@ -1923,5 +2047,16 @@ impl WorkerState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::still_far;
+
+    #[test]
+    fn a_section_that_is_near_stays_near_a_few_steps_back() {
+        assert!(still_far(64.5, false) && !still_far(63.5, false));
+        assert!(!still_far(64.5, true) && still_far(97.0, true));
     }
 }

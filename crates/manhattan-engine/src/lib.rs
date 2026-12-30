@@ -1,4 +1,5 @@
 pub mod buildtools;
+pub mod components;
 pub mod crypto;
 pub mod entities;
 pub mod fasthash;

@@ -42,6 +42,30 @@ pub fn aabb_clear(world: &World, x: f64, y: f64, z: f64) -> bool {
     !aabb_any(x, y, z, |bx, by, bz| !is_open_for_body(world, bx, by, bz))
 }
 
+/// Over a fence, a closed gate or a wall: those are 1.5 high, half a block of this cell is theirs.
+fn over_tall(world: &World, x: i32, y: i32, z: i32) -> bool {
+    world.info(x, y - 1, z).is_some_and(|b| b.tall)
+}
+
+/// Whether the server stops a walk from `from` to `to` (at the same height) at the top of a fence beside the way. Off it is
+/// fine. (A bot on the fill cut the corner of a fence one block down, and was set back every tick for 3 minutes.)
+fn fence_stops(world: &World, from: [f64; 3], to: [f64; 3]) -> bool {
+    let y = from[1].floor() as i32;
+    if from[1] - f64::from(y) >= 0.5
+        || world.is_water(from[0].floor() as i32, y, from[2].floor() as i32)
+    {
+        return false;
+    }
+    let off = |p: [f64; 3], bx: i32, bz: i32| {
+        (p[0] - f64::from(bx) - 0.5)
+            .abs()
+            .max((p[2] - f64::from(bz) - 0.5).abs())
+    };
+    aabb_any(to[0], f64::from(y), to[2], |bx, by, bz| {
+        by == y && over_tall(world, bx, y, bz) && off(to, bx, bz) < off(from, bx, bz) - 1e-9
+    })
+}
+
 /// Whether lava reaches into the player's box.
 pub fn in_lava(world: &World, x: f64, y: f64, z: f64) -> bool {
     aabb_any(x, y, z, |bx, by, bz| world.is_lava(bx, by, bz))
@@ -231,11 +255,18 @@ where
                         // a drop of 3 or more into water is a way into a pond whose walls are as high: nothing
                         // in the path climbs back out, and where the Engine may not place or break blocks
                         // (outside the job's boxes) the bots stay there. Go round.
+                        // (under water it costs what every step there does. Without that a dive went from side to side, a
+                        // block down for each one sideways, at half the speed of a straight one)
+                        let under = if world.is_water(nx, ny + 1, nz) {
+                            SUBMERGED_COST
+                        } else {
+                            0
+                        };
                         if drop <= 2 && is_standable(world, nx, ny, nz) {
                             push_neighbor(
                                 cur,
                                 (nx, ny, nz),
-                                g + 25 + drop * 2,
+                                g + 25 + drop * 2 + under,
                                 &heuristic,
                                 &mut nodes,
                                 &mut open,
@@ -295,6 +326,8 @@ where
                 && is_open_for_body(world, x + dx, y + 1, z)
                 && is_open_for_body(world, x, y, z + dz)
                 && is_open_for_body(world, x, y + 1, z + dz)
+                && !over_tall(world, x + dx, y, z)
+                && !over_tall(world, x, y, z + dz)
             {
                 let d_water = if world.is_water(nx, y + 1, nz) {
                     SUBMERGED_COST
@@ -328,6 +361,21 @@ where
 /// The way from a cell under water to the nearest one where the head is out of it.
 pub fn path_to_air(world: &World, from: (i32, i32, i32)) -> Option<Vec<(i32, i32, i32)>> {
     let airy = |x: i32, y: i32, z: i32| !world.is_water(x, y + 1, z);
+    // straight up where that is open: in a wide sea the search all round ran out of nodes 20 deep, found no way, and the
+    // bot stayed down there until it drowned
+    let (x, y, z) = from;
+    let mut up = Vec::new();
+    for h in y..y + 384 {
+        if !is_open_for_body(world, x, h, z) || !is_open_for_body(world, x, h + 1, z) {
+            break;
+        }
+        if h > y {
+            up.push((x, h, z));
+        }
+        if airy(x, h, z) {
+            return Some(up);
+        }
+    }
     let path = find_path(world, from, airy, |_, _, _| 0, 6000)?;
     path.last()
         .is_none_or(|&(x, y, z)| airy(x, y, z))
@@ -407,12 +455,13 @@ fn move_is_clear(world: &World, from: [f64; 3], to: [f64; 3]) -> bool {
         // boxes at most a block apart along the way, and the one at its end
         let n = (d[axis].abs() / 0.6).ceil() as i32;
         for i in 1..=n {
+            let was = at;
             at[axis] = if i == n {
                 to[axis]
             } else {
                 from[axis] + d[axis] * f64::from(i) / f64::from(n)
             };
-            if !aabb_clear(world, at[0], at[1], at[2]) {
+            if !aabb_clear(world, at[0], at[1], at[2]) || axis != 1 && fence_stops(world, was, at) {
                 return false;
             }
         }
@@ -664,12 +713,12 @@ impl Stepper {
                     [false, true]
                 } {
                     if axis_x {
-                        if clear(nx, y, cz) {
+                        if clear(nx, y, cz) && !fence_stops(world, [cx, y, cz], [nx, y, cz]) {
                             cx = nx;
                         } else {
                             h_coll = true;
                         }
-                    } else if clear(cx, y, nz) {
+                    } else if clear(cx, y, nz) && !fence_stops(world, [cx, y, cz], [cx, y, nz]) {
                         cz = nz;
                     } else {
                         h_coll = true;
@@ -703,6 +752,10 @@ impl Stepper {
                 } else {
                     0.06
                 };
+            } else if has_waypoint && target_y < pose.xyz[1] - 0.5 {
+                // (as a player who sneaks in water sinks: 0.8 of it stays, 0.04 for the key and 0.005 of its weight come on
+                // top, 0.225 a tick in the end)
+                self.vy = (self.vy.min(0.0) * 0.8 - 0.045).max(-0.225);
             } else {
                 self.vy = (self.vy - 0.02).max(-0.12);
             }
@@ -946,6 +999,53 @@ mod tests {
     }
 
     #[test]
+    fn keeps_off_the_top_of_a_fence_one_block_down() {
+        for stride in [0.0, 4.0] {
+            let mut world = flat_test_world();
+            // (the way of water check things-12: from the fill beside the fence to the other side of it)
+            world.set_block(
+                0,
+                -61,
+                0,
+                crate::registry::find_block_by_name("oak_fence")
+                    .unwrap()
+                    .start_id,
+            );
+            let mut pose = Pose {
+                xyz: [1.1, -60.0, 1.0],
+                angles: [0.0, 0.0],
+            };
+            let goal = (-2, -60, -1);
+            let h = |x: i32, _: i32, z: i32| ((x - goal.0).abs() + (z - goal.2).abs()) * 10;
+            let path = find_path(
+                &world,
+                pose.block_pos(),
+                |x, y, z| (x, y, z) == goal,
+                h,
+                4000,
+            )
+            .unwrap();
+            assert!(!path.contains(&(0, -60, 0)), "{path:?}");
+            let mut s = Stepper {
+                on_ground: true,
+                stride,
+                ..Stepper::default()
+            };
+            s.set_path(path);
+            for _ in 0..100 {
+                let was = pose.xyz;
+                s.tick(&mut pose, &world);
+                assert!(
+                    !fence_stops(&world, was, pose.xyz),
+                    "stride {stride}: {was:?} -> {:?}",
+                    pose.xyz
+                );
+            }
+            assert_eq!(pose.block_pos(), goal, "stride {stride}");
+        }
+    }
+
+    #[test]
     fn walks_out_of_a_block_that_landed_on_it() {
         // gravel came down in the column its box reached into, while it stood in the next one
         for stride in [0.0, 4.0] {
@@ -1059,6 +1159,45 @@ mod tests {
     }
 
     #[test]
+    fn dives_straight_down_at_a_sneaking_players_speed() {
+        let mut w = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        for x in 2..14 {
+            for z in 2..14 {
+                for y in 1..=30 {
+                    w.set_block(x, y, z, water);
+                }
+            }
+        }
+        let path = find_path(
+            &w,
+            (8, 30, 8),
+            |x, y, z| (x, y, z) == (8, 5, 8),
+            |_, y, _| (y - 5).abs() * 10,
+            20_000,
+        )
+        .unwrap();
+        assert!(path.iter().all(|c| (c.0, c.2) == (8, 8)), "{path:?}");
+        let mut s = Stepper::default();
+        let mut pose = Pose {
+            xyz: [8.5, 30.0, 8.5],
+            angles: [0.0, 0.0],
+        };
+        s.set_path(path);
+        let ticks = (0..400)
+            .take_while(|_| {
+                let y = pose.xyz[1];
+                s.tick(&mut pose, &w);
+                assert!(y - pose.xyz[1] <= 0.2251, "faster than a player");
+                s.has_path()
+            })
+            .count();
+        assert!((110..=140).contains(&ticks), "{ticks} ticks for 25 blocks");
+    }
+
+    #[test]
     fn swims_across_deep_water_at_the_surface() {
         let mut world = flat_test_world();
         let water = crate::registry::find_block_by_name("water")
@@ -1084,6 +1223,23 @@ mod tests {
             p.iter().all(|c| !world.is_water(c.0, c.1 + 1, c.2)),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn the_way_to_air_in_a_wide_sea_is_straight_up() {
+        let mut world = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        for x in -16..32 {
+            for z in -16..32 {
+                for y in -60..-20 {
+                    world.set_block(x, y, z, water);
+                }
+            }
+        }
+        let path = path_to_air(&world, (3, -60, 8)).unwrap();
+        assert_eq!(path.last(), Some(&(3, -21, 8)));
     }
 
     #[test]

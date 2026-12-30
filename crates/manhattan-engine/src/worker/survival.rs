@@ -9,7 +9,53 @@ fn creeper_counts(dist: f64, dy: f64, given_up: bool, seen: impl Fn() -> bool) -
     if given_up { by && seen() } else { by || seen() }
 }
 
+/// Ticks to swim that way up: 5 for a block straight up, 10 for one sideways.
+fn up_time(from: (i32, i32, i32), way: &[(i32, i32, i32)]) -> i64 {
+    std::iter::once(&from)
+        .chain(way)
+        .zip(way)
+        .map(|(a, b)| if (a.0, a.2) == (b.0, b.2) { 5 } else { 10 })
+        .sum()
+}
+
+/// On a long way only a mob this close is fought.
+const AT_HAND: f64 = 2.5;
+
+/// Whether the way to `next` leads towards `mob`, or by it.
+fn ahead(me: [f64; 3], next: Option<(i32, i32, i32)>, mob: [f64; 3]) -> bool {
+    let Some(n) = next else { return true };
+    let (nx, nz) = (f64::from(n.0) + 0.5 - me[0], f64::from(n.2) + 0.5 - me[2]);
+    let (mx, mz) = (mob[0] - me[0], mob[2] - me[2]);
+    nx * mx + nz * mz > -0.3 * nx.hypot(nz) * mx.hypot(mz)
+}
+
 impl WorkerState {
+    /// On the way over land with more than 48 blocks to go. It runs on past mobs, faster than a creeper or a
+    /// zombie: on the 1,100 blocks to the S1 End Portal bots turned to each skeleton and creeper or stopped to eat under fire,
+    /// and ten of 16 died in one night.
+    fn passing(&self) -> bool {
+        !self.stepper.in_water && self.far_to_go()
+    }
+
+    fn far_to_go(&self) -> bool {
+        if self.active_suite.is_some() || !self.stepper.has_path() {
+            return false;
+        }
+        if self.trip.is_some() {
+            return self.base_far() > 48.0;
+        }
+        self.active_lease
+            .as_ref()
+            .and_then(|l| l.boxes.first())
+            .is_some_and(|b| {
+                let (x, z) = (
+                    f64::from(b.x + b.east) / 2.0,
+                    f64::from(b.z + b.south) / 2.0,
+                );
+                (x - self.pose.xyz[0]).hypot(z - self.pose.xyz[2]) > 48.0
+            })
+    }
+
     /// Gravel or sand has come down on the bot and it stands in it: that dug away first. Its pillar's cell counted as built
     /// (it is solid) and it waited 50 s to rise, then suffocated under the next one. True when it used the tick.
     pub(super) async fn dig_free(&mut self, tx_wire: &mut WireWriter) -> Result<bool> {
@@ -151,17 +197,40 @@ impl WorkerState {
         let feet = self.pose.block_pos();
         // A route that dives (under an ice sheet there is no other) is swum while the air lasts. Swimming up
         // at once, the bot bobbed over the first waypoint under water until the time ran out (terrain_nav).
-        if self.air_supply < 140 {
+        // (a server that is behind tells of the air late and holds the bot where it is: up sooner, by twice what it lags.
+        // With 16 servers on one machine bots 40 deep lost up to 13 hearts of 20)
+        let late = self
+            .lead
+            .oldest()
+            .map_or(0, |t| self.tick_num.saturating_sub(t).min(60) as i32)
+            * 2;
+        // (with the way up known the bot stays down for as long as that allows: in a pool 24 deep it had the 150 left as it
+        // got to the bottom, and came up without a block placed)
+        let known = self.tick_num < self.air_need.0 + 12;
+        let least = if known {
+            self.air_need.1.min(150) as i32
+        } else {
+            150
+        };
+        if self.air_supply < (least + late).min(230) {
             self.surfacing = true;
         } else if self.air_supply >= 240 {
             self.surfacing = false;
         }
-        // Head under water: know the way to air, and turn back while the air lasts for it (about 10 ticks a block).
+        // Head under water: know the way to air, and turn back while the air lasts for it (about 10 ticks a block,
+        // or one at most in strides: with 10 for those too, a bot 24 deep in a shaft turned back as soon as it was down).
         // Straight up is rock in a flooded cave, and digging through it takes 25 times as long under water.
         if self.stepper.in_water && self.world.is_water(feet.0, feet.1 + 1, feet.2) {
             if self.tick_num % 10 == 0 && !self.surfacing {
                 if let Some(way) = movement::path_to_air(&self.world, feet) {
-                    if i64::from(self.air_supply) < way.len() as i64 * 10 + 60 {
+                    // (a block straight up takes 5 ticks, one sideways 9)
+                    let need = if self.stepper.stride >= 2.0 {
+                        way.len() as i64 * 2
+                    } else {
+                        up_time(feet, &way)
+                    };
+                    self.air_need = (self.tick_num, need + 50);
+                    if i64::from(self.air_supply) < need + 50 + i64::from(late) {
                         self.surfacing = true;
                     }
                 }
@@ -279,7 +348,11 @@ impl WorkerState {
         }
         // low on health under an archer it cannot hit: walk away from it (out of its range or sight), and from what is
         // slower than the bot. Once away it eats: 9 of 20 bots fought on among zombies to their last heart
-        if self.health < 8.0 && self.active_suite.is_none() {
+        let passing = self.passing();
+        // (swimming too: hit by a trident, six bots one after another stopped in the water to eat, in its range, and the next
+        // one killed them. S1 End Portal)
+        let on_way = self.far_to_go();
+        if self.health < 8.0 && self.active_suite.is_none() && !passing {
             let threat = self
                 .hurt_by
                 .filter(|(_, t)| self.tick_num < t + 100)
@@ -334,10 +407,8 @@ impl WorkerState {
         if (hungry || hurting)
             && !self.suite_bot
             && self.tick_num >= self.lease_eat_cd
-            && self
-                .entities
-                .nearest_hostile(self.pose.xyz, if hurting { 4.0 } else { 8.0 })
-                .is_none()
+            // (nor where it can be shot at, on a long way: it runs on and eats out of range)
+            && self.entities.nearest_hostile(self.pose.xyz, if on_way && self.food > 6 { 20.0 } else if hurting { 4.0 } else { 8.0 }).is_none()
             && self.start_eating(tx_wire).await?
         {
             self.act = Some("eat");
@@ -375,6 +446,11 @@ impl WorkerState {
         let skip = &self.mob_skip;
         // (no dive after a drowned with a trident: seven bots died that way in one lake, they swim on)
         let swims = self.stepper.in_water;
+        // (filling water, a bot hits what comes to it and swims after nothing: a third of the time went into that)
+        let at_sea = self
+            .active_lease
+            .as_ref()
+            .is_some_and(|l| l.kind == "FILL_WATER");
         // (an enderman does nothing to who leaves it alone)
         let hurt_by = self
             .hurt_by
@@ -395,6 +471,10 @@ impl WorkerState {
                 && (e.name != "enderman" || hurt_by == Some(e.id))
                 && (!skip.contains_key(&e.id) || here(e))
                 && !(swims && e.xyz[1] < me[1] - 3.0 && d3(e) > 4.0)
+                && !(at_sea
+                    && matches!(e.name, "drowned" | "guardian" | "elder_guardian")
+                    && d3(e) > 3.2)
+                && !(passing && d3(e) > AT_HAND)
                 && (!walled
                     || here(e)
                     || clear_shot(&self.world, eye, [e.xyz[0], e.xyz[1] + 1.0, e.xyz[2]]))
@@ -474,6 +554,9 @@ impl WorkerState {
             .and_then(|f| self.entities.by_id.get(&f.0))
             .is_some_and(|e| e.name == "creeper")
             || now < self.creeper_until;
+        // (with nothing in its way the bot is faster than one behind it. One beside or before it went off as it ran by: five of
+        // 16 died on their first way to the S1 Airport)
+        let way = self.stepper.waypoints.iter().take(4).next_back().copied();
         let creeper = self
             .entities
             .hostiles_near(me, if at_one { 8.0 } else { 5.0 })
@@ -482,9 +565,10 @@ impl WorkerState {
             // (one given up on only when it is close by: down in a cave two blocks lower it was gone for again every 5 s)
             .filter(|e| {
                 e.name == "creeper"
-                    && creeper_counts(d3(e), e.xyz[1] - me[1], skip.contains_key(&e.id), || {
-                        clear_shot(&self.world, [e.xyz[0], e.xyz[1] + 1.0, e.xyz[2]], eye)
-                    })
+                    // (one it is keeping away from it does so to the end: its way off it led away from it too, and it turned back to
+                    // its old way every few ticks, 3 blocks from it, until it went off)
+                    && !(passing && !at_one && !ahead(me, way, e.xyz))
+                    && creeper_counts(d3(e), e.xyz[1] - me[1], skip.contains_key(&e.id), || clear_shot(&self.world, [e.xyz[0], e.xyz[1] + 1.0, e.xyz[2]], eye))
             })
             .min_by(|a, b| d3(a).total_cmp(&d3(b)))
             .cloned();
@@ -606,6 +690,15 @@ impl WorkerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_creeper_on_the_way_counts_and_one_behind_does_not() {
+        let me = [0.5, 64.0, 0.5];
+        assert!(ahead(me, Some((3, 64, 0)), [5.0, 64.0, 1.0]));
+        assert!(ahead(me, Some((3, 64, 0)), [0.5, 64.0, 3.0]), "beside it");
+        assert!(!ahead(me, Some((3, 64, 0)), [-3.0, 64.0, 1.0]));
+        assert!(ahead(me, None, [-3.0, 64.0, 1.0]));
+    }
 
     #[test]
     fn a_creeper_behind_the_wall_is_left_once_given_up_on() {

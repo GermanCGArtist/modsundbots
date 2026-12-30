@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// With so many of the job's blocks a bot does not go on to a chest farther off for more.
+const LADEN: u32 = 640;
+/// Stacks taken out of a chest with the clicks of one tick.
+const STACKS_AT_ONCE: usize = 9;
+
 /// Dump chests a bot found without room, per server, and until when that counts.
 static FULL: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, [i32; 3]), i64>>> =
     std::sync::LazyLock::new(Default::default);
@@ -116,6 +121,7 @@ impl WorkerState {
                     .trip_unmet_until
                     .get("dump")
                     .is_none_or(|t| *t <= self.tick_num))
+            && (fill || !dump_is_full(base))
             && self.inv.has_trip_dumpable(&keep)
             && (fill || self.inv.free_player_slots() <= base.dump_free_below)
     }
@@ -309,6 +315,25 @@ impl WorkerState {
                 .is_some_and(|c| c.1 <= 16.0 && self.tick_num > c.2 + 200)
     }
 
+    /// To where the server lets a bot use the bed. True once it is there, or as near as it gets and in reach.
+    async fn go_to_bed(&mut self, tx_wire: &mut WireWriter, bed: [i32; 3]) -> Result<bool> {
+        let (me, cell) = (self.pose.xyz, (bed[0], bed[1], bed[2]));
+        if at_bed(me, bed) {
+            return Ok(true);
+        }
+        let d = eye_to_bed(me, bed);
+        if d <= 8.0 {
+            if self.walk_beside(cell) {
+                return Ok(false);
+            }
+            if d <= 3.9 {
+                return Ok(true);
+            }
+        }
+        self.walk_or_climb(tx_wire, cell, true).await?;
+        Ok(false)
+    }
+
     /// Right-click a base bed once, by day or night, to make it the respawn point (the server sets it before
     /// it checks the time). True while the bot is on its way or clicking. Gives up after 40 s.
     pub(super) async fn step_spawn_bed(&mut self, tx_wire: &mut WireWriter) -> Result<bool> {
@@ -359,11 +384,17 @@ impl WorkerState {
         }
         if beds.is_empty() {
             // not loaded yet (walk to the first spot) or none there
-            let b = base.beds[0];
-            if self.world.chunks.contains_key(&(b[0] >> 4, b[2] >> 4)) {
+            // (the first spot is empty and the beds stand one chunk further: from its start point a bot saw the one and not the
+            // other, gave up beds and walked into the night, six times in one. S1 End Portal)
+            let Some(b) = base
+                .beds
+                .iter()
+                .copied()
+                .find(|b| !self.world.chunks.contains_key(&(b[0] >> 4, b[2] >> 4)))
+            else {
                 finish(self, "no bed block at the project's bed spots");
                 return Ok(false);
-            }
+            };
             self.walk_or_climb(tx_wire, (b[0], b[1], b[2]), true)
                 .await?;
             return Ok(true);
@@ -376,9 +407,7 @@ impl WorkerState {
         };
         beds.sort_by(|a, b| d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal));
         let bed = beds[0];
-        if d(&bed) > 3.9 * 3.9 {
-            self.walk_or_climb(tx_wire, (bed[0], bed[1], bed[2]), true)
-                .await?;
+        if !self.go_to_bed(tx_wire, bed).await? {
             if self.no_way_to_bed() {
                 finish(self, "no way there");
             }
@@ -503,12 +532,12 @@ impl WorkerState {
         }
         let bed = next_bed(&beds, &self.sleep_beds.0, self.sleep_beds.1);
         self.sleep_beds.1 = Some(bed);
-        if d(&bed) > 3.9 * 3.9 {
+        if !at_bed(me, bed) {
             if let Some(pb) = self.pending_break.take() {
                 self.maybe_abort_break(tx_wire, pb.pos).await?;
             }
-            self.walk_or_climb(tx_wire, (bed[0], bed[1], bed[2]), true)
-                .await?;
+        }
+        if !self.go_to_bed(tx_wire, bed).await? {
             if self.no_way_to_bed() {
                 self.sleep_tries.0 = 8;
                 crate::ledger::emit(
@@ -561,11 +590,71 @@ impl WorkerState {
         );
         self.stepper.clear_path();
         self.path_target = None;
+        let limit = trip_limit(self.base_far());
+        // (they set off for the S1 End Portal with a pickaxe and 128 dirt, and half of them walked the 1,100 blocks back for
+        // more while the rest waited)
+        if self.job_need.is_empty() {
+            self.job_need = self.first_load();
+        }
         self.trip = Some(Trip {
             started: self.tick_num,
+            limit,
             reason,
             ..Trip::default()
         });
+    }
+
+    /// Blocks to the nearest chest with tools or blocks, as the crow flies; 0 without one.
+    pub(super) fn base_far(&self) -> f64 {
+        self.base_far_from(self.pose.xyz)
+    }
+
+    /// Blocks for the water of a section far from the chests, on any trip there: it is a long way back for them.
+    /// (Between two sections as for the last one: they walked 5 minutes for 128 dirt. S1 End Portal)
+    pub(super) fn first_load(&self) -> Vec<(String, u32)> {
+        let Some(l) = self.active_lease.as_ref() else {
+            return self.last_load.clone();
+        };
+        if l.kind != "FILL_WATER" {
+            return Vec::new();
+        }
+        let Some(b) = l.boxes.first() else {
+            return Vec::new();
+        };
+        if self.base_far_from([f64::from(b.x), f64::from(b.y), f64::from(b.z)]) <= LOAD_FAR {
+            return Vec::new();
+        }
+        match l.block.as_ref().filter(|b| !b.trim().is_empty()) {
+            Some(b) => vec![(
+                b.strip_prefix("minecraft:").unwrap_or(b).to_owned(),
+                FIRST_LOAD,
+            )],
+            None => Vec::new(),
+        }
+    }
+
+    fn base_far_from(&self, me: [f64; 3]) -> f64 {
+        let Some((_, base)) = self.base.as_ref() else {
+            return 0.0;
+        };
+        let far = |x: i32, z: i32| (f64::from(x) - me[0]).hypot(f64::from(z) - me[2]);
+        let near = [&base.tools, &base.scaffold].into_iter().flat_map(|s| {
+            s.0.iter().map(|c| far(c[0], c[2])).chain(
+                s.1.iter()
+                    .map(|b| far((b.x + b.east) / 2, (b.z + b.south) / 2)),
+            )
+        });
+        near.min_by(f64::total_cmp).unwrap_or(0.0)
+    }
+
+    /// The chests are too far off to go back to for a few blocks.
+    pub(super) fn far_off(&self) -> bool {
+        self.base_far() > FAR_BASE
+    }
+
+    /// Of a block the job needs `left` more of: that many, or a full load when the chests are far off.
+    pub(super) fn load_of(&self, left: usize) -> u32 {
+        full_load(self.base_far(), left, self.inv.free_player_slots() as usize)
     }
 
     pub(super) async fn end_trip(&mut self, tx_wire: &mut WireWriter, why: &str) -> Result<()> {
@@ -592,6 +681,19 @@ impl WorkerState {
             if stuffed || self.trip_dump_due(&base, false) {
                 self.trip_unmet_until
                     .insert("dump".to_owned(), self.tick_num + 12_000);
+                // (from far off for all bots of this Engine, and for longer: 29 of 31 trips over the 1,100 blocks from the S1 End
+                // Portal, 5 minutes one way, ended at full chests, and each bot found that out for itself every 10 minutes)
+                let far = self
+                    .active_lease
+                    .as_ref()
+                    .and_then(|l| l.boxes.first())
+                    .is_some_and(|b| {
+                        self.base_far_from([f64::from(b.x), f64::from(b.y), f64::from(b.z)])
+                            > FAR_BASE
+                    });
+                // (a bot between two sections does not know how far they are, and told no one: the 45 minutes ran out, and the
+                // last two bots left the last section with 43 blocks to go, each up a new tower of 64)
+                note_full(dump_key(&base), far && stuffed);
                 unmet.push("dump".to_owned());
             }
             // the next look a minute later, then 2, 4, 8, 10: 47 of 64 bots came to a chest that was still being
@@ -606,8 +708,10 @@ impl WorkerState {
                     .get(&k)
                     .map_or(1200, |w| (w * 2).min(12_000));
                 self.trip_unmet_wait.insert(k.clone(), wait);
-                self.trip_unmet_until
-                    .insert(k.clone(), self.tick_num + wait);
+                self.trip_unmet_until.insert(
+                    k.clone(),
+                    self.tick_num + next_look(&k, wait, self.tick_num - trip.started),
+                );
                 unmet.push(k);
             }
         }
@@ -685,9 +789,9 @@ impl WorkerState {
             return Ok(());
         };
         let now = self.tick_num;
-        let (stage, started) = {
+        let (stage, started, limit) = {
             let t = self.trip.as_ref().unwrap();
-            (t.stage, t.started)
+            (t.stage, t.started, t.limit)
         };
         if self.mine_out(tx_wire).await? {
             // (the way up does not count)
@@ -696,7 +800,7 @@ impl WorkerState {
             t.chest_since = 0;
             return Ok(());
         }
-        if now >= started + 6000 {
+        if now >= started + limit {
             return self.end_trip(tx_wire, "timeout").await;
         }
         // the job is over and it is still down in the pit: a pillar up would stay there for good
@@ -847,7 +951,23 @@ impl WorkerState {
             }
             self.close_container_if_open(tx_wire).await?;
             self.lease_chest_open_tick = 0;
-            next_chest(self.trip.as_mut().unwrap());
+            // most of a load of the job's blocks, and the next chest is far off: to work with it. (Filling a sea, half of
+            // the way to the chests was for the last stack or two.)
+            let laden = stage > 0
+                && kinds.iter().all(|k| {
+                    self.job_need.iter().any(|n| n.0 == *k) && self.inv.count_kind(k) >= LADEN
+                });
+            let me = self.pose.xyz;
+            let t = self.trip.as_mut().unwrap();
+            next_chest(t);
+            let near = t
+                .chests
+                .as_ref()
+                .and_then(|c| c.get(t.idx))
+                .is_some_and(|c| (f64::from(c[0]) - me[0]).hypot(f64::from(c[2]) - me[2]) <= 12.0);
+            if laden && !near {
+                next_stage(t);
+            }
             return Ok(());
         };
         let t = self.trip.as_mut().unwrap();
@@ -888,6 +1008,40 @@ impl WorkerState {
             None => encode_container_quick_move(cid as i32, sid, slot),
         };
         tx_wire.send(SB_CONTAINER_CLICK, &click).await?;
+        // whole stacks of what the job places, several in one go (one every 3 ticks, a full load took 5 s)
+        if fast() && stage > 0 && swap.is_none() {
+            let kind = name.to_owned();
+            let want = self
+                .job_need
+                .iter()
+                .find(|n| n.0 == kind)
+                .map_or(0, |n| n.1);
+            let mut have = self.inv.count_kind(&kind) + 64;
+            let mut room = self.inv.free_player_slots().saturating_sub(1);
+            self.inv.asked_for(slot);
+            for _ in 1..STACKS_AT_ONCE {
+                if have + 64 > want || room == 0 {
+                    break;
+                }
+                let Some((cid, sid, slot, more)) =
+                    self.inv.best_container_take(std::slice::from_ref(&kind))
+                else {
+                    break;
+                };
+                if more != kind {
+                    break;
+                }
+                tx_wire
+                    .send(
+                        SB_CONTAINER_CLICK,
+                        &encode_container_quick_move(cid as i32, sid, slot),
+                    )
+                    .await?;
+                self.inv.asked_for(slot);
+                have += 64;
+                room -= 1;
+            }
+        }
         Ok(())
     }
 
@@ -979,9 +1133,134 @@ impl WorkerState {
     }
 }
 
+/// Chests farther off than this are not gone back to for a few blocks.
+const FAR_BASE: f64 = 150.0;
+/// For water farther off than this they set off with `FIRST_LOAD`. (Most sections of the S1 Airport are 80 to 150 off.)
+const LOAD_FAR: f64 = 50.0;
+/// Blocks taken along to water that far off: more than a bot's share of the S1 jobs' seas, and room for drops.
+const FIRST_LOAD: u32 = 640;
+
+/// Ticks until a bot looks again for what a trip of `took` ticks did not find. (The chests of the S1 End Portal are 5 minutes
+/// off: a bot without a pickaxe was hardly back at its section when it set off again, dug nothing, and held it for 44 minutes.)
+/// Without a tool it can dig by hand meanwhile; without blocks to place it can do nothing, and looks again soon.
+fn next_look(kind: &str, wait: u64, took: u64) -> u64 {
+    if crate::inventory::tool_category(kind).is_some() {
+        wait.max(took * 4)
+    } else {
+        wait
+    }
+}
+
+/// Ticks a trip may take: 5 minutes, and for the way there half as long again as at a normal walk. (The chests of the S1
+/// End Portal are 1,100 blocks off: at the speed of a normal client a bot turned back 29 s before it was there.)
+fn trip_limit(far: f64) -> u64 {
+    6000 + (far * 7.0) as u64
+}
+
+/// How long far bots leave dump chests alone that one of them found full. Their drops stay on the ground meanwhile, as they
+/// do for a bot with full pockets and no dump chest.
+const FULL_DUMP: Duration = Duration::from_secs(45 * 60);
+
+/// The dump chests found full, and until when.
+fn full_dumps() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    static FULL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    FULL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn dump_key(base: &BasePlan) -> String {
+    format!("{} {:?}", super::server_here(), base.dump)
+}
+
+/// These dump chests were found full. `first`: also when no bot had said so before.
+fn note_full(key: String, first: bool) {
+    if let Ok(mut m) = full_dumps().lock() {
+        if first || m.contains_key(&key) {
+            m.insert(key, Instant::now() + FULL_DUMP);
+        }
+    }
+}
+
+fn dump_is_full(base: &BasePlan) -> bool {
+    full_dumps()
+        .lock()
+        .is_ok_and(|m| !m.is_empty() && m.get(&dump_key(base)).is_some_and(|t| *t > Instant::now()))
+}
+
+/// Blocks to fetch. From chests more than `FAR_BASE` off as many as there is room for, with four slots left over: the
+/// sections after this one need them too.
+fn full_load(far: f64, left: usize, slots: usize) -> u32 {
+    let most = slots.saturating_sub(4).max(1) * 64;
+    let want = if far > FAR_BASE {
+        most
+    } else {
+        left.min(slots.max(1) * 64)
+    };
+    u32::try_from(want).unwrap_or(u32::MAX).max(1)
+}
+
+fn eye_to_bed(me: [f64; 3], bed: [i32; 3]) -> f64 {
+    (f64::from(bed[0]) + 0.5 - me[0])
+        .hypot(f64::from(bed[1]) + 0.3 - (me[1] + 1.62))
+        .hypot(f64::from(bed[2]) + 0.5 - me[2])
+}
+
+/// Near enough for the server: 3 blocks to each side and 2 up or down, less than the arm reaches. (Clicked from 3.9 away a bed
+/// was "too far away" and set nothing: 12 of 16 bots had no respawn point, came back at the start point after a death and met the
+/// same skeletons again. S1 End Portal)
+fn at_bed(me: [f64; 3], bed: [i32; 3]) -> bool {
+    (f64::from(bed[0]) + 0.5 - me[0]).abs() <= 2.9
+        && (f64::from(bed[2]) + 0.5 - me[2]).abs() <= 2.9
+        && (f64::from(bed[1]) - me[1]).abs() <= 1.9
+        && eye_to_bed(me, bed) <= 3.9
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bed_is_used_from_where_the_server_takes_it() {
+        let bed = [3462, 69, 1060];
+        assert!(at_bed([3464.5, 69.0, 1062.5], bed) && at_bed([3463.5, 68.0, 1060.5], bed));
+        // in reach of the arm, but the server says too far away: no respawn point, no sleep
+        assert!(
+            eye_to_bed([3466.0, 69.0, 1060.5], bed) < 3.9 && !at_bed([3466.0, 69.0, 1060.5], bed)
+        );
+        assert!(!at_bed([3462.5, 72.0, 1061.5], bed));
+    }
+
+    #[test]
+    fn a_dump_known_as_full_is_noted_again_by_any_bot() {
+        let until = |k: &str| full_dumps().lock().unwrap().get(k).copied();
+        note_full("test near".into(), false);
+        assert!(until("test near").is_none());
+        note_full("test far".into(), true);
+        let was = until("test far").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        note_full("test far".into(), false);
+        assert!(until("test far").unwrap() > was);
+    }
+
+    #[test]
+    fn a_far_base_gets_more_time_and_a_full_load() {
+        assert_eq!(trip_limit(0.0), 6000);
+        // no pickaxe there: beside the chests it looks again after a minute, 5.5 minutes off it has time to dig in between
+        assert_eq!(
+            (
+                next_look("diamond_pickaxe", 1200, 100),
+                next_look("diamond_pickaxe", 1200, 6600)
+            ),
+            (1200, 26_400)
+        );
+        assert_eq!(next_look("dirt", 1200, 6600), 1200);
+        // 1,100 blocks at 0.2 a tick are 5,500 ticks
+        assert!(trip_limit(1100.0) >= 6000 + 5500);
+        assert_eq!(full_load(50.0, 100, 28), 100);
+        assert_eq!(full_load(50.0, 5000, 28), 28 * 64);
+        assert_eq!(full_load(1100.0, 100, 28), 24 * 64);
+        assert_eq!(full_load(1100.0, 100, 0), 64);
+    }
 
     #[test]
     fn dumps_on_its_own_floor_and_not_into_a_full_chest() {
