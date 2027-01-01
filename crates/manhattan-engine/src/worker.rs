@@ -17,8 +17,8 @@ use crate::protection::Protection;
 use crate::protocol::{
     CB_ADD_ENTITY, CB_BLOCK_CHANGED_ACK, CB_BLOCK_UPDATE, CB_CHUNK_BATCH_FINISHED,
     CB_CONTAINER_CLOSE, CB_CONTAINER_SET_CONTENT, CB_CONTAINER_SET_SLOT, CB_CUSTOM_PAYLOAD,
-    CB_DAMAGE_EVENT, CB_DISCONNECT, CB_ENTITY_POSITION_SYNC, CB_FORGET_LEVEL_CHUNK, CB_KEEP_ALIVE,
-    CB_LEVEL_CHUNK_WITH_LIGHT, CB_LOGIN, CB_MOVE_ENTITY_POS, CB_MOVE_ENTITY_POS_ROT,
+    CB_DAMAGE_EVENT, CB_DISCONNECT, CB_ENTITY_POSITION_SYNC, CB_EXPLODE, CB_FORGET_LEVEL_CHUNK,
+    CB_KEEP_ALIVE, CB_LEVEL_CHUNK_WITH_LIGHT, CB_LOGIN, CB_MOVE_ENTITY_POS, CB_MOVE_ENTITY_POS_ROT,
     CB_OPEN_SCREEN, CB_PING, CB_PLAYER_POSITION, CB_REMOVE_ENTITIES, CB_REMOVE_MOB_EFFECT,
     CB_RESPAWN, CB_SECTION_BLOCKS_UPDATE, CB_SET_ENTITY_DATA, CB_SET_HEALTH, CB_SET_HELD_SLOT,
     CB_SET_PASSENGERS, CB_SET_PLAYER_INVENTORY, CB_SET_TIME, CB_TAKE_ITEM_ENTITY,
@@ -663,6 +663,10 @@ struct PendingBreak {
     expected_ticks: u64,
     last_swing_tick: u64,
     stop_sent: bool,
+    /// how often the stop went out again, and when it last did
+    again: (u8, u64),
+    /// the server's game time at the start (as of its last word on it, one a second)
+    game: i64,
     /// sequence of the last action sent for this break
     seq: i32,
     retries: u8,
@@ -1107,6 +1111,13 @@ struct WorkerState {
     put_back: VecDeque<((i32, i32, i32), u64)>,
     /// the last positions sent, with their ticks (for the disconnected event)
     moves: VecDeque<(u64, [f64; 3], bool)>,
+    /// The last 60 of them, and where it last stood: what led to a fall.
+    fall_log: VecDeque<(u64, [f64; 3], bool)>,
+    /// See forget_dug_blocks.
+    dug_own: HashSet<(i32, i32, i32)>,
+    stood: [f64; 3],
+    /// Since when it tries to jump onto a finished edge, and when it last did.
+    edge_jump: (u64, u64),
     /// until then a clear digs what is in reach, whatever its layer
     layers_off_until: u64,
     /// when the last bridge block was placed (sneaking)
@@ -1332,6 +1343,10 @@ impl WorkerState {
             uncrowd_from: ((0, 0, 0), 0),
             put_back: VecDeque::new(),
             moves: VecDeque::new(),
+            dug_own: HashSet::new(),
+            fall_log: VecDeque::new(),
+            stood: [0.0, -1.0e9, 0.0],
+            edge_jump: (0, 0),
             lead: Lead::default(),
             acked_tick: 0,
             eat_seq: 0,
@@ -1809,6 +1824,7 @@ impl WorkerState {
         if moved {
             self.moves
                 .push_back((self.tick_num, self.pose.xyz, on_ground));
+            self.log_fall(on_ground);
             if self.moves.len() > 6 {
                 self.moves.pop_front();
             }
@@ -2084,6 +2100,8 @@ struct Trip {
     chests: Option<Vec<[i32; 3]>>,
     idx: usize,
     chest_since: u64,
+    /// The nearest it has been to that chest.
+    chest_near: f64,
     started: u64,
     /// Ticks it may take.
     limit: u64,
@@ -2410,6 +2428,11 @@ fn left_standing() -> &'static std::sync::Mutex<HashMap<String, HashSet<(i32, i3
 /// its jump for flying, and the pillar's foot stayed beside the job.
 impl Drop for WorkerState {
     fn drop(&mut self) {
+        // (in a schematic build whoever holds the section next takes them down, this bot too if it gets it back: back without
+        // a section, it kept eight of them to itself until the end)
+        if !self.done && self.schem_key().is_some() {
+            self.hand_on_own_blocks();
+        }
         if !self.done && !self.world.own_placed.is_empty() {
             if let Ok(mut left) = left_standing().lock() {
                 left.insert(
@@ -2421,7 +2444,501 @@ impl Drop for WorkerState {
     }
 }
 
+/// The fillers and pillars of a schematic build whose bot lost its section or gave it back, by job: the next one there
+/// takes them down. (Two bots fell, others built on, and 85 blocks of their pillars stayed.)
+/// (With the time each was handed on.)
+type HandedOn = HashMap<String, HashMap<(i32, i32, i32), i64>>;
+
+fn handed_on() -> &'static std::sync::Mutex<HandedOn> {
+    static LEFT: std::sync::OnceLock<std::sync::Mutex<HandedOn>> = std::sync::OnceLock::new();
+    LEFT.get_or_init(Default::default)
+}
+
+/// Cells of a schematic build that a bot dug open and could not close itself, by job: since when, and how many gave up on
+/// them. The next bot that is done with its section closes them.
+type LeftOpen = HashMap<String, HashMap<(i32, i32, i32), (i64, u32)>>;
+
+fn opened() -> &'static std::sync::Mutex<LeftOpen> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<LeftOpen>> = std::sync::OnceLock::new();
+    OPEN.get_or_init(Default::default)
+}
+
+/// The fillers of each bot at work on a schematic build, by job and bot.
+type Standing = HashMap<String, HashMap<String, HashSet<(i32, i32, i32)>>>;
+
+fn standing() -> &'static std::sync::Mutex<Standing> {
+    static STAND: std::sync::OnceLock<std::sync::Mutex<Standing>> = std::sync::OnceLock::new();
+    STAND.get_or_init(Default::default)
+}
+
+/// What is known of a schematic job's sections.
+#[derive(Default)]
+struct Sections {
+    /// What stood in each before the build and is no part of it, by the section's first box corner.
+    stood: HashMap<(i32, i32, i32), HashSet<(i32, i32, i32)>>,
+    surveyed: Vec<Box3>,
+    done: Vec<Box3>,
+    /// Fillers bots have put up and nobody has dug again: in a stone farm nothing else tells them from the farm's own stone.
+    fillers: HashSet<(i32, i32, i32)>,
+    /// The chunk columns somebody has looked over after they were done.
+    looked: HashSet<(i32, i32)>,
+}
+
+fn sections() -> &'static std::sync::Mutex<HashMap<String, Sections>> {
+    static SECTIONS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Sections>>> =
+        std::sync::OnceLock::new();
+    SECTIONS.get_or_init(Default::default)
+}
+
 impl WorkerState {
+    /// Notes a filler of the schematic job as put up, or as gone.
+    fn note_filler(&self, c: (i32, i32, i32), up: bool) {
+        let Some(key) = self.schem_key() else { return };
+        if let Ok(mut all) = sections().lock() {
+            let s = all.entry(key).or_default();
+            if up {
+                s.fillers.insert(c);
+            } else {
+                s.fillers.remove(&c);
+            }
+        }
+    }
+
+    /// No other bot of this Engine is at work on the job: what is left now nobody else puts right.
+    fn alone(&self) -> bool {
+        let Some(key) = self.schem_key() else {
+            return false;
+        };
+        standing().lock().is_ok_and(|all| {
+            all.get(&key)
+                .is_none_or(|bots| bots.keys().all(|n| *n == self.name))
+        })
+    }
+
+    fn schem_key(&self) -> Option<String> {
+        self.active_lease
+            .as_ref()
+            .filter(|l| l.kind == "SCHEM_BUILD")
+            .map(|l| format!("{} {} {}", server_here(), l.project_hash, l.job_id))
+    }
+
+    /// See opened.
+    fn leave_open(&mut self, these: Vec<(i32, i32, i32)>) {
+        let Some(key) = self.schem_key().filter(|_| !these.is_empty()) else {
+            return;
+        };
+        if let Ok(mut open) = opened().lock() {
+            let (now, all) = (now_ms(), open.entry(key).or_default());
+            for c in these {
+                let e = all.entry(c).or_insert((now, 0));
+                *e = (now, e.1 + 1);
+            }
+        }
+    }
+
+    /// Fillers it has dug that were still on its list: another bot put its own in the same cells, this one took them for the
+    /// old ones, and the other fell 22. (Two looks, two seconds apart: the server may put a block back.)
+    fn forget_dug_blocks(&mut self) {
+        let world = &self.world;
+        let gone: HashSet<_> = world
+            .own_placed
+            .iter()
+            .copied()
+            .filter(|c| {
+                world.chunks.contains_key(&(c.0 >> 4, c.2 >> 4)) && !world.is_solid(c.0, c.1, c.2)
+            })
+            .filter(|c| !self.pending_places.iter().any(|p| p.target == *c))
+            .collect();
+        for c in gone.intersection(&self.dug_own) {
+            self.world.own_placed.remove(c);
+            self.note_filler(*c, false);
+            if self.trace_clicks {
+                crate::ledger::emit(json!({"event":"own_dug","worker":self.name,"target":c}));
+            }
+        }
+        self.dug_own = gone;
+    }
+
+    /// See standing.
+    fn tell_own_blocks(&mut self) {
+        let Some(key) = self.schem_key() else { return };
+        if let Ok(mut all) = standing().lock() {
+            all.entry(key)
+                .or_default()
+                .insert(self.name.clone(), self.world.own_placed.clone());
+        }
+    }
+
+    /// One of these cells holds another bot's filler.
+    fn fillers_of_others(&self, these: &[(i32, i32, i32)]) -> bool {
+        let Some(key) = self.schem_key() else {
+            return false;
+        };
+        let theirs = standing().lock().is_ok_and(|all| {
+            all.get(&key).is_some_and(|bots| {
+                bots.iter()
+                    .any(|(n, own)| *n != self.name && these.iter().any(|c| own.contains(c)))
+            })
+        });
+        theirs
+            || handed_on().lock().is_ok_and(|all| {
+                all.get(&key)
+                    .is_some_and(|left| these.iter().any(|c| left.contains_key(c)))
+            })
+    }
+
+    /// See jobs::pushed.
+    fn follow_pushed_blocks(&mut self) {
+        let Some(plan) = self
+            .world
+            .built
+            .clone()
+            .filter(|_| self.schem_key().is_some())
+        else {
+            return;
+        };
+        for (from, to) in jobs::pushed(&self.world, &plan, &self.world.own_placed) {
+            crate::ledger::emit(
+                json!({"event":"filler_pushed","worker":self.name,"from":from,"to":to}),
+            );
+            self.world.own_placed.remove(&from);
+            self.world.own_placed.insert(to);
+        }
+    }
+
+    /// Blocks that pistons moved two seconds ago and that did not come back, in sections that may be done: whoever is next
+    /// done with its own puts them right. (A filler between two rows of pistons: they pushed four finished blocks on by one.)
+    fn hand_on_moved_blocks(&mut self) {
+        // (called every two seconds: at the second look)
+        let over: Vec<_> = self
+            .world
+            .moved
+            .iter()
+            .filter(|(_, looks)| **looks > 0)
+            .map(|(c, _)| *c)
+            .collect();
+        self.world.moved.values_mut().for_each(|looks| *looks += 1);
+        let Some(key) = self.schem_key().filter(|_| !over.is_empty()) else {
+            return;
+        };
+        let Some(plan) = self.world.built.clone() else {
+            return;
+        };
+        let (mut wrong, mut holes) = (Vec::new(), Vec::new());
+        for c in over {
+            self.world.moved.remove(&c);
+            let Some(want) = plan.cells.get(&c) else {
+                continue;
+            };
+            let ours = self
+                .active_lease
+                .as_ref()
+                .is_some_and(|l| l.boxes.iter().any(|b| b.covers(c.0, c.1, c.2)));
+            // (nor what this bot opened itself, or put there)
+            let own = self.world.own_placed.contains(&c)
+                || self
+                    .active_lease
+                    .as_ref()
+                    .is_some_and(|l| l.job.has_cell(c));
+            if ours
+                || own
+                || jobs::on_sticky_arm(&self.world, c)
+                || self.fillers_of_others(&[c])
+                || self.as_wanted(c)
+                || self
+                    .world
+                    .block_name(c.0, c.1, c.2)
+                    .is_some_and(|n| matches!(n, "moving_piston" | "piston_head"))
+            {
+                continue;
+            }
+            // (a note block with another's note stays, and is tuned)
+            if self.world.is_solid(c.0, c.1, c.2) && !self.as_planned(c) {
+                wrong.push(c);
+            }
+            if !crate::registry::block_info(*want).is_air() {
+                holes.push(c);
+            }
+        }
+        if wrong.is_empty() && holes.is_empty() {
+            return;
+        }
+        crate::ledger::emit(
+            json!({"event":"moved_blocks","worker":self.name,"wrong":wrong,"holes":holes}),
+        );
+        if let Ok(mut left) = handed_on().lock() {
+            let now = now_ms();
+            left.entry(key.clone())
+                .or_default()
+                .extend(wrong.into_iter().map(|c| (c, now)));
+        }
+        if let Ok(mut open) = opened().lock() {
+            let (now, all) = (now_ms(), open.entry(key).or_default());
+            for c in holes {
+                // (every bot in sight tells: that is no failed try)
+                all.entry(c).or_insert((now, 0));
+            }
+        }
+    }
+
+    /// Every fall of more than three blocks in schematic work, with the two or three seconds before it.
+    fn log_fall(&mut self, on_ground: bool) {
+        self.fall_log
+            .push_back((self.tick_num, self.pose.xyz, on_ground));
+        if self.fall_log.len() > 60 {
+            self.fall_log.pop_front();
+        }
+        if !on_ground && !self.stepper.in_water {
+            return;
+        }
+        let from = std::mem::replace(&mut self.stood, self.pose.xyz);
+        let deep = from[1] - self.pose.xyz[1];
+        if !(3.5..100.0).contains(&deep)
+            || (from[0] - self.pose.xyz[0]).hypot(from[2] - self.pose.xyz[2]) > 8.0
+        {
+            return;
+        }
+        let Some(l) = self
+            .active_lease
+            .as_ref()
+            .filter(|l| l.kind == "SCHEM_BUILD")
+        else {
+            return;
+        };
+        let j = &l.job;
+        crate::ledger::emit(
+            json!({"event":"fell","worker":self.name,"from":from,"to":self.pose.xyz,"water":self.stepper.in_water,
+            "doing":j.doing(),"way":j.way(),"steps":j.next_steps(),"next":self.stepper.waypoints.iter().take(4).collect::<Vec<_>>(),
+            "path_target":self.path_target,"trip":self.trip.is_some(),"log":self.fall_log.iter().map(|m| (m.0, m.1.map(|v| (v * 100.0).round() / 100.0), m.2)).collect::<Vec<_>>()}),
+        );
+    }
+
+    /// A block of the build a piston pushed out of `from`: whoever is near takes it down.
+    fn hand_on_block(&mut self, from: (i32, i32, i32), to: (i32, i32, i32)) {
+        let Some(key) = self.schem_key() else { return };
+        crate::ledger::emit(json!({"event":"block_pushed","worker":self.name,"from":from,"to":to}));
+        if let Ok(mut left) = handed_on().lock() {
+            left.entry(key).or_default().insert(to, now_ms());
+        }
+    }
+
+    /// See handed_on: this bot leaves the section it holds.
+    fn hand_on_own_blocks(&mut self) {
+        let left = self.left_open();
+        self.leave_open(left);
+        if let Some(key) = self.schem_key() {
+            if let Ok(mut all) = standing().lock() {
+                all.entry(key).or_default().remove(&self.name);
+            }
+        }
+        let Some(l) = self
+            .active_lease
+            .as_ref()
+            .filter(|l| l.kind == "SCHEM_BUILD")
+        else {
+            return;
+        };
+        if self.world.own_placed.is_empty() {
+            return;
+        }
+        if let Ok(mut left) = handed_on().lock() {
+            let now = now_ms();
+            left.entry(format!("{} {} {}", server_here(), l.project_hash, l.job_id))
+                .or_default()
+                .extend(self.world.own_placed.drain().map(|c| (c, now)));
+        }
+    }
+
+    /// What it placed on its way to its section and left behind is the others' to take down: a pillar over a half-built
+    /// track stood in another section's cells, and the bot there took it for somebody else's.
+    fn hand_on_far_blocks(&mut self) {
+        let Some(l) = self
+            .active_lease
+            .as_ref()
+            .filter(|l| l.kind == "SCHEM_BUILD")
+        else {
+            return;
+        };
+        let me = self.pose.block_pos();
+        let far = |c: &(i32, i32, i32)| {
+            // (nor what it is on its way to take down: handed on again two seconds later, nobody ever got there)
+            !l.job.fetched.contains(c)
+                && (c.0 - me.0).abs().max((c.2 - me.2).abs()) > 12
+                && !l.boxes.iter().any(|b| {
+                    c.0 >= b.x - 8 && c.0 <= b.east + 8 && c.2 >= b.z - 8 && c.2 <= b.south + 8
+                })
+        };
+        let gone: Vec<_> = self
+            .world
+            .own_placed
+            .iter()
+            .filter(|c| far(c))
+            .copied()
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let key = format!("{} {} {}", server_here(), l.project_hash, l.job_id);
+        for c in &gone {
+            self.world.own_placed.remove(c);
+        }
+        if let Ok(mut left) = handed_on().lock() {
+            let now = now_ms();
+            left.entry(key)
+                .or_default()
+                .extend(gone.into_iter().map(|c| (c, now)));
+        }
+    }
+
+    /// The section is done: what nobody took down or closed in 20 s, nearest first, up to 80 blocks off, and after 40 s up
+    /// to 400. (Steps put up at the start stayed there: every section near them was done long before the last.) True: there
+    /// is some.
+    fn take_on_old_blocks(&mut self) -> bool {
+        let Some(l) = self.active_lease.as_ref() else {
+            return false;
+        };
+        let me = self.pose.block_pos();
+        let (key, now) = (
+            format!("{} {} {}", server_here(), l.project_hash, l.job_id),
+            now_ms(),
+        );
+        let d = |c: &(i32, i32, i32)| (c.0 - me.0).abs().max((c.2 - me.2).abs());
+        // (given up by four, nobody gets there)
+        // (the last bot had put a pillar up two seconds before, handed it on, and was done)
+        let alone = self.alone();
+        let retook = &l.job.retook;
+        let holes: Vec<_> = opened()
+            .lock()
+            .ok()
+            .and_then(|mut open| {
+                let all = open.get_mut(&key)?;
+                // (as far as fillers: those a bot left at the far end of a 160 long farm stayed)
+                let mut mine: Vec<_> = all
+                    .iter()
+                    .filter(|(c, (t, n))| {
+                        *n <= 4
+                            && (now > *t + 20_000 || alone && !retook.contains(c))
+                            && d(c) <= 400
+                    })
+                    .map(|(c, _)| *c)
+                    .collect();
+                mine.sort_unstable_by_key(|c| (d(c), *c));
+                mine.truncate(16);
+                // (whoever takes it on has a minute; the count of those who gave up stays)
+                for c in &mine {
+                    if self.as_wanted(*c) {
+                        all.remove(c);
+                    } else if let Some(e) = all.get_mut(c) {
+                        e.0 = now + 60_000;
+                    }
+                }
+                Some(mine.into_iter().filter(|c| !self.as_wanted(*c)).collect())
+            })
+            .unwrap_or_default();
+        if !holes.is_empty() {
+            if let Some(l) = self.active_lease.as_mut() {
+                l.job.retook.extend(holes.iter().copied());
+            }
+            if let Some(all) = handed_on()
+                .lock()
+                .ok()
+                .as_mut()
+                .and_then(|left| left.get_mut(&key))
+            {
+                for c in &holes {
+                    if all.remove(c).is_some() {
+                        self.world.own_placed.insert(*c);
+                    }
+                }
+            }
+            self.close_again(holes);
+            return true;
+        }
+        let Ok(mut left) = handed_on().lock() else {
+            return false;
+        };
+        let Some(all) = left.get_mut(&key) else {
+            return false;
+        };
+        let mut old: Vec<_> = all
+            .iter()
+            .filter(|(c, t)| {
+                if alone {
+                    d(c) <= 400
+                } else {
+                    now > **t + 20_000 && d(c) <= if now > **t + 40_000 { 400 } else { 80 }
+                }
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        old.sort_unstable_by_key(|c| (d(c), *c));
+        old.truncate(16);
+        for c in &old {
+            all.remove(c);
+            self.world.own_placed.insert(*c);
+        }
+        drop(left);
+        if let Some(l) = self.active_lease.as_mut() {
+            l.job.fetched.extend(old.iter().copied());
+        }
+        !old.is_empty()
+    }
+
+    /// See handed_on: what stands within 8 blocks of the section it holds.
+    fn take_on_own_blocks(&mut self) -> bool {
+        let Some(l) = self.active_lease.as_ref() else {
+            return false;
+        };
+        let Ok(mut left) = handed_on().lock() else {
+            return false;
+        };
+        let Some(all) = left.get_mut(&format!(
+            "{} {} {}",
+            server_here(),
+            l.project_hash,
+            l.job_id
+        )) else {
+            return false;
+        };
+        let boxes = &l.boxes;
+        let near = |c: &(i32, i32, i32)| {
+            boxes.iter().any(|b| {
+                c.0 >= b.x - 8 && c.0 <= b.east + 8 && c.2 >= b.z - 8 && c.2 <= b.south + 8
+            })
+        };
+        let mine: Vec<_> = all.keys().filter(|c| near(c)).copied().collect();
+        for c in &mine {
+            all.remove(c);
+            self.world.own_placed.insert(*c);
+        }
+        !mine.is_empty()
+    }
+
+    /// Something within 80 blocks was handed on less than 20 s ago: it may be this bot's to take down in a moment.
+    fn handed_on_lately(&self) -> bool {
+        let Some(key) = self.schem_key() else {
+            return false;
+        };
+        let (me, now) = (self.pose.block_pos(), now_ms());
+        let hole = opened().lock().is_ok_and(|all| {
+            all.get(&key).is_some_and(|open| {
+                open.iter().any(|(c, (t, n))| {
+                    *n <= 4
+                        && now <= *t + 20_000
+                        && (c.0 - me.0).abs().max((c.2 - me.2).abs()) <= 400
+                        && !self.as_wanted(*c)
+                })
+            })
+        });
+        hole || handed_on().lock().is_ok_and(|all| {
+            all.get(&key).is_some_and(|left| {
+                left.iter().any(|(c, t)| {
+                    now <= *t + 20_000 && (c.0 - me.0).abs().max((c.2 - me.2).abs()) <= 80
+                })
+            })
+        })
+    }
+
     fn take_back_own_blocks(&mut self) {
         if let Some(own) = left_standing()
             .lock()

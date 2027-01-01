@@ -104,7 +104,7 @@ impl WorkerState {
             );
             if self.tick_num % 10 == 0 || path.is_some() {
                 crate::ledger::emit(
-                    json!({"event":"leave_lava","worker":self.name,"pos":self.pose.xyz,"health":self.health,
+                    json!({"event":"leave_lava","worker":self.name,"pos":self.pose.xyz,"health":self.health,"path":self.stepper.waypoints.iter().take(3).collect::<Vec<_>>(),"doing":self.active_lease.as_ref().map(|l| l.job.doing()),
                     "to":path.as_ref().and_then(|p| p.last()).map(|c| [c.0,c.1,c.2])}),
                 );
             }

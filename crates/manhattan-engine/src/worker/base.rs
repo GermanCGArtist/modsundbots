@@ -885,6 +885,7 @@ impl WorkerState {
             }
             if t.chest_since == 0 {
                 t.chest_since = now;
+                t.chest_near = f64::MAX;
                 if stage == 0 {
                     nearest_with_room(
                         t.chests.as_mut().unwrap(),
@@ -903,11 +904,42 @@ impl WorkerState {
             t.chest_since = 0;
             t.same_slot = (-1, 0);
         };
+        // (as long as it gets nearer the time does not run: 90 blocks down a tower, one bot turned back halfway each time)
+        let d: f64 = [0, 1, 2]
+            .iter()
+            .map(|i| (f64::from(chest[*i]) + 0.5 - self.pose.xyz[*i]).abs())
+            .sum();
+        let t = self.trip.as_mut().unwrap();
+        let since = if d < t.chest_near - 1.0 {
+            let first = t.chest_near == f64::MAX;
+            t.chest_near = d;
+            if !first && now > since + 40 && d > 6.0 {
+                t.chest_since = now - 40;
+            }
+            t.chest_since
+        } else {
+            since
+        };
         // a chest it cannot get to or open in 20 s is passed over
         if now >= since + 400 {
             self.close_container_if_open(tx_wire).await?;
             self.lease_chest_open_tick = 0;
             next_chest(self.trip.as_mut().unwrap());
+            return Ok(());
+        }
+        // (the time for a chest starts when the bot is down where the chests are)
+        let schem = self.world.built.is_some() && self.active_lease.is_some();
+        let off = (chest[0] as f64 + 0.5 - self.pose.xyz[0])
+            .hypot(chest[2] as f64 + 0.5 - self.pose.xyz[2])
+            > 3.0;
+        if schem
+            && off
+            && now > since + 40
+            && self
+                .way_home(tx_wire, (chest[0], chest[1], chest[2]))
+                .await?
+        {
+            self.trip.as_mut().unwrap().chest_since += 1;
             return Ok(());
         }
         if !self.ensure_chest_open(tx_wire, chest).await? {
@@ -918,6 +950,16 @@ impl WorkerState {
             let far = d[0].hypot(d[2]) > 3.0 || d[0].hypot(d[1]).hypot(d[2]) > 3.9;
             if now > since + 100 && far && !self.stepper.has_path() {
                 // no way there on foot (down in the pit it was digging or filling, or the build closed round it)
+                if let Some(plan) = self
+                    .world
+                    .built
+                    .clone()
+                    .filter(|_| self.active_lease.is_some())
+                {
+                    if self.walled_in(tx_wire, &plan).await? {
+                        return Ok(());
+                    }
+                }
                 self.world.let_out = now > since + 160;
                 self.unstick_toward(tx_wire, chest, true, false).await?;
             }
@@ -937,6 +979,26 @@ impl WorkerState {
                 return Ok(());
             }
             self.trip.as_mut().unwrap().carried_at_click = None;
+        }
+        if stage > 0 && kinds.iter().any(|k| k.ends_with("_bucket")) {
+            if let Some((cid, sid, slot)) = self.inv.empty_bucket_back(&keep) {
+                let t = self.trip.as_mut().unwrap();
+                t.same_slot = if t.same_slot.0 == slot {
+                    (slot, t.same_slot.1 + 1)
+                } else {
+                    (slot, 1)
+                };
+                if t.same_slot.1 < 5 {
+                    t.click_cd = now + 3;
+                    t.carried_at_click = Some((carried, now));
+                    return tx_wire
+                        .send(
+                            SB_CONTAINER_CLICK,
+                            &encode_container_quick_move(cid as i32, sid, slot),
+                        )
+                        .await;
+                }
+            }
         }
         let pick = if stage == 0 {
             self.inv.trip_dump_slot(&keep)
@@ -1000,9 +1062,47 @@ impl WorkerState {
             t.took.push(name.to_owned());
         }
         // full, and the dump chests took nothing: junk goes into the chest in the tool's place
-        let swap = (stage > 0)
+        let mut swap = (stage > 0)
             .then(|| self.inv.trip_swap_slot(&keep))
             .flatten();
+        if stage > 0 && name.ends_with("_bucket") {
+            match self.inv.empty_bucket_to_swap() {
+                Some(Ok(hb)) => swap = Some(hb),
+                Some(Err(from)) if self.inv.free_player_slots() == 0 => {
+                    // into the hotbar first
+                    return tx_wire
+                        .send(
+                            SB_CONTAINER_CLICK,
+                            &encode_container_swap(cid as i32, sid, from, 8),
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+        }
+        // (full of what its section takes no more of: four trips on end brought no bucket)
+        if schem && stage > 0 && swap.is_none() && self.inv.free_player_slots() <= 1 {
+            let none = HashSet::new();
+            let wants = self.active_lease.as_ref().map_or(&none, |l| l.job.wants());
+            let kept = |n: &str| {
+                wants.contains(n)
+                    || keep
+                        .iter()
+                        .any(|(k, _)| k.strip_prefix("minecraft:").unwrap_or(k) == n)
+            };
+            match self.inv.spare_to_swap(kept) {
+                Some(Ok(hb)) => swap = Some(hb),
+                Some(Err(from)) if self.inv.free_player_slots() == 0 => {
+                    return tx_wire
+                        .send(
+                            SB_CONTAINER_CLICK,
+                            &encode_container_swap(cid as i32, sid, from, 8),
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+        }
         let click = match swap {
             Some(hb) => encode_container_swap(cid as i32, sid, slot, hb),
             None => encode_container_quick_move(cid as i32, sid, slot),

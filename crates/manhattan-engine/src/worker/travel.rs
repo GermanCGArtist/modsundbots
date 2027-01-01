@@ -671,6 +671,27 @@ impl WorkerState {
                 self.path_target = None;
                 return Ok(());
             }
+            // one high: a jump does it (at the edge of a finished floor each put a block under itself, and five stayed there)
+            let low = (sx, sz) != (0, 0)
+                && kept(0)
+                && open(1)
+                && open(2)
+                && !self.world.is_solid(here.0, here.1 + 2, here.2);
+            if low {
+                let now = self.tick_num;
+                if now > self.edge_jump.1 + 100 {
+                    self.edge_jump.0 = now;
+                }
+                self.edge_jump.1 = now;
+                // (five seconds; in the air too, or the block went down in mid-jump)
+                if now < self.edge_jump.0 + 100 {
+                    if self.stepper.on_ground {
+                        self.stepper.set_path(vec![(ahead.0, here.1 + 1, ahead.2)]);
+                        self.path_target = None;
+                    }
+                    return Ok(());
+                }
+            }
             if (sx, sz) != (0, 0)
                 && (kept(0) || kept(1))
                 && !self.world.is_solid(here.0, here.1 + 2, here.2)
@@ -1337,7 +1358,13 @@ impl WorkerState {
                 .as_ref()
                 .is_some_and(|l| l.tunnel.is_some() && !in_any_box(&l.boxes, ax, here.1 - 1, az));
             let bridge = over_cave || self.active_lease.is_none() && !short_drop;
-            self.unstick_toward(tx_wire, [target.0, target.1 - 1, target.2], climb, bridge)
+            // (a block of a schematic to go where its feet are: it dug the ground away under itself, seven times)
+            let level = if self.world.built.is_some() && target.1 >= here.1 {
+                (target.1 - 1).max(here.1)
+            } else {
+                target.1 - 1
+            };
+            self.unstick_toward(tx_wire, [target.0, level, target.2], climb, bridge)
                 .await?;
             return Ok(false);
         }

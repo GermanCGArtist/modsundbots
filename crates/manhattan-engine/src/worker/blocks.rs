@@ -15,6 +15,39 @@ pub(super) fn own_from_roof(
         || on_ground && target == (feet.0, feet.1 - 1, feet.2)
 }
 
+/// These two slots were swapped with a click the server has not come to. (A second at most: no click may follow the swap.)
+pub(super) fn swapped_since(
+    ops: &[(i32, u64, SlotOp)],
+    inv_slot: u8,
+    hotbar_slot: u8,
+    done: i32,
+    now: u64,
+) -> bool {
+    ops.iter().any(|o| {
+        o.0 > done && now < o.1 + 20 && matches!(o.2, SlotOp::Swap { inv, hotbar, .. } if inv == inv_slot && hotbar == hotbar_slot)
+    })
+}
+
+/// Whether the stop of this dig goes out once more: the server has answered the last one, and had 3 ticks to say that the
+/// block is gone. `need` is the dig's ticks by now, `game` the server's time: a long dig is begun anew only when the server
+/// would have broken the block by itself after a stop that came too early, at 100 % (`need` is up to 70 %). (One that came
+/// out of a stall 147 ticks behind was sent five stops in 3 s, all too early, and the bot drowned.)
+pub(super) fn stop_again(pb: &PendingBreak, need: u64, now: u64, acked: i32, game: i64) -> bool {
+    let since = now - pb.started_tick;
+    let counted = if pb.game == 0 {
+        0
+    } else {
+        (game - pb.game).max(0) as u64
+    };
+    let wait = 3 + 4 * u64::from(pb.again.0.min(3));
+    let worth =
+        since < need + 16 || need > LONG_DIG && counted < need * 3 / 2 + 40 && since < 4 * need;
+    pb.stop_sent && need > 1 && acked >= pb.seq && now >= pb.again.1 + wait && worth
+}
+
+/// Ticks for a whole dig over which the block counts as gone only when the server says so.
+const LONG_DIG: u64 = 40;
+
 impl WorkerState {
     pub(super) async fn select_slot_choice(
         &mut self,
@@ -73,6 +106,20 @@ impl WorkerState {
                 Ok(hotbar_slot)
             }
         }
+    }
+
+    /// The same two slots were swapped and the server has not answered: swapped once more, its next word on them fits both
+    /// before the first swap and after the second. (The bot took basalt for soul soil and built three blocks of it.)
+    pub(super) fn swap_under_way(&self, choice: SlotChoice) -> bool {
+        let SlotChoice::SwapFromInv {
+            inv_slot,
+            hotbar_slot,
+        } = choice
+        else {
+            return false;
+        };
+        let (done, now) = (self.told_seq.max(self.acked_seq), self.tick_num);
+        swapped_since(&self.slot_ops, inv_slot, hotbar_slot, done, now)
     }
 
     pub(super) async fn close_container_if_open(&mut self, tx_wire: &mut WireWriter) -> Result<()> {
@@ -218,6 +265,31 @@ impl WorkerState {
         if self.world.is_solid(target.0, target.1, target.2) {
             return Ok(PlaceOutcome::Placed);
         }
+        // (what stands there of a schematic, a wire or a torch, makes no room for a filler)
+        if self.world.built.is_some()
+            && !self.world.is_air(target.0, target.1, target.2)
+            && !self.world.is_fluid(target.0, target.1, target.2)
+            && !self
+                .world
+                .block_name(target.0, target.1, target.2)
+                .is_some_and(|n| n == "snow" || jobs::grows_over(n))
+        {
+            return Ok(PlaceOutcome::NoSupport);
+        }
+        // (nor water or lava of it that is poured already: a filler beside a farm's shaft took the place of its lava. A bot that
+        // is in lava itself puts a block wherever that gets it out)
+        let in_lava = [self.pose.block_pos(), self.grounded_block_pos()]
+            .iter()
+            .any(|f| self.world.is_lava(f.0, f.1, f.2));
+        if !in_lava
+            && self
+                .world
+                .built
+                .as_ref()
+                .is_some_and(|p| jobs::poured_as_planned(&self.world, p, target))
+        {
+            return Ok(PlaceOutcome::NoSupport);
+        }
         if self.pending_places.iter().any(|p| p.target == target) {
             // a second click on a cell whose first one is still on its way is refused by the server
             return Ok(PlaceOutcome::Cooldown);
@@ -334,6 +406,9 @@ impl WorkerState {
             return Ok(PlaceOutcome::Cooldown);
         }
 
+        if self.swap_under_way(choice) {
+            return Ok(PlaceOutcome::Cooldown);
+        }
         let hb = self.select_slot_choice(tx_wire, choice).await?;
         let cursor = match face {
             Direction::Up => [0.5f32, 1.0, 0.5],
@@ -353,6 +428,13 @@ impl WorkerState {
         );
         self.pose.angles = [yaw, pitch];
         self.block_seq += 1;
+        // (without it a filler block against a repeater set its delay instead)
+        let opens = self
+            .world
+            .block_name(sup.0, sup.1, sup.2)
+            .is_some_and(crate::schem::opens);
+        let sneaked = self.sneaking;
+        self.set_sneak(tx_wire, sneaked || opens).await?;
         tx_wire
             .send(
                 SB_USE_ITEM_ON,
@@ -370,9 +452,10 @@ impl WorkerState {
             )
             .await?;
         tx_wire.send(SB_PUNCH, &[]).await?;
+        self.set_sneak(tx_wire, sneaked).await?;
         if self.trace_clicks {
             crate::ledger::emit(
-                json!({"event":"place_click","worker":self.name,"seq":self.block_seq,"target":target,"support":sup,
+                json!({"event":"place_click","worker":self.name,"for":self.active_lease.as_ref().map(|l| l.job.doing()),"way":self.active_lease.as_ref().map(|l| l.job.way()),"seq":self.block_seq,"target":target,"support":sup,
                 "pos":self.pose.xyz,"hotbar":hb,"held":self.inv.slots[36 + usize::from(hb)].as_ref().map(|i| i.count)}),
             );
         }
@@ -413,8 +496,11 @@ impl WorkerState {
             self.pillar_next_until = self.tick_num + 20;
         }
         self.pillar_jump_until = 0;
+        // (a new block: what failed on the one before it is no reason to call this one unbreakable)
+        self.break_failures.remove(&target);
         if self.active_suite.is_none() {
             self.world.own_placed.insert(target);
+            self.note_filler(target, true);
             if self
                 .active_lease
                 .as_ref()
@@ -542,8 +628,10 @@ impl WorkerState {
                 self.try_place_block(tx_wire, c, None).await?,
                 PlaceOutcome::Placed
             ) {
-                // (not in own_placed: taking it down would let the water back)
-                self.world.own_placed.remove(&c);
+                // (not in own_placed: taking it down would let the water back. Round a schematic's water that is as it should be)
+                if self.world.built.is_none() {
+                    self.world.own_placed.remove(&c);
+                }
                 return Ok(Some(c));
             }
         }
@@ -785,6 +873,10 @@ impl WorkerState {
         let steady = self.stepper.on_ground && !self.stepper.in_water;
         if let Some(pb) = &mut self.pending_break {
             let elapsed = self.tick_num - pb.started_tick;
+            // (the server's count begins when it comes to the start, which may be seconds later)
+            if !pb.stop_sent && self.acked_seq < pb.seq {
+                pb.game = self.game_time;
+            }
             // begun afloat, and now it stands in the dry: the server counts all of it at the speed it has at the end. It
             // went on for the 3 minutes that stone takes under water, where 7 seconds were enough
             let need = if pb.hurried {
@@ -799,6 +891,19 @@ impl WorkerState {
             if pb.expected_ticks <= 1 && !pb.hurried {
                 if elapsed >= 5 {
                     pb.expected_ticks = 6;
+                    // (no instant break after all: the server had it in the air still, just off the block before. It has
+                    // counted since, and with the stop it is through; without, the bot waited 22 ticks and began again)
+                    self.block_seq += 1;
+                    let stop = encode_player_action(
+                        PlayerActionKind::StopDestroyBlock,
+                        bx,
+                        by,
+                        bz,
+                        face,
+                        self.block_seq,
+                    );
+                    tx_wire.send(SB_PLAYER_ACTION, &stop).await?;
+                    pb.seq = self.block_seq;
                 }
                 return Ok(DigResult::Breaking);
             }
@@ -820,9 +925,34 @@ impl WorkerState {
                 tx_wire.send(SB_PUNCH, &[]).await?;
                 pb.stop_sent = true;
                 pb.seq = self.block_seq;
-                if pb.hurried {
+                pb.again = (0, self.tick_num);
+                // (a long one waits for the server's word: the stop may have come too early for it. The bot took the lid
+                // over its head for gone, swam up into it, and noticed only after the whole dig once more)
+                if pb.hurried && full <= LONG_DIG {
                     self.go_ahead(target, state, full);
                 }
+            } else if stop_again(
+                pb,
+                expected_now,
+                self.tick_num,
+                self.acked_seq,
+                self.game_time,
+            ) {
+                // Answered, and the block still stands: the server had counted a tick or two less than the bot, and a stop
+                // under 70 % breaks nothing. It counts on from the same start: a second stop finishes the dig, where
+                // beginning anew took all of it once more. (Bots under a lid had no air left for that.)
+                self.block_seq += 1;
+                let stop = encode_player_action(
+                    PlayerActionKind::StopDestroyBlock,
+                    bx,
+                    by,
+                    bz,
+                    face,
+                    self.block_seq,
+                );
+                tx_wire.send(SB_PLAYER_ACTION, &stop).await?;
+                pb.again = (pb.again.0.saturating_add(1), self.tick_num);
+                pb.seq = self.block_seq;
             } else if elapsed >= expected_now + 16
                 && elapsed < expected_now + ACTION_ACK_TICKS
                 && (self.acked_seq < pb.seq || self.tick_num < self.acked_tick + 16)
@@ -885,6 +1015,8 @@ impl WorkerState {
                     expected_ticks: expected.max(1) + u64::from(retries) * 4,
                     last_swing_tick: self.tick_num,
                     stop_sent: false,
+                    again: (0, 0),
+                    game: self.game_time,
                     seq: self.block_seq,
                     retries,
                     had_falling_above: self.world.has_falling_above(bx, by, bz)
@@ -929,7 +1061,7 @@ impl WorkerState {
             self.block_seq += 1;
             if self.trace_clicks {
                 crate::ledger::emit(
-                    json!({"event":"dig_start","worker":self.name,"seq":self.block_seq,"target":target,
+                    json!({"event":"dig_start","worker":self.name,"for":self.active_lease.as_ref().map(|l| l.job.doing()),"way":self.active_lease.as_ref().map(|l| l.job.way()),"seq":self.block_seq,"target":target,
                     "expected":expected,"tick":self.tick_num}),
                 );
             }
@@ -972,6 +1104,8 @@ impl WorkerState {
                 // (an instant break needs no stop; a hurried dig of one tick does: without it every hasted dirt block
                 // waited for the retry, and a 16x10x5 box took 17 minutes)
                 stop_sent: at_once,
+                again: (0, 0),
+                game: self.game_time,
                 seq: self.block_seq,
                 retries: 0,
                 had_falling_above: self.world.has_falling_above(bx, by, bz),

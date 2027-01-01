@@ -282,6 +282,7 @@ impl WorkerState {
                 self.moved_at = (self.pose.xyz, self.tick_num);
                 self.chase = None;
                 self.target_since = None;
+                self.hand_on_own_blocks();
                 if kind_upper == "CLEAR_AREA" {
                     fill::note_digging(&work.boxes);
                 }
@@ -381,6 +382,7 @@ impl WorkerState {
             }
             "worker_command" => {
                 if body["action"].as_str() == Some("stop") {
+                    self.hand_on_own_blocks();
                     self.active_lease = None;
                     self.pending_break = None;
                     self.path_target = None;
@@ -607,6 +609,7 @@ impl WorkerState {
                 }
                 self.sent_pos = None;
                 self.stepper.reset();
+                self.stepper.sense(self.pose.xyz, &self.world);
                 self.stepper.careful = 20;
                 self.pending_break = None;
                 self.path_target = None;
@@ -664,6 +667,14 @@ impl WorkerState {
                     &mut self.living_flags,
                 );
             }
+            CB_EXPLODE if self.trace_clicks => {
+                let at = [
+                    crate::wire::read_f64(&mut b)?,
+                    crate::wire::read_f64(&mut b)?,
+                    crate::wire::read_f64(&mut b)?,
+                ];
+                crate::ledger::emit(json!({"event":"explosion","worker":self.name,"at":at}));
+            }
             CB_DAMAGE_EVENT => {
                 let id = crate::wire::read_varint_i32(&mut b)?;
                 let _kind = num(&mut b)?;
@@ -712,6 +723,8 @@ impl WorkerState {
                     crate::ledger::emit(
                         json!({"event":"death","worker":self.name,"by":by,"pos":self.pose.xyz}),
                     );
+                    // (the server gives its section to another bot within a second)
+                    self.hand_on_own_blocks();
                     self.end_bout("died");
                     self.world.note_death(
                         self.pose.xyz[0].floor() as i32,

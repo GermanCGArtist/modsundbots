@@ -19,6 +19,7 @@ pub const CB_CUSTOM_PAYLOAD: usize = 24;
 pub const CB_DAMAGE_EVENT: usize = 25;
 pub const CB_DISCONNECT: usize = 32;
 pub const CB_ENTITY_POSITION_SYNC: usize = 35;
+pub const CB_EXPLODE: usize = 36;
 pub const CB_FORGET_LEVEL_CHUNK: usize = 38;
 pub const CB_KEEP_ALIVE: usize = 45;
 pub const CB_LEVEL_CHUNK_WITH_LIGHT: usize = 46;

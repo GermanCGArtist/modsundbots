@@ -142,6 +142,52 @@ fn a_sections_drops_are_the_ones_in_it_and_right_beside_it() {
     }
 }
 
+/// The stop came a tick too early for the server: it goes out again once that has answered, and not for good.
+#[test]
+fn a_stop_that_broke_nothing_goes_out_again() {
+    let mut pb = PendingBreak {
+        hurried: true,
+        pos: (0, 0, 0),
+        started_tick: 0,
+        expected_ticks: 98,
+        last_swing_tick: 0,
+        stop_sent: false,
+        again: (0, 0),
+        game: 1000,
+        seq: 7,
+        retries: 0,
+        had_falling_above: false,
+    };
+    assert!(
+        !blocks::stop_again(&pb, 98, 200, 7, 1060),
+        "not stopped yet"
+    );
+    (pb.stop_sent, pb.again) = (true, (0, 98));
+    assert!(!blocks::stop_again(&pb, 98, 200, 6, 1060), "no answer yet");
+    assert!(
+        !blocks::stop_again(&pb, 98, 100, 7, 1060),
+        "the news of the broken block may be on its way"
+    );
+    assert!(blocks::stop_again(&pb, 98, 101, 7, 1060));
+    pb.again = (9, 180);
+    assert!(
+        blocks::stop_again(&pb, 98, 200, 7, 1180),
+        "the server is not through with it"
+    );
+    assert!(
+        !blocks::stop_again(&pb, 98, 200, 7, 1190),
+        "it has done them all: anew"
+    );
+    pb.again = (9, 380);
+    assert!(
+        !blocks::stop_again(&pb, 98, 400, 7, 1000),
+        "its clock stands still: not for good"
+    );
+    // a short one is begun anew at once
+    pb.again = (1, 13);
+    assert!(blocks::stop_again(&pb, 10, 20, 7, 1000) && !blocks::stop_again(&pb, 10, 30, 7, 1000));
+}
+
 #[test]
 fn hurried_digs_stop_when_the_server_takes_them() {
     // (ticks passed + 1) * progress >= 0.7, and not a tick earlier

@@ -479,6 +479,24 @@ impl Stepper {
         self.stuck_ticks = 0;
     }
 
+    /// Put somewhere by the server: whether it floats or stands there. (With 'on dry ground' after every reset a dig
+    /// under water was planned for 9 ticks where the server wanted 225, and a bot under a lid drowned.)
+    pub fn sense(&mut self, at: [f64; 3], world: &World) {
+        let (x, y, z) = (
+            at[0].floor() as i32,
+            at[1].floor() as i32,
+            at[2].floor() as i32,
+        );
+        if world.get_block(x, y - 1, z).is_none() {
+            return;
+        }
+        self.in_water =
+            world.is_water(x, y, z) || world.is_water(x, (at[1] + 0.4).floor() as i32, z);
+        self.on_ground = has_floor_support(world, at[0], at[1], at[2])
+            && (at[1] - at[1].floor()).abs() < 0.08
+            || on_fence(world, at);
+    }
+
     pub fn clear_path(&mut self) {
         self.waypoints.clear();
         self.stuck_ticks = 0;
@@ -584,13 +602,13 @@ impl Stepper {
             self.vy <= 0.0 && has_floor_support(world, pose.xyz[0], pose.xyz[1], pose.xyz[2]);
         if grounded_now {
             let floor_y = pose.xyz[1].floor();
-            if (pose.xyz[1] - floor_y).abs() < 0.08 {
+            if (pose.xyz[1] - floor_y).abs() < 0.08 && !on_fence(world, pose.xyz) {
                 pose.xyz[1] = floor_y;
                 self.vy = 0.0;
                 self.on_ground = true;
             }
         } else {
-            self.on_ground = false;
+            self.on_ground = self.vy <= 0.0 && on_fence(world, pose.xyz);
         }
 
         // The world changed under the plan: another bot dug the block the next step up stands on (this one jumped in
@@ -644,6 +662,10 @@ impl Stepper {
                 .abs()
                 .max((z - f64::from(b.2) - 0.5).abs())
         };
+        // (nor up into one its head only touches: 0.00001 inside the lid over it, a bot swam on up into that, was put back
+        // by the server every tick, and drowned)
+        let touches =
+            |b: &(i32, i32, i32)| (0.0..0.01).contains(&(at[1] + PLAYER_H - f64::from(b.1)));
         let clear = |x: f64, y: f64, z: f64| {
             if burning {
                 !aabb_any(x, y, z, |bx, by, bz| world.is_solid(bx, by, bz))
@@ -651,7 +673,9 @@ impl Stepper {
                 !aabb_any(x, y, z, |bx, by, bz| {
                     !is_open_for_body(world, bx, by, bz)
                         && !inside.iter().any(|b| {
-                            *b == (bx, by, bz) && off(x, z, b) >= off(at[0], at[2], b) - 1e-9
+                            *b == (bx, by, bz)
+                                && off(x, z, b) >= off(at[0], at[2], b) - 1e-9
+                                && !(y > at[1] && touches(b))
                         })
                 })
             }
@@ -660,7 +684,12 @@ impl Stepper {
         let mut h_coll = false;
         let prev_xz = (pose.xyz[0], pose.xyz[2]);
 
-        if let Some(&(wx, wy, wz)) = self.waypoints.front() {
+        // Falling past it: a way planned in mid-air led back up, and the bot steered for it, off the block 11 or 15 below that
+        // it had stepped down to. (Two bots fell 25 and 26 that way, and died.)
+        let past = |wy: i32| {
+            !self.on_ground && !self.in_water && self.vy < 0.0 && f64::from(wy) > pose.xyz[1] + 1.5
+        };
+        if let Some(&(wx, wy, wz)) = self.waypoints.front().filter(|w| !past(w.1)) {
             let mut tx = f64::from(wx) + 0.5;
             let mut tz = f64::from(wz) + 0.5;
             let need_jump = wy > pose.xyz[1].floor() as i32;
@@ -782,7 +811,23 @@ impl Stepper {
             }
         } else if !self.on_ground {
             let next_y = pose.xyz[1] + self.vy;
-            if self.vy <= 0.0 {
+            // a fence or wall is half a block higher than its cell: fallen onto its cell's top, the server set the bot back
+            // up every tick, for good
+            let (cx, cz) = (pose.xyz[0].floor() as i32, pose.xyz[2].floor() as i32);
+            let fence = [next_y.floor() as i32, next_y.floor() as i32 - 1]
+                .into_iter()
+                .filter(|y| {
+                    world
+                        .info(cx, *y, cz)
+                        .is_some_and(|b| b.tall && b.is_solid())
+                })
+                .map(|y| f64::from(y) + 1.5)
+                .find(|top| next_y <= *top && pose.xyz[1] >= *top - 0.01);
+            if let Some(top) = fence.filter(|_| self.vy <= 0.0) {
+                pose.xyz[1] = top;
+                self.vy = 0.0;
+                self.on_ground = true;
+            } else if self.vy <= 0.0 {
                 // the top of the block the feet would enter (floor() was one block too low)
                 let test_floor = next_y.ceil();
                 if has_floor_support(world, pose.xyz[0], test_floor, pose.xyz[2])
@@ -850,6 +895,15 @@ impl Stepper {
 fn under_ceiling(y: f64, vy: f64) -> Option<f64> {
     let top = (y + vy + PLAYER_H).floor() - PLAYER_H - 1e-9;
     (vy > 0.0 && top > y).then_some(top)
+}
+
+/// On top of a fence or wall, half a block over its cell.
+fn on_fence(world: &World, at: [f64; 3]) -> bool {
+    let y = (at[1] - 1.5).round();
+    (at[1] - 1.5 - y).abs() < 0.02
+        && world
+            .info(at[0].floor() as i32, y as i32, at[2].floor() as i32)
+            .is_some_and(|b| b.tall && b.is_solid())
 }
 
 pub fn has_floor_support(world: &World, x: f64, feet_y: f64, z: f64) -> bool {
@@ -1435,6 +1489,47 @@ mod tests {
     }
 
     #[test]
+    fn dives_straight_down_a_shaft() {
+        let mut w = flat_test_world();
+        let (stone, water) = (
+            9,
+            crate::registry::find_block_by_name("water")
+                .unwrap()
+                .start_id,
+        );
+        for y in -60..=-19 {
+            for x in 0..=4 {
+                for z in 0..=4 {
+                    let inner = (1..=3).contains(&x) && (1..=3).contains(&z);
+                    w.set_block(
+                        x,
+                        y,
+                        z,
+                        if !inner || y == -60 {
+                            stone
+                        } else if y <= -20 {
+                            water
+                        } else {
+                            0
+                        },
+                    );
+                }
+            }
+        }
+        let goal = (1, -58, 3);
+        let h = |x: i32, y: i32, z: i32| {
+            ((x - goal.0).abs() + (y - goal.1).abs() + (z - goal.2).abs()) * 10
+        };
+        let way = find_path(&w, (2, -21, 2), |x, y, z| (x, y, z) == goal, h, 20_000).unwrap();
+        let sideways = std::iter::once((2, -21, 2))
+            .chain(way.iter().copied())
+            .zip(way.iter())
+            .filter(|(a, b)| (a.0, a.2) != (b.0, b.2))
+            .count();
+        assert!(sideways <= 2, "{sideways} steps to the side: {way:?}");
+    }
+
+    #[test]
     fn strides_down_through_water() {
         let mut world = flat_test_world();
         let water = crate::registry::find_block_by_name("water")
@@ -1556,6 +1651,35 @@ mod tests {
 
     /// From a ledge five over the floor of a tunnel, never elsewhere.
     #[test]
+    fn lands_on_a_fence_half_a_block_up_and_walks_off() {
+        let mut world = flat_test_world();
+        let fence = crate::registry::state_id("oak_fence", []).unwrap();
+        world.set_block(0, -60, 0, fence);
+        let mut pose = Pose {
+            xyz: [0.5, -57.0, 0.5],
+            angles: [0.0, 0.0],
+        };
+        let mut s = Stepper::default();
+        for _ in 0..40 {
+            s.tick(&mut pose, &world);
+        }
+        assert!(
+            s.on_ground && (pose.xyz[1] + 58.5).abs() < 1e-6,
+            "{:?}",
+            pose.xyz
+        );
+        s.set_path(vec![(1, -60, 0)]);
+        for _ in 0..40 {
+            s.tick(&mut pose, &world);
+        }
+        assert!(
+            s.on_ground && pose.xyz == [1.5, -60.0, 0.5],
+            "{:?}",
+            pose.xyz
+        );
+    }
+
+    #[test]
     fn drops_five_into_a_tunnel() {
         let mut world = flat_test_world();
         for z in 0..=15 {
@@ -1593,6 +1717,64 @@ mod tests {
             }
             assert_eq!(pose.block_pos(), (9, -60, 5), "stride {stride}");
         }
+    }
+
+    #[test]
+    fn falls_straight_with_a_way_back_up() {
+        let mut world = flat_test_world();
+        world.set_block(6, -50, 5, 1);
+        for stride in [0.0, 4.0] {
+            let mut pose = Pose {
+                xyz: [6.5, -40.0, 5.5],
+                angles: [0.0, 0.0],
+            };
+            let mut stepper = Stepper {
+                stride,
+                ..Default::default()
+            };
+            for t in 0..60 {
+                if t == 8 {
+                    stepper.set_path(vec![(7, -39, 5), (8, -39, 5)]);
+                }
+                stepper.tick(&mut pose, &world);
+                if stepper.on_ground {
+                    break;
+                }
+            }
+            assert_eq!(pose.block_pos(), (6, -49, 5), "stride {stride}");
+        }
+    }
+
+    /// Under water, the head 0.00001 inside the lid as the server had put it: it stays under it and knows it floats.
+    #[test]
+    fn stays_under_a_lid_its_head_touches() {
+        let mut world = flat_test_world();
+        let water = crate::registry::find_block_by_name("water")
+            .unwrap()
+            .start_id;
+        for y in -60..=-56 {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                world.set_block(5 + dx, y, 5 + dz, 1);
+            }
+            world.set_block(5, y, 5, water);
+        }
+        world.set_block(5, -55, 5, 1);
+        assert!(world.is_water(5, -58, 5));
+        let mut pose = Pose {
+            xyz: [5.5, -56.79999, 5.5],
+            angles: [0.0, 0.0],
+        };
+        let mut s = Stepper::default();
+        s.reset();
+        s.sense(pose.xyz, &world);
+        assert!(s.in_water && !s.on_ground);
+        for _ in 0..40 {
+            s.swim_up = true;
+            s.tick(&mut pose, &world);
+            assert!(pose.xyz[1] <= -56.79999 + 1e-9, "{:?}", pose.xyz);
+        }
+        s.sense([5.5, -60.0, 5.5], &world);
+        assert!(s.in_water && s.on_ground);
     }
 
     #[test]
