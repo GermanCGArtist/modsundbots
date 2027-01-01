@@ -1,4 +1,5 @@
 mod activity;
+mod export_dialog;
 pub mod import_dedup;
 mod map_build;
 pub mod map_view;
@@ -33,7 +34,6 @@ use mub_ui::{AppCtx, ToastTone};
 pub enum ArchiveSubTab {
     ImportDedup,
     SnapshotsRebuild,
-    MapView,
     Sftp,
     Console,
 }
@@ -67,10 +67,13 @@ enum FolderPickTarget {
     RebuildZipFolder,
     MapStoreDir,
     SftpDownloadDest,
+    ExportOut,
 }
 
 pub enum ArchiveAction {
     Toast(ToastTone, String),
+    /// Show the Map page.
+    OpenMap,
 }
 
 enum ArchiveBgEvent {
@@ -157,6 +160,12 @@ enum ArchiveBgEvent {
     },
     SftpError(String),
     Progress(ArchiveProgressEvent),
+    /// The area that changed over all days, for the export dialog.
+    ExportArea(Result<Option<mub_archive::export::Area>, String>),
+    /// `None` when the estimate was cancelled.
+    ExportEstimate(Option<Result<mub_archive::export::Estimate, String>>),
+    ExportProgress(mub_archive::export::Progress),
+    ExportFinished(Result<mub_archive::export::Summary, String>),
     OpError(String),
 }
 
@@ -285,6 +294,11 @@ pub struct ArchiveViewState {
     gdrive_busy: bool,
 
     pub map_view: MapViewState,
+    /// EXPORT was pressed; the dialog opens once the map is loaded.
+    export_requested: bool,
+    export: Option<export_dialog::ExportDialog>,
+    /// What the last export wrote.
+    last_export: Vec<PathBuf>,
     pub sftp: sftp::SftpViewState,
 
     tx: mpsc::UnboundedSender<ArchiveBgEvent>,
@@ -398,6 +412,9 @@ impl ArchiveViewState {
             gdrive_show_advanced: false,
             gdrive_busy: false,
             map_view: MapViewState::new(),
+            export_requested: false,
+            export: None,
+            last_export: Vec::new(),
             sftp: sftp::SftpViewState::new(paths),
             tx,
             rx,
@@ -1076,6 +1093,7 @@ impl ArchiveViewState {
                         FolderPickTarget::SftpDownloadDest => {
                             self.spawn_sftp_download_to_folder(rt, ctx, path);
                         }
+                        FolderPickTarget::ExportOut => self.set_export_folder(&path),
                     }
                 }
                 ArchiveBgEvent::MapJarPicked(path) => {
@@ -1109,7 +1127,7 @@ impl ArchiveViewState {
                             self.push_log(&msg);
                             actions.push(ArchiveAction::Toast(ToastTone::Mr, msg));
                             self.map_view.show_quick_map(paths, map.name);
-                            self.sub_tab = ArchiveSubTab::MapView;
+                            actions.push(ArchiveAction::OpenMap);
                         }
                         Err(err) => {
                             self.push_log(format!("Quick map FAILED: {err}"));
@@ -1338,6 +1356,12 @@ impl ArchiveViewState {
                     self.sftp.loading_dir = false;
                     self.push_log(format!("SFTP ERROR: {err}"));
                     actions.push(ArchiveAction::Toast(ToastTone::Danger, err));
+                }
+                ArchiveBgEvent::ExportArea(found) => self.on_export_area(found, actions),
+                ArchiveBgEvent::ExportEstimate(result) => self.on_export_estimate(result),
+                ArchiveBgEvent::ExportProgress(p) => self.on_export_progress(p),
+                ArchiveBgEvent::ExportFinished(result) => {
+                    self.on_export_finished(result, actions);
                 }
                 ArchiveBgEvent::OpError(err) => {
                     self.installing_tool = None;
@@ -1596,9 +1620,137 @@ impl ArchiveViewState {
         let palette = app.palette;
         let rt = app.rt;
         let paths = app.paths;
-        let profiles = app.profiles;
 
         let mut actions = Vec::new();
+
+        self.prepare(ctx, app);
+
+        // 1. Top Repository & Tool Bar
+        self.ui_repo_header(ui, ctx, palette, rt, paths, &mut actions);
+        ui.add_space(6.0);
+
+        if self.active_repo().is_none() {
+            self.ui_empty_state(ui, palette);
+            ui.add_space(6.0);
+            if theme::term_button(ui, palette, "QUICK MAPS", ButtonTone::Focus)
+                .on_hover_text("Map a world folder or .zip without an archive repository")
+                .clicked()
+            {
+                self.map_view.quick_mode = true;
+                actions.push(ArchiveAction::OpenMap);
+            }
+        } else {
+            self.ui_sub_tabs(ui, app, &mut actions);
+        }
+
+        self.ui_modals(ctx, app, &mut actions);
+
+        actions
+    }
+
+    /// The Map page: the map of an archive or a quick map, with region selection and export.
+    pub fn ui_map_page(&mut self, ui: &mut egui::Ui, app: &AppCtx<'_>) -> Vec<ArchiveAction> {
+        let ctx = &ui.ctx().clone();
+        let palette = app.palette;
+
+        let mut actions = Vec::new();
+        self.prepare(ctx, app);
+
+        self.ui_map_header(ui, palette);
+        ui.add_space(6.0);
+        if self.job_running {
+            ui.label(
+                RichText::new(&self.job_label)
+                    .monospace()
+                    .size(11.0)
+                    .color(palette.focus),
+            );
+            ui.add_space(4.0);
+        }
+        self.ui_last_export(ui, palette);
+
+        if self.active_repo().is_none() && !self.map_view.quick_mode {
+            theme::term_surface(ui, palette, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No world archive is set up yet. Add one under Archives, or map a single world.")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.ink_dim),
+                );
+                if theme::term_button(ui, palette, "QUICK MAPS", ButtonTone::Focus).clicked() {
+                    self.map_view.quick_mode = true;
+                }
+            });
+        } else {
+            if let Some(build) = &self.map_build {
+                egui::CollapsingHeader::new("Map build regions").show(ui, |ui| {
+                    build.draw_regions(ui, palette);
+                });
+            }
+            self.ui_map_view_tab(ui, app, &mut actions);
+        }
+
+        self.ui_export_dialog(ctx, app, &mut actions);
+        self.ui_modals(ctx, app, &mut actions);
+
+        actions
+    }
+
+    /// Which map the page shows.
+    fn ui_map_header(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        theme::term_surface(ui, palette, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("WORLD MAP")
+                        .monospace()
+                        .size(14.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                if !self.map_view.quick_mode && !self.store.repos.is_empty() {
+                    ui.add_space(12.0);
+                    self.ui_repo_picker(ui);
+                }
+            });
+        });
+    }
+
+    fn ui_repo_picker(&mut self, ui: &mut egui::Ui) {
+        let active_id = self.selected_repo_id.clone().unwrap_or_default();
+        let active_name = self
+            .active_repo()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "<select>".into());
+        ui.add_enabled_ui(!self.job_running, |ui| {
+            egui::ComboBox::from_id_salt("archive_repo_select")
+                .selected_text(RichText::new(&active_name).monospace().size(12.0))
+                .width(210.0)
+                .show_ui(ui, |ui| {
+                    for repo in &self.store.repos {
+                        if ui
+                            .selectable_label(active_id == repo.id, &repo.name)
+                            .clicked()
+                        {
+                            self.selected_repo_id = Some(repo.id.clone());
+                            self.loaded_repo_key = None;
+                            self.snapshots.clear();
+                            self.selected_snapshot_ids.clear();
+                            self.local_repo_stats = None;
+                            self.map_view.invalidate_for_repo(Some(&repo.id));
+                            self.map_view.quick_mode = false;
+                        }
+                    }
+                });
+        });
+    }
+
+    /// Tool health, the snapshots of the selected archive and the default folders.
+    fn prepare(&mut self, ctx: &egui::Context, app: &AppCtx<'_>) {
+        let rt = app.rt;
+        let paths = app.paths;
+        let profiles = app.profiles;
 
         if !self.tool_health_requested {
             self.tool_health_requested = true;
@@ -1631,109 +1783,94 @@ impl ArchiveViewState {
         if self.rebuild_profile_id.is_none() {
             self.rebuild_profile_id = profiles.profiles.first().map(|p| p.id.clone());
         }
+    }
 
-        // 1. Top Repository & Tool Bar
-        self.ui_repo_header(ui, ctx, palette, rt, paths, &mut actions);
-        ui.add_space(6.0);
-
-        let quick_only = self.sub_tab == ArchiveSubTab::MapView && self.map_view.quick_mode;
-        if self.active_repo().is_none() && !quick_only {
-            self.ui_empty_state(ui, palette);
-            ui.add_space(6.0);
-            if theme::term_button(ui, palette, "QUICK MAPS", ButtonTone::Focus)
-                .on_hover_text("Map a world folder or .zip without an archive repository")
-                .clicked()
+    fn ui_sub_tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        app: &AppCtx<'_>,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        let ctx = &ui.ctx().clone();
+        let palette = app.palette;
+        let rt = app.rt;
+        let paths = app.paths;
+        ui.horizontal(|ui| {
+            if theme::term_tab(
+                ui,
+                palette,
+                "Import",
+                self.sub_tab == ArchiveSubTab::ImportDedup,
+            )
+            .clicked()
             {
-                self.map_view.quick_mode = true;
-                self.sub_tab = ArchiveSubTab::MapView;
+                self.sub_tab = ArchiveSubTab::ImportDedup;
             }
-        } else {
-            // Sub-tabs
-            ui.horizontal(|ui| {
-                if theme::term_tab(
-                    ui,
-                    palette,
-                    "Import",
-                    self.sub_tab == ArchiveSubTab::ImportDedup,
-                )
-                .clicked()
-                {
-                    self.sub_tab = ArchiveSubTab::ImportDedup;
-                }
-                ui.add_space(12.0);
-                if theme::term_tab(
-                    ui,
-                    palette,
-                    &format!("Snapshots ({})", self.snapshots.len()),
-                    self.sub_tab == ArchiveSubTab::SnapshotsRebuild,
-                )
-                .clicked()
-                {
-                    self.sub_tab = ArchiveSubTab::SnapshotsRebuild;
-                }
-                ui.add_space(12.0);
-                if theme::term_tab(ui, palette, "Map", self.sub_tab == ArchiveSubTab::MapView)
-                    .clicked()
-                {
-                    self.sub_tab = ArchiveSubTab::MapView;
-                }
-                ui.add_space(12.0);
-                if theme::term_tab(ui, palette, "SFTP", self.sub_tab == ArchiveSubTab::Sftp)
-                    .clicked()
-                {
-                    self.sub_tab = ArchiveSubTab::Sftp;
-                }
-                ui.add_space(12.0);
-                if theme::term_tab(
-                    ui,
-                    palette,
-                    &format!("Logs ({})", self.job_logs.len()),
-                    self.sub_tab == ArchiveSubTab::Console,
-                )
-                .clicked()
-                {
-                    self.sub_tab = ArchiveSubTab::Console;
-                }
-            });
-            theme::term_divider(ui, palette);
-            ui.add_space(4.0);
+            ui.add_space(12.0);
+            if theme::term_tab(
+                ui,
+                palette,
+                &format!("Snapshots ({})", self.snapshots.len()),
+                self.sub_tab == ArchiveSubTab::SnapshotsRebuild,
+            )
+            .clicked()
+            {
+                self.sub_tab = ArchiveSubTab::SnapshotsRebuild;
+            }
+            ui.add_space(12.0);
+            if theme::term_tab(ui, palette, "SFTP", self.sub_tab == ArchiveSubTab::Sftp).clicked() {
+                self.sub_tab = ArchiveSubTab::Sftp;
+            }
+            ui.add_space(12.0);
+            if theme::term_tab(
+                ui,
+                palette,
+                &format!("Logs ({})", self.job_logs.len()),
+                self.sub_tab == ArchiveSubTab::Console,
+            )
+            .clicked()
+            {
+                self.sub_tab = ArchiveSubTab::Console;
+            }
+        });
+        theme::term_divider(ui, palette);
+        ui.add_space(4.0);
 
-            match self.sub_tab {
-                ArchiveSubTab::ImportDedup => {
-                    self.ui_import_dedup_tab(ui, ctx, palette, rt, paths, &mut actions);
-                }
-                ArchiveSubTab::SnapshotsRebuild => {
-                    self.ui_snapshots_rebuild_tab(ui, app, &mut actions);
-                }
-                ArchiveSubTab::MapView => {
-                    if let Some(build) = &self.map_build {
-                        egui::CollapsingHeader::new("Map build regions").show(ui, |ui| {
-                            build.draw_regions(ui, palette);
-                        });
-                    }
-                    self.ui_map_view_tab(ui, app, &mut actions);
-                }
-                ArchiveSubTab::Sftp => {
-                    self.ui_sftp_tab(ui, ctx, palette, rt, paths, &mut actions);
-                }
-                ArchiveSubTab::Console => {
-                    self.ui_full_console_tab(ui, ctx, palette, &mut actions);
-                }
+        match self.sub_tab {
+            ArchiveSubTab::ImportDedup => {
+                self.ui_import_dedup_tab(ui, ctx, palette, rt, paths, actions);
+            }
+            ArchiveSubTab::SnapshotsRebuild => {
+                self.ui_snapshots_rebuild_tab(ui, app, actions);
+            }
+            ArchiveSubTab::Sftp => {
+                self.ui_sftp_tab(ui, ctx, palette, rt, paths, actions);
+            }
+            ArchiveSubTab::Console => {
+                self.ui_full_console_tab(ui, ctx, palette, actions);
             }
         }
+    }
 
+    fn ui_modals(
+        &mut self,
+        ctx: &egui::Context,
+        app: &AppCtx<'_>,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        let palette = app.palette;
+        let rt = app.rt;
+        let paths = app.paths;
         if self.show_new_repo_modal {
-            self.ui_repo_modal(ctx, palette, rt, paths, &mut actions);
+            self.ui_repo_modal(ctx, palette, rt, paths, actions);
         }
         if self.show_import_modal {
-            self.ui_import_existing_modal(ctx, palette, rt, paths, &mut actions);
+            self.ui_import_existing_modal(ctx, palette, rt, paths, actions);
         }
         if self.show_gdrive_modal {
-            self.ui_connect_gdrive_modal(ctx, palette, rt, paths, &mut actions);
+            self.ui_connect_gdrive_modal(ctx, palette, rt, paths, actions);
         }
-        self.ui_sftp_modals(ctx, palette, rt, paths, &mut actions);
-
-        actions
+        self.ui_sftp_modals(ctx, palette, rt, paths, actions);
     }
 
     fn ui_repo_header(
@@ -1831,6 +1968,17 @@ impl ArchiveViewState {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.active_repo().is_some()
+                        && theme::term_button(ui, palette, "EXPORT", ButtonTone::Cta)
+                            .on_hover_text(
+                                "Timelapse video and offline web view of this archive's map",
+                            )
+                            .clicked()
+                    {
+                        self.map_view.quick_mode = false;
+                        self.export_requested = true;
+                        actions.push(ArchiveAction::OpenMap);
+                    }
                     if theme::term_button(ui, palette, "IMPORT EXISTING", ButtonTone::Focus)
                         .clicked()
                     {
@@ -1856,12 +2004,6 @@ impl ArchiveViewState {
                 ui.add_space(6.0);
                 theme::term_divider(ui, palette);
 
-                let active_id = self.selected_repo_id.clone().unwrap_or_default();
-                let active_name = self
-                    .active_repo()
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| "<select>".into());
-
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("ACTIVE REPO:")
@@ -1869,27 +2011,7 @@ impl ArchiveViewState {
                             .size(11.5)
                             .color(palette.ink_muted),
                     );
-                    ui.add_enabled_ui(!self.job_running, |ui| {
-                    egui::ComboBox::from_id_salt("archive_repo_select")
-                        .selected_text(RichText::new(&active_name).monospace().size(12.0))
-                        .width(210.0)
-                        .show_ui(ui, |ui| {
-                            for repo in &self.store.repos {
-                                if ui
-                                    .selectable_label(active_id == repo.id, &repo.name)
-                                    .clicked()
-                                {
-                                    self.selected_repo_id = Some(repo.id.clone());
-                                    self.loaded_repo_key = None;
-                                    self.snapshots.clear();
-                                    self.selected_snapshot_ids.clear();
-                                    self.local_repo_stats = None;
-                                    self.map_view.invalidate_for_repo(Some(&repo.id));
-                                    self.map_view.quick_mode = false;
-                                }
-                            }
-                        });
-                    });
+                    self.ui_repo_picker(ui);
 
                     if let Some(repo) = self.active_repo().cloned() {
                         let engine_badge = match repo.engine {

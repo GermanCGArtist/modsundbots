@@ -132,10 +132,28 @@ Toggle **FLEET MAP** on **06 WALL** to inspect all bots sharing coordinates on a
 A top-down web map of your worlds, served on `127.0.0.1` only.
 
 - **While archiving:** every world is added to the repository's map right after it is backed up (Soho and Restic). An open web page picks up new days by itself. Untick *Add each archived world to the Claudius web map* in the repository settings to turn this off.
-- **Older Soho backups:** `08 ARCHIVES` → `03 MAP VIEW` → **BUILD FULL MAP**. It shows the days done, the time left and the regions being read, and each finished day appears on the map. **PAUSE** frees the repository for backups; after **STOP**, or closing the app, **CONTINUE BUILD** picks up where it was. Old Restic snapshots are not backfilled.
-- **Just looking:** **QUICK MAPS** in the same tab maps a single world folder or `.zip` without archiving it, or use `mub archive map-add <world|zip> --open` (also `map-list`, `map-remove`; MCP `map_add_world`, `map_list_quick`).
+- **Older Soho backups:** `MAP` → **BUILD FULL MAP**. It shows the days done, the time left and the regions being read, and each finished day appears on the map. **PAUSE** frees the repository for backups; after **STOP**, or closing the app, **CONTINUE BUILD** picks up where it was. Old Restic snapshots are not backfilled.
+- **Just looking:** **QUICK MAPS** on the same page maps a single world folder or `.zip` without archiving it, or use `mub archive map-add <world|zip> --open` (also `map-list`, `map-remove`; MCP `map_add_world`, `map_list_quick`).
 
 Block colours come from an installed Minecraft client `.jar`. In a multi-zip item, only the main world is mapped automatically.
+
+## Map Export
+
+Top-down pictures of a region over all backup days, from the map above. Nothing needs the app or a server to be looked at afterwards.
+
+- **One click:** **EXPORT** in the Archives header opens the Map page with a 4k video and a web view of the selection, or without one of the part of the map that kept changing.
+- **A region:** on the `MAP` page press **SELECT AREA**, drag a rectangle, then **EXPORT...**. The rectangle is remembered per archive.
+- **Video:** one frame per day; 4k is H.264 `.mp4`, 8k H.265 `.mp4`, 16k ProRes `.mov`. Needs `ffmpeg` (the dialog can download it on Windows and Linux).
+- **Image sequence:** `day_0001.jpg` (quality 95) or `.png` in 4k, 8k or 16k. A stopped export continues where it was.
+- **Web view:** a folder with `index.html` that opens from disk, with pan, zoom, day slider and play, at 16 pixels a block.
+- **Sizes:** the long side is 3840, 7680 or 15360 pixels, in the shape of the region or 16:9. 16k shows 16 pixels a block up to about 960 x 540 blocks; larger regions are scaled down.
+- **Days:** by default days on which the region did not change are left out, and so are old snapshots filed at a later day.
+
+The dialog shows the expected size and the free space before it starts. The same from the command line:
+
+```
+mub archive map-export <map store folder> --out <folder> --area 1100,600,1419,779 --size 4k --video --web
+```
 
 ## CLI Reference
 
@@ -154,6 +172,7 @@ Run `mub <command> --help` for complete flags and options. Profiles and accounts
 | `mub windows <list \| show \| hide \| unhide --all>` | Manage hidden/visible game windows |
 | `mub replay <scan \| list \| recover \| splice \| send>` | Scan, recover, splice, and export Flashback sessions |
 | `mub archive <init \| list \| snapshots \| backup \| restore \| index \| verify \| repair>` | Manage Soho world archive repositories |
+| `mub archive map-export <store> --out <folder>` | Video, image sequence and offline web view of a map region |
 | `mub java detect` | List detected local Java runtimes |
 | `mub update [--check] [--token PAT]` | Check for or self-install a new ModsUndBots release |
 | `mub mcp` | Start the JSON-RPC 2.0 MCP server over stdio |

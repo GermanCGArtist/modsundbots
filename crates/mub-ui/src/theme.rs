@@ -92,6 +92,7 @@ pub enum NavIcon {
     Wall,
     Replays,
     Archives,
+    Map,
     Manhattan,
     Servers,
 }
@@ -1484,6 +1485,21 @@ fn paint_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) 
                 (20.0, 8.0),
             ]);
             path(&[(10.0, 12.0), (14.0, 12.0)]);
+        }
+        NavIcon::Map => {
+            path(&[
+                (3.0, 6.0),
+                (9.0, 4.0),
+                (15.0, 7.0),
+                (21.0, 5.0),
+                (21.0, 18.0),
+                (15.0, 20.0),
+                (9.0, 17.0),
+                (3.0, 19.0),
+                (3.0, 6.0),
+            ]);
+            path(&[(9.0, 4.0), (9.0, 17.0)]);
+            path(&[(15.0, 7.0), (15.0, 20.0)]);
         }
         NavIcon::Manhattan => {
             for (x, y) in [(6.0, 16.0), (12.0, 10.0), (18.0, 4.0)] {

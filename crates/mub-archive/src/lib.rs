@@ -22,7 +22,7 @@ pub use gdrive::{
 pub use map::{
     DayReport, DimBounds, IngestProgress, MapCell, MapIngestSummary, MapRenderer, MapStoreStatus,
     MapTileOutcome, MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, add_quick_map,
-    clear_map_tile_cache, forget_damaged_map_days, ingest_soho_to_map,
+    clear_map_tile_cache, export, forget_damaged_map_days, ingest_soho_to_map,
     ingest_soho_to_map_with_progress, inspect_map_store, list_quick_maps, open_map_renderer,
     parse_day_spec, remove_quick_map, resolve_client_jar, serve_map_web_blocking,
     start_map_web_server, sweep_map_thumbs,
@@ -48,7 +48,10 @@ pub use soho::{
 };
 pub use staging::{clean_staging_dir, unwrap_single_dir};
 pub use store::{ArchiveEngine, ArchiveRepoConfig, ArchiveRepoStore};
-pub use tools::{check_tool_health, install_rclone_tool, install_restic_tool, resolve_tool_binary};
+pub use tools::{
+    check_tool_health, find_ffmpeg, install_ffmpeg_tool, install_rclone_tool, install_restic_tool,
+    resolve_tool_binary,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RepoSource {

@@ -365,6 +365,7 @@ impl eframe::App for MubApp {
                         Some(arch_badge.as_str()),
                         palette.focus,
                     ),
+                    (ActiveView::Map, NavIcon::Map, "MAP", None, palette.focus),
                     (
                         ActiveView::Manhattan,
                         NavIcon::Manhattan,
@@ -522,7 +523,7 @@ impl eframe::App for MubApp {
                     let actions = self.replays.ui(ui, &app);
                     self.handle_replays_actions(actions, ctx);
                 }
-                ActiveView::Archives => {
+                ActiveView::Archives | ActiveView::Map => {
                     let app = AppCtx {
                         rt: &self.rt,
                         paths: &self.paths,
@@ -534,7 +535,11 @@ impl eframe::App for MubApp {
                         detected_javas: &self.detected_javas,
                         version_cache: &mut self.version_cache,
                     };
-                    let actions = self.archive.ui(ui, &app);
+                    let actions = if self.active_view == ActiveView::Map {
+                        self.archive.ui_map_page(ui, &app)
+                    } else {
+                        self.archive.ui(ui, &app)
+                    };
                     self.handle_archive_actions(actions);
                 }
                 ActiveView::Manhattan => self.ui_manhattan(ui, ctx, &palette),
@@ -699,6 +704,7 @@ impl MubApp {
                             palette.focus,
                             13,
                         ),
+                        ("> go map (region export)", "MAP", palette.focus, 14),
                         ("> go accounts", "08 ACCOUNTS", palette.player, 3),
                         ("> go config", "09 CONFIG", palette.meta, 5),
                         ("> launch all bots (staggered)", "SWARM", palette.bot, 6),
@@ -723,6 +729,7 @@ impl MubApp {
                                 11 => self.active_view = ActiveView::Archives,
                                 12 => self.active_view = ActiveView::Manhattan,
                                 13 => self.active_view = ActiveView::Servers,
+                                14 => self.active_view = ActiveView::Map,
                                 _ => {}
                             }
                         }

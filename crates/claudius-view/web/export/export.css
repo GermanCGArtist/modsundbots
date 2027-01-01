@@ -1,0 +1,12 @@
+html, body { height: 100%; margin: 0; overflow: hidden; background: #0c0e14; color: #d7dbe6;
+  font: 13px ui-monospace, Consolas, monospace; }
+#map { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+#map.drag { cursor: grabbing; }
+#bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; align-items: center;
+  padding: 8px 12px; background: #11141d; border-top: 1px solid #2f3850; flex-wrap: wrap; }
+button, select { font: inherit; color: inherit; background: #161b26; border: 1px solid #2f3850;
+  padding: 3px 12px; cursor: pointer; }
+button:hover, select:hover { background: #252e42; }
+#slider { flex: 1; min-width: 120px; }
+#day { min-width: 16ch; }
+#at { min-width: 18ch; text-align: right; }

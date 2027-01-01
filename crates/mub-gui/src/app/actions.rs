@@ -862,6 +862,7 @@ impl MubApp {
                 ArchiveAction::Toast(tone, msg) => {
                     self.push_toast(tone, msg);
                 }
+                ArchiveAction::OpenMap => self.active_view = ActiveView::Map,
             }
         }
     }

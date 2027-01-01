@@ -316,6 +316,93 @@ pub async fn install_rclone_tool(tools_dir: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// The `ffmpeg` to use (installed by MUB, beside the program or on PATH) if it runs and has
+/// `encoder`.
+pub fn find_ffmpeg(tools_dir: &Path, encoder: &str) -> Option<PathBuf> {
+    let bin = resolve_tool_binary("ffmpeg", tools_dir);
+    let mut cmd = std::process::Command::new(&bin);
+    fs_util::configure_background_std_command(&mut cmd);
+    let out = cmd.args(["-hide_banner", "-encoders"]).output().ok()?;
+    let has = out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(encoder));
+    has.then_some(bin)
+}
+
+/// Download an `ffmpeg` build (with x264, x265 and ProRes) into `tools_dir`. There is none for
+/// macOS: it has to be installed by the system.
+pub async fn install_ffmpeg_tool(tools_dir: &Path) -> Result<PathBuf> {
+    let build = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "win64-gpl.zip",
+        ("windows", "aarch64") => "winarm64-gpl.zip",
+        ("linux", "x86_64") => "linux64-gpl.tar.xz",
+        ("linux", "aarch64") => "linuxarm64-gpl.tar.xz",
+        (os, arch) => {
+            return Err(MubError::Archive(format!(
+                "No ffmpeg download for {os}/{arch}: install ffmpeg so that it is on PATH"
+            )));
+        }
+    };
+    tokio::fs::create_dir_all(tools_dir).await?;
+    let url = format!(
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-{build}"
+    );
+    let bytes = http::download_client()?
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let bin_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let dest = tools_dir.join(bin_name);
+    if build.ends_with(".zip") {
+        let dest_c = dest.clone();
+        tokio::task::spawn_blocking(move || {
+            extract_binary_from_zip_bytes(&bytes, bin_name, &dest_c)
+        })
+        .await
+        .map_err(|e| MubError::Archive(e.to_string()))??;
+    } else {
+        let work = tools_dir.join(format!("ffmpeg-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&work).await?;
+        let archive = work.join("ffmpeg.tar.xz");
+        tokio::fs::write(&archive, &bytes).await?;
+        let out = Command::new("tar")
+            .arg("-xJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&work)
+            .args(["--strip-components", "1"])
+            .output()
+            .await;
+        let moved = match out {
+            Ok(out) if out.status.success() => {
+                tokio::fs::rename(work.join("bin").join(bin_name), &dest)
+                    .await
+                    .map_err(MubError::from)
+            }
+            Ok(out) => Err(MubError::Archive(format!(
+                "Unpacking ffmpeg failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))),
+            Err(e) => Err(MubError::Archive(format!("Failed to run tar: {e}"))),
+        };
+        let _ = tokio::fs::remove_dir_all(&work).await;
+        moved?;
+        set_executable_permission(&dest)?;
+    }
+    if find_ffmpeg(tools_dir, "libx264").is_none() {
+        return Err(MubError::Archive("Installed ffmpeg does not run".into()));
+    }
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

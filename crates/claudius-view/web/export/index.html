@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Map timelapse</title>
+<link rel="stylesheet" href="export.css">
+</head>
+<body>
+<canvas id="map"></canvas>
+<div id="bar">
+  <button id="play">Play</button>
+  <input id="slider" type="range" min="0" value="0" aria-label="Day">
+  <span id="day"></span>
+  <select id="speed" aria-label="Days per second">
+    <option value="2">2 / s</option>
+    <option value="6" selected>6 / s</option>
+    <option value="12">12 / s</option>
+    <option value="24">24 / s</option>
+  </select>
+  <button id="fit">Fit</button>
+  <span id="at"></span>
+</div>
+<script src="core.js"></script>
+<script src="data.js"></script>
+<script src="export.js"></script>
+</body>
+</html>

@@ -10,10 +10,7 @@ use mub_archive::{
 use mub_core::open_in_file_manager;
 use tokio::sync::mpsc;
 
-use super::{
-    ArchiveAction, ArchiveBgEvent, ArchiveSubTab, ArchiveViewState, FolderPickTarget,
-    RebuildModeChoice,
-};
+use super::{ArchiveAction, ArchiveBgEvent, ArchiveViewState, FolderPickTarget, RebuildModeChoice};
 use mub_ui::theme::{self, ButtonTone};
 use mub_ui::{AppCtx, ToastTone};
 
@@ -525,7 +522,7 @@ impl ArchiveViewState {
                             self.map_view.jump_to_compare(&one.id, None);
                         }
                         self.map_view.quick_mode = false;
-                        self.sub_tab = ArchiveSubTab::MapView;
+                        actions.push(ArchiveAction::OpenMap);
                     }
 
                     if let Some(first_out) = self.last_rebuild_outputs.first().cloned()

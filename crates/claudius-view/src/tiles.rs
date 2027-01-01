@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Edge of every tile in pixels.
@@ -31,7 +31,7 @@ const REPLACED: [u8; 4] = [245, 183, 49, 230];
 const GBUFFERS: usize = 1000;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Key = [u8; 32];
+pub(crate) type Key = [u8; 32];
 
 /// Result of a cancellable tile render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +102,8 @@ pub struct Renderer {
     sources: Mutex<HashMap<u32, Arc<StoreSource>>>,
     buffers: Mutex<Buffers>,
     temp: AtomicU64,
+    /// How many G-buffers to keep.
+    keep: AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -125,7 +127,13 @@ impl Renderer {
             sources: Mutex::default(),
             buffers: Mutex::default(),
             temp: AtomicU64::new(0),
+            keep: AtomicUsize::new(GBUFFERS),
         })
+    }
+
+    /// Keep fewer region G-buffers in memory (a long export needs the room for its pictures).
+    pub fn limit_buffers(&self, keep: usize) {
+        self.keep.store(keep.clamp(16, GBUFFERS), Ordering::Relaxed);
     }
 
     pub fn store_dir(&self) -> &Path {
@@ -271,12 +279,12 @@ impl Renderer {
         Ok(out)
     }
 
-    fn region_key(&self, v: &View, day: u32, r: RegionPos) -> Res<Option<Key>> {
+    pub(crate) fn region_key(&self, v: &View, day: u32, r: RegionPos) -> Res<Option<Key>> {
         let src = self.source(day)?;
         Ok(src.window(v.floor(), v.hi).key(&v.dim, r)?)
     }
 
-    fn tile_key_cancellable(
+    pub(crate) fn tile_key_cancellable(
         &self,
         v: &View,
         level: i32,
@@ -351,12 +359,12 @@ impl Renderer {
         Ok(TileOutcome::Ready(Some(*h.finalize().as_bytes())))
     }
 
-    fn path(&self, key: &Key) -> PathBuf {
+    pub(crate) fn path(&self, key: &Key) -> PathBuf {
         let hex = blake3::Hash::from(*key).to_hex().to_string();
         self.cache.join(&hex[..2]).join(format!("{hex}.png"))
     }
 
-    fn render_uncached_rgba_cancellable(
+    pub(crate) fn render_uncached_rgba_cancellable(
         &self,
         v: &View,
         level: i32,
@@ -510,7 +518,7 @@ impl Renderer {
             let mut b = lock(&self.buffers);
             b.clock += 1;
             let now = b.clock;
-            if !b.map.contains_key(&key) && b.map.len() >= GBUFFERS {
+            if !b.map.contains_key(&key) && b.map.len() >= self.keep.load(Ordering::Relaxed) {
                 if let Some(old) = b.map.iter().min_by_key(|e| e.1 .0).map(|e| *e.0) {
                     b.map.remove(&old);
                 }
@@ -885,7 +893,7 @@ fn visible(rgba: Vec<u8>) -> Option<Vec<u8>> {
         .then_some(rgba)
 }
 
-fn encode_png(rgba: &[u8]) -> Res<Vec<u8>> {
+pub(crate) fn encode_png(rgba: &[u8]) -> Res<Vec<u8>> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, TILE as u32, TILE as u32);
     enc.set_color(png::ColorType::Rgba);
@@ -897,7 +905,7 @@ fn encode_png(rgba: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_png(data: &[u8]) -> Res<Vec<u8>> {
+pub(crate) fn decode_png(data: &[u8]) -> Res<Vec<u8>> {
     let mut reader = png::Decoder::new(data).read_info()?;
     let mut out = vec![0; reader.output_buffer_size()];
     reader.next_frame(&mut out)?;

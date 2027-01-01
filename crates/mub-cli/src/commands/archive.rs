@@ -6,12 +6,13 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use mub_archive::{
-    ArchiveProgressEvent, ArchiveRepoConfig, ArchiveRepoStore, HostKeyPolicy, SftpArchiveMode,
-    SftpAuthKind, SftpClient, SftpCredentials, SftpKnownHostsStore, SftpProgressEvent,
-    SftpServerStore, add_quick_map, backup_soho_snapshot, download_and_archive_from_sftp,
-    download_remote_entries, forget_damaged_map_days, index_soho_repo_path, ingest_soho_to_map,
-    init_local_soho_repo, list_quick_maps, list_soho_stats, parse_day_spec, remove_quick_map,
-    repair_soho_repo_path, restore_soho_snapshot, serve_map_web_blocking,
+    ArchiveProgressEvent, ArchiveRepoConfig, ArchiveRepoStore, HostKeyPolicy, MapView,
+    SftpArchiveMode, SftpAuthKind, SftpClient, SftpCredentials, SftpKnownHostsStore,
+    SftpProgressEvent, SftpServerStore, add_quick_map, backup_soho_snapshot,
+    download_and_archive_from_sftp, download_remote_entries, export, find_ffmpeg,
+    forget_damaged_map_days, index_soho_repo_path, ingest_soho_to_map, init_local_soho_repo,
+    list_quick_maps, list_soho_stats, open_map_renderer, parse_day_spec, remove_quick_map,
+    repair_soho_repo_path, resolve_client_jar, restore_soho_snapshot, serve_map_web_blocking,
     suggest_next_snapshot_label, sweep_map_thumbs, verify_soho_repo,
 };
 use mub_core::{AppPaths, list_installed_client_jars, open_url_in_browser};
@@ -90,6 +91,61 @@ pub enum ArchiveAction {
     MapList,
     /// Delete a map from the Quick maps library
     MapRemove { name: String },
+    /// Export an area of a map: timelapse video, image sequence and offline web view
+    MapExport {
+        /// Block store folder (a repository's map, or a quick map)
+        store: PathBuf,
+        /// Folder to write into
+        #[arg(long)]
+        out: PathBuf,
+        /// Two corners in blocks, `x1,z1,x2,z2` (default: everything that changed)
+        #[arg(long, allow_hyphen_values = true)]
+        area: Option<String>,
+        /// Long side of video and images: 4k, 8k, 16k or a number of pixels
+        #[arg(long, default_value = "4k")]
+        size: String,
+        /// Fill 16:9 with the surrounding map instead of keeping the area's shape
+        #[arg(long)]
+        wide: bool,
+        /// One colour per block instead of block textures
+        #[arg(long)]
+        colours: bool,
+        /// Write a video (without --video, --images and --web: video and web view)
+        #[arg(long)]
+        video: bool,
+        /// Write an image per day: jpg or png
+        #[arg(long)]
+        images: Option<String>,
+        /// Write the offline web view
+        #[arg(long)]
+        web: bool,
+        #[arg(long, default_value_t = 12)]
+        fps: u32,
+        #[arg(long, default_value_t = 0)]
+        from: u32,
+        #[arg(long, default_value_t = u32::MAX)]
+        to: u32,
+        /// Every nth day
+        #[arg(long, default_value_t = 1)]
+        step: u32,
+        /// Keep days on which nothing changed
+        #[arg(long)]
+        all_days: bool,
+        /// Keep old snapshots that were filed at a later day number
+        #[arg(long)]
+        out_of_order: bool,
+        #[arg(long, default_value = "minecraft:overworld")]
+        dim: String,
+        #[arg(long, default_value_t = -64, allow_hyphen_values = true)]
+        lo: i32,
+        #[arg(long, default_value_t = 319, allow_hyphen_values = true)]
+        hi: i32,
+        /// Client .jar for the textures (defaults to the newest installed one)
+        #[arg(long)]
+        jar: Option<PathBuf>,
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+    },
     /// Start the interactive Claudius web map viewer for a block store
     MapView {
         store: PathBuf,
@@ -348,6 +404,126 @@ pub async fn handle_archive(action: ArchiveAction, paths: &AppPaths) -> Result<(
                     println!("[{done}/{total}] {msg}");
                 })?;
             println!("Pre-rendered {drawn} layer thumbnail slab(s)");
+        }
+        ArchiveAction::MapExport {
+            store,
+            out,
+            area,
+            size,
+            wide,
+            colours,
+            video,
+            images,
+            web,
+            fps,
+            from,
+            to,
+            step,
+            all_days,
+            out_of_order,
+            dim,
+            lo,
+            hi,
+            jar,
+            packs,
+        } => {
+            let jar = resolve_client_jar(paths, jar.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("No client .jar installed; pass one with --jar"))?;
+            let renderer = open_map_renderer(&store, &jar, &packs)?;
+            let size = match size.to_ascii_lowercase().as_str() {
+                "4k" => export::SIZES[0],
+                "8k" => export::SIZES[1],
+                "16k" => export::SIZES[2],
+                other => other
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--size is 4k, 8k, 16k or a number"))?,
+            };
+            let format = match images.as_deref() {
+                None => None,
+                Some("jpg" | "jpeg") => Some(export::ImageFormat::Jpeg),
+                Some("png") => Some(export::ImageFormat::Png),
+                Some(other) => bail!("--images is jpg or png, not {other}"),
+            };
+            let all = !video && !web && format.is_none();
+            let video = if video || all {
+                let encoder = export::codec(size).0;
+                let ffmpeg = find_ffmpeg(&paths.tools_dir(), encoder).ok_or_else(|| {
+                    anyhow::anyhow!("No ffmpeg with {encoder} found; install ffmpeg")
+                })?;
+                Some(export::VideoOptions { ffmpeg, fps })
+            } else {
+                None
+            };
+            let area = match area {
+                Some(text) => {
+                    let n = text
+                        .split(',')
+                        .map(|p| p.trim().parse::<i32>())
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()
+                        .filter(|n| n.len() == 4)
+                        .ok_or_else(|| anyhow::anyhow!("--area is x1,z1,x2,z2 in blocks"))?;
+                    export::Area::new(n[0], n[1], n[2], n[3])
+                }
+                None => {
+                    let last = renderer
+                        .days()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .last()
+                        .map(|d| d.day)
+                        .ok_or_else(|| anyhow::anyhow!("The map is empty"))?;
+                    let view = MapView {
+                        day: last,
+                        base: None,
+                        dim: dim.clone(),
+                        lo,
+                        hi,
+                        ghost: false,
+                    };
+                    export::changed_area(&renderer, &view)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .ok_or_else(|| anyhow::anyhow!("Nothing changed; pass --area"))?
+                }
+            };
+            let job = export::ExportJob {
+                area,
+                size,
+                framing: if wide {
+                    export::Framing::Wide
+                } else {
+                    export::Framing::Shape
+                },
+                style: if colours {
+                    export::Style::MapColours
+                } else {
+                    export::Style::Textured
+                },
+                dim,
+                lo,
+                hi,
+                days: export::Days {
+                    from,
+                    to,
+                    step,
+                    skip_unchanged: !all_days,
+                    out_of_order,
+                },
+                out,
+                video,
+                images: format,
+                web: web || all,
+            };
+            let summary = export::export(&renderer, &job, &AtomicBool::new(false), |p| {
+                println!("[{}/{}] {}", p.done, p.total, p.what);
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{} picture(s) of {}x{}, {} day(s) in the web view",
+                summary.frames, summary.width, summary.height, summary.web_days
+            );
+            for path in summary.outputs {
+                println!("{}", path.display());
+            }
         }
         ArchiveAction::MapView {
             store,

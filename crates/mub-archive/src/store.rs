@@ -71,6 +71,9 @@ pub struct ArchiveRepoConfig {
     /// Optional resource pack `.zip` or folder overlays for Claudius map rendering.
     #[serde(default)]
     pub map_resource_packs: Vec<PathBuf>,
+    /// The region selected on the map for export: two corners `[x0, z0, x1, z1]` in blocks.
+    #[serde(default)]
+    pub map_selection: Option<[i32; 4]>,
     /// Add each world to the Claudius map store right after it is backed up.
     #[serde(default = "map_auto_ingest_default")]
     pub map_auto_ingest: bool,
@@ -120,6 +123,7 @@ impl ArchiveRepoConfig {
             map_store_path: None,
             map_jar_path: None,
             map_resource_packs: Vec::new(),
+            map_selection: None,
             map_auto_ingest: true,
             default_sftp_server_id: None,
             default_sftp_remote_path: None,
@@ -155,6 +159,7 @@ impl ArchiveRepoConfig {
             map_store_path: None,
             map_jar_path: None,
             map_resource_packs: Vec::new(),
+            map_selection: None,
             map_auto_ingest: true,
             default_sftp_server_id: None,
             default_sftp_remote_path: None,

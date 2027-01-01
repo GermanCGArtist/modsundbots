@@ -14,6 +14,14 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub use claudius_store::{DayReport, IngestProgress, MapCell, StoreDay};
+/// Export of an area of a map: pictures, video and the offline web view.
+pub mod export {
+    pub use claudius_view::{
+        Area, Days, Estimate, ExportJob, Framing, ImageFormat, Layout, Progress, SIZES, Style,
+        Summary, VideoOptions, changed_area, codec, estimate, export, image_bytes, layout,
+        out_of_order, pick_days, still,
+    };
+}
 pub use claudius_view::{
     DimBounds, ProbeHit, Renderer as MapRenderer, TileOutcome as MapTileOutcome, View as MapView,
     WebViewServer as MapWebServer,

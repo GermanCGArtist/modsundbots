@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
+use mub_archive::export::Area;
 use mub_archive::{
     ArchiveEngine, ArchiveRepoConfig, DimBounds, MapRenderer, MapStoreStatus, MapTileOutcome,
     MapView, MapWebServer, ProbeHit, QuickMap, StoreDay, clear_map_tile_cache,
@@ -19,6 +20,7 @@ use mub_core::{
 };
 use tokio::sync::mpsc;
 
+use super::export_dialog::MapSource;
 use super::{ArchiveAction, ArchiveBgEvent, ArchiveViewState, FolderPickTarget};
 use mub_ui::format::format_bytes as fmt_bytes;
 use mub_ui::theme::{self, ButtonTone, Palette};
@@ -205,6 +207,12 @@ pub struct MapViewState {
     last_play_step: Instant,
     last_missing_count: usize,
 
+    /// Dragging on the map selects instead of panning.
+    select_mode: bool,
+    selection: Option<Area>,
+    /// Block where the running selection drag began.
+    drag_from: Option<(i32, i32)>,
+
     hover_world: Option<(i32, i32)>,
     hover_changed_at: Instant,
     pending_probe_pos: Option<(i32, i32)>,
@@ -291,6 +299,9 @@ impl MapViewState {
             playing: None,
             last_play_step: Instant::now(),
             last_missing_count: 1,
+            select_mode: false,
+            selection: None,
+            drag_from: None,
             hover_world: None,
             hover_changed_at: Instant::now(),
             pending_probe_pos: None,
@@ -371,6 +382,9 @@ impl MapViewState {
         self.fitted_dim = None;
         self.last_probe = None;
         self.playing = None;
+        self.selection = None;
+        self.select_mode = false;
+        self.drag_from = None;
     }
 
     pub fn refresh_status(
@@ -526,6 +540,26 @@ impl MapViewState {
             hi,
             ghost: self.layer_mode == MapLayerMode::SingleLayer && self.ghost,
         })
+    }
+
+    /// The block under a point of the canvas.
+    fn block_at(&self, canvas: Rect, pos: Pos2) -> (i32, i32) {
+        let at = |c: f64, from_middle: f32| (c + from_middle as f64 / self.scale).floor() as i32;
+        (
+            at(self.cx, pos.x - canvas.center().x),
+            at(self.cz, pos.y - canvas.center().y),
+        )
+    }
+
+    fn screen_rect(&self, canvas: Rect, area: Area) -> Rect {
+        let at = |x: i32, z: i32| {
+            canvas.center()
+                + Vec2::new(
+                    ((x as f64 - self.cx) * self.scale) as f32,
+                    ((z as f64 - self.cz) * self.scale) as f32,
+                )
+        };
+        Rect::from_min_max(at(area.x0, area.z0), at(area.x1 + 1, area.z1 + 1))
     }
 
     fn default_heights_for_dim(dim: &str) -> (i32, i32, i32) {
@@ -1196,7 +1230,13 @@ impl ArchiveViewState {
         // Only a Soho repository can be backfilled from its backups.
         let can_build = !self.map_view.quick_mode && repo.engine == ArchiveEngine::Soho;
 
+        let shown = self.map_view.active_repo_id.as_deref() == Some(repo.id.as_str());
         self.map_view.invalidate_for_repo(Some(&repo.id));
+        if !shown {
+            self.map_view.selection = repo
+                .map_selection
+                .map(|[x0, z0, x1, z1]| Area::new(x0, z0, x1, z1));
+        }
         if let Some(jar_path) = self.map_view.drain_events(ctx, &repo.id, actions) {
             repo.map_jar_path = Some(jar_path);
             self.save_repo_map_config(&repo, paths);
@@ -1278,6 +1318,8 @@ impl ArchiveViewState {
                 true,
             );
         }
+
+        self.open_requested_export(app, ctx, &repo, resolved_jar.as_deref(), actions);
 
         // 1. Top Control Strip: Store Status + Build/Update + JAR + Web View
         theme::term_surface(ui, palette, |ui| {
@@ -1986,6 +2028,49 @@ impl ArchiveViewState {
         }
 
         ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let tone = if self.map_view.select_mode {
+                ButtonTone::Focus
+            } else {
+                ButtonTone::Secondary
+            };
+            if theme::term_button(ui, palette, "SELECT AREA", tone)
+                .on_hover_text("Drag a rectangle on the map. Press again to pan.")
+                .clicked()
+            {
+                self.map_view.select_mode = !self.map_view.select_mode;
+            }
+            if let Some(mut a) = self.map_view.selection {
+                let mut changed = false;
+                for (axis, value) in [("x ", &mut a.x0), ("z ", &mut a.z0)] {
+                    changed |= ui.add(egui::DragValue::new(value).prefix(axis)).changed();
+                }
+                ui.label("to");
+                for (axis, value) in [("x ", &mut a.x1), ("z ", &mut a.z1)] {
+                    changed |= ui.add(egui::DragValue::new(value).prefix(axis)).changed();
+                }
+                let a = Area::new(a.x0, a.z0, a.x1, a.z1);
+                ui.label(format!("{} x {} blocks", a.width(), a.height()));
+                if changed {
+                    self.map_view.selection = Some(a);
+                    self.save_selection(&mut repo, paths);
+                }
+                if theme::term_button(ui, palette, "CLEAR", ButtonTone::Subtle).clicked() {
+                    self.map_view.selection = None;
+                    self.save_selection(&mut repo, paths);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::term_button(ui, palette, "EXPORT...", ButtonTone::Cta)
+                    .on_hover_text("Video, image sequence or web view of the selected area")
+                    .clicked()
+                {
+                    self.export_requested = true;
+                    ctx.request_repaint();
+                }
+            });
+        });
+        ui.add_space(4.0);
 
         // 3. Interactive Map Canvas
         let avail_h = (ui.available_height() - 8.0).max(280.0);
@@ -2004,8 +2089,25 @@ impl ArchiveViewState {
         let is_split = active_compare_base.is_some()
             && self.map_view.compare_mode == MapCompareMode::SplitWipe;
 
-        // Pointer drag: either split-wipe divider or map pan
-        if response.drag_started() {
+        // Pointer drag: a selection, the split-wipe divider or map pan
+        let mut selected = false;
+        if response.drag_started() && self.map_view.select_mode {
+            self.map_view.drag_from = ui
+                .input(|i| i.pointer.press_origin())
+                .map(|pos| self.map_view.block_at(rect, pos));
+        }
+        if self.map_view.drag_from.is_some() {
+            if let Some(((x, z), pos)) =
+                self.map_view.drag_from.zip(response.interact_pointer_pos())
+            {
+                let (x1, z1) = self.map_view.block_at(rect, pos);
+                self.map_view.selection = Some(Area::new(x, z, x1, z1));
+            }
+            if response.drag_stopped() {
+                self.map_view.drag_from = None;
+                selected = true;
+            }
+        } else if response.drag_started() {
             if is_split && let Some(pos) = response.interact_pointer_pos() {
                 let split_x = rect.left() + rect.width() * self.map_view.split_ratio;
                 self.map_view.dragging_split = (pos.x - split_x).abs() <= 12.0;
@@ -2013,7 +2115,7 @@ impl ArchiveViewState {
                 self.map_view.dragging_split = false;
             }
         }
-        if response.dragged() {
+        if response.dragged() && self.map_view.drag_from.is_none() && !selected {
             if self.map_view.dragging_split && is_split {
                 if let Some(pos) = response.interact_pointer_pos() {
                     self.map_view.split_ratio =
@@ -2311,6 +2413,24 @@ impl ArchiveViewState {
             }
         }
 
+        if let Some(area) = self.map_view.selection {
+            let shown = self.map_view.screen_rect(rect, area);
+            painter.rect_filled(
+                shown,
+                CornerRadius::ZERO,
+                palette.focus.gamma_multiply(0.12),
+            );
+            painter.rect_stroke(
+                shown,
+                CornerRadius::ZERO,
+                Stroke::new(2.0_f32, palette.focus),
+                StrokeKind::Outside,
+            );
+        }
+        if selected {
+            self.save_selection(&mut repo, paths);
+        }
+
         // Canvas border + top progress bar + HUD overlays
         painter.rect_stroke(
             rect,
@@ -2507,7 +2627,11 @@ impl ArchiveViewState {
                 format!("x {hx}  z {hz}")
             }
         } else {
-            "Drag to pan · Wheel to zoom · Hover to inspect blocks".to_string()
+            if self.map_view.select_mode {
+                "Drag to select · Wheel to zoom".to_string()
+            } else {
+                "Drag to pan · Wheel to zoom · Hover to inspect blocks".to_string()
+            }
         };
         paint_hud_pill(
             &painter,
@@ -2659,6 +2783,61 @@ impl ArchiveViewState {
                 ctx_c.request_repaint();
             }
         });
+    }
+
+    /// Keep the selection with the archive. A quick map forgets it.
+    fn save_selection(&mut self, repo: &mut ArchiveRepoConfig, paths: &AppPaths) {
+        repo.map_selection = self.map_view.selection.map(|a| [a.x0, a.z0, a.x1, a.z1]);
+        if !repo.id.starts_with("quick:") {
+            self.save_repo_map_config(repo, paths);
+        }
+    }
+
+    /// Open the export dialog once the map it is about is loaded, or say why it cannot.
+    fn open_requested_export(
+        &mut self,
+        app: &AppCtx<'_>,
+        ctx: &egui::Context,
+        repo: &ArchiveRepoConfig,
+        jar: Option<&Path>,
+        actions: &mut Vec<ArchiveAction>,
+    ) {
+        if !self.export_requested {
+            return;
+        }
+        let Some(status) = &self.map_view.status else {
+            return;
+        };
+        let why = if status.days.is_empty() {
+            Some("There is no map to export yet; build it first")
+        } else if jar.is_none() {
+            Some("Choose a client .jar first")
+        } else if self.map_view.renderer_error.is_some() {
+            Some("The map could not be loaded")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.export_requested = false;
+            actions.push(ArchiveAction::Toast(ToastTone::Warn, why.into()));
+            return;
+        }
+        let (Some(view), Some(jar)) = (self.map_view.current_view(), jar) else {
+            return;
+        };
+        self.export_requested = false;
+        let name = if self.map_view.quick_mode {
+            self.map_view.quick_selected.clone().unwrap_or_default()
+        } else {
+            repo.name.clone()
+        };
+        let source = MapSource {
+            store_dir: repo.effective_map_store_dir(app.paths),
+            jar: jar.to_path_buf(),
+            packs: repo.map_resource_packs.clone(),
+        };
+        let (days, selection) = (self.map_view.days.clone(), self.map_view.selection);
+        self.open_export_dialog(app.rt, ctx, app.paths, &name, source, view, days, selection);
     }
 
     pub(super) fn save_repo_map_config(&mut self, updated: &ArchiveRepoConfig, paths: &AppPaths) {
