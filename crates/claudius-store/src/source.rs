@@ -17,6 +17,9 @@ type RegionMap = HashMap<(i32, i32), u32>;
 /// `(section Y, section id)` pairs.
 pub(crate) type Column = Arc<Vec<(i8, u32)>>;
 
+/// The block and biome palette of one section.
+type Names = (Vec<BlockState>, Vec<String>);
+
 const MAX_REGION_HASHES: usize = 65_536;
 const MAX_REGION_COLS: usize = 4_096;
 const MAX_COLUMNS: usize = 150_000;
@@ -154,8 +157,9 @@ impl SharedStore {
             let mut q = db.prepare_cached("SELECT data FROM regions WHERE id = ?1")?;
             Ok(q.query_row([id], |r| r.get(0))?)
         })?;
-        let raw = zstd::bulk::decompress(&data, 4096)?;
-        let cols: Arc<Vec<u32>> = Arc::new(codec::decode_region(&raw).collect());
+        let cols: Arc<Vec<u32>> = codec::unpacked(&data, |raw| {
+            Ok(Arc::new(codec::decode_region(raw).collect()))
+        })?;
         let mut map = self
             .region_cols
             .lock()
@@ -180,8 +184,9 @@ impl SharedStore {
             let mut q = db.prepare_cached("SELECT data FROM columns WHERE id = ?1")?;
             Ok(q.query_row([col], |r| r.get(0))?)
         })?;
-        let raw = zstd::bulk::decompress(&data, 1 << 16)?;
-        let list: Column = Arc::new(codec::decode_column(&raw).collect());
+        let list: Column = codec::unpacked(&data, |raw| {
+            Ok(Arc::new(codec::decode_column(raw).collect()))
+        })?;
         let mut map = self.columns.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
         if map.len() >= MAX_COLUMNS {
             map.clear();
@@ -218,8 +223,9 @@ impl SharedStore {
                 while let Some(row) = rows.next()? {
                     let id: u32 = row.get(0)?;
                     let data: Vec<u8> = row.get(1)?;
-                    let raw = zstd::bulk::decompress(&data, 1 << 16)?;
-                    let list: Column = Arc::new(codec::decode_column(&raw).collect());
+                    let list: Column = codec::unpacked(&data, |raw| {
+                        Ok(Arc::new(codec::decode_column(raw).collect()))
+                    })?;
                     out.push((id, list));
                 }
             }
@@ -266,6 +272,27 @@ impl SharedStore {
             }
             Ok(map)
         })
+    }
+
+    /// Block states and biomes of decoded sections; `None` if an id is not known (yet).
+    fn names(&self, sections: &[(i8, codec::Decoded)]) -> Result<Option<Vec<Names>>> {
+        let states = self.states.read().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let biomes = self.biomes.read().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(sections
+            .iter()
+            .map(|(_, d)| {
+                Some((
+                    d.states
+                        .iter()
+                        .map(|id| states.get(id).cloned())
+                        .collect::<Option<_>>()?,
+                    d.biomes
+                        .iter()
+                        .map(|id| biomes.get(id).cloned())
+                        .collect::<Option<_>>()?,
+                ))
+            })
+            .collect())
     }
 
     pub(crate) fn get_key(&self, memo: &(u32, i32, i32)) -> Result<Option<[u8; 32]>> {
@@ -440,69 +467,51 @@ impl StoreSource {
     }
 
     pub(crate) fn chunk(&self, pos: ChunkPos, blobs: Blobs) -> Result<ChunkColumn> {
-        let mut decoded = Vec::with_capacity(blobs.len());
-        for (y, blob) in blobs {
-            decoded.push((
-                y,
-                codec::decode_section(&zstd::bulk::decompress(&blob, 1 << 16)?)?,
-            ));
-        }
+        let sections = self.sections(blobs.iter().map(|(y, blob)| (*y, blob.as_slice())))?;
+        Ok(column_of(pos, sections))
+    }
 
-        let try_map = || -> Result<Option<Vec<Section>>> {
-            let states_guard = self
-                .shared
-                .states
-                .read()
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let biomes_guard = self
-                .shared
-                .biomes
-                .read()
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut sections = Vec::with_capacity(decoded.len());
-            for (y, d) in &decoded {
-                let mut states = Vec::with_capacity(d.states.len());
-                for id in &d.states {
-                    match states_guard.get(id) {
-                        Some(s) => states.push(s.clone()),
-                        None => return Ok(None),
-                    }
-                }
-                let mut biomes = Vec::with_capacity(d.biomes.len());
-                for id in &d.biomes {
-                    match biomes_guard.get(id) {
-                        Some(b) => biomes.push(b.clone()),
-                        None => return Ok(None),
-                    }
-                }
-                sections.push(Section {
-                    y: *y,
-                    blocks: Paletted::new(states, d.cells.clone()),
-                    biomes: Paletted::new(biomes, d.biome_cells.clone()),
-                    block_light: None,
-                    sky_light: None,
-                });
-            }
-            Ok(Some(sections))
-        };
-
-        let sections = match try_map()? {
-            Some(s) => s,
+    /// Decode sections, given with their section Y.
+    pub(crate) fn sections<'b>(
+        &self,
+        blobs: impl Iterator<Item = (i8, &'b [u8])>,
+    ) -> Result<Vec<Section>> {
+        let decoded = blobs
+            .map(|(y, blob)| Ok((y, codec::unpacked(blob, codec::decode_section)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let names = match self.shared.names(&decoded)? {
+            Some(names) => names,
             None => {
                 // Live ingest may have added new states/biomes after SharedStore opened.
                 self.shared.reload_dictionaries()?;
-                try_map()?.ok_or_else(|| anyhow::anyhow!("unknown block state or biome id"))?
+                self.shared
+                    .names(&decoded)?
+                    .ok_or_else(|| anyhow::anyhow!("unknown block state or biome id"))?
             }
         };
+        Ok(decoded
+            .into_iter()
+            .zip(names)
+            .map(|((y, d), (states, biomes))| Section {
+                y,
+                blocks: Paletted::new(states, d.cells),
+                biomes: Paletted::new(biomes, d.biome_cells),
+                block_light: None,
+                sky_light: None,
+            })
+            .collect())
+    }
+}
 
-        Ok(ChunkColumn {
-            data_version: 0,
-            status: "minecraft:full".into(),
-            x: pos.x,
-            z: pos.z,
-            y_pos: None,
-            sections,
-        })
+/// A chunk of the store: what it lacks (light, data version) is not kept.
+pub(crate) fn column_of(pos: ChunkPos, sections: Vec<Section>) -> ChunkColumn {
+    ChunkColumn {
+        data_version: 0,
+        status: "minecraft:full".into(),
+        x: pos.x,
+        z: pos.z,
+        y_pos: None,
+        sections,
     }
 }
 
@@ -576,5 +585,15 @@ impl ChunkSource for StoreSource {
     ) -> claudius_core::Result<u32> {
         self.window(-2048, 2047)
             .for_each_chunk(dimension, region, f)
+    }
+
+    fn for_each_chunk_from_top(
+        &self,
+        dimension: &str,
+        region: RegionPos,
+        f: &mut dyn FnMut(&ChunkColumn, bool) -> bool,
+    ) -> claudius_core::Result<u32> {
+        self.window(-2048, 2047)
+            .for_each_chunk_from_top(dimension, region, f)
     }
 }

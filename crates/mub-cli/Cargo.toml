@@ -15,6 +15,7 @@ mub-replay = { path = "../mub-replay" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+mimalloc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

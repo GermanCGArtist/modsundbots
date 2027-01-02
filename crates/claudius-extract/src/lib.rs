@@ -275,11 +275,19 @@ pub fn extract_region_with(
     let mut interner = Interner::new();
     let mut decoded = 0;
     let mut seen = 0;
-    let errors = src.for_each_chunk(dimension, region, &mut |chunk| {
-        seen += 1;
-        if chunk.is_full() && extract_chunk(&mut g, &mut interner, &chunk, cls, opts) {
-            decoded += 1;
+    let errors = src.for_each_chunk_from_top(dimension, region, &mut |chunk, last| {
+        let ground = if chunk.is_full() {
+            extract_chunk(&mut g, &mut interner, chunk, cls, opts)
+        } else {
+            None
+        };
+        // Columns that reach below the sections at hand are drawn again with more of them.
+        if ground == Some(false) && !last {
+            return false;
         }
+        seen += 1;
+        decoded += u32::from(ground.is_some());
+        true
     })?;
     g.chunks = decoded;
     g.seen = seen;
@@ -293,17 +301,22 @@ pub fn extract_region_with(
     Ok(g)
 }
 
-/// Write one chunk's 16x16 columns into the region buffer. False if it does not belong here.
+/// Write one chunk's 16x16 columns into the region buffer. `None` if it does not belong here,
+/// else whether every column ended on solid ground, so that deeper sections change nothing.
+///
+/// Calling it again with more sections below the same ones gives the result of a single call
+/// with all of them: a column that did not end yet is written anew.
 fn extract_chunk(
     g: &mut Gbuffer,
     interner: &mut Interner,
     chunk: &ChunkColumn,
     cls: &dyn Classifier,
     opts: ExtractOptions,
-) -> bool {
+) -> Option<bool> {
     if chunk.x.div_euclid(32) != g.region.x || chunk.z.div_euclid(32) != g.region.z {
-        return false;
+        return None;
     }
+    let mut ended = 0;
     let ox = chunk.x.rem_euclid(32) as usize * 16;
     let oz = chunk.z.rem_euclid(32) as usize * 16;
 
@@ -414,6 +427,7 @@ fn extract_chunk(
                                     continue;
                                 }
                                 ground = Some((v.id[pi], v.base_y + ly as i32));
+                                ended += 1;
                                 break 'down;
                             }
                             solid = Some((v.id[pi], v.base_y + ly as i32));
@@ -421,6 +435,7 @@ fn extract_chunk(
                             if v.holey[pi] && liquid.is_none() {
                                 holey_top = true;
                             } else {
+                                ended += 1;
                                 break 'down;
                             }
                         }
@@ -484,7 +499,7 @@ fn extract_chunk(
             }
         }
     }
-    true
+    Some(ended == 256)
 }
 
 #[cfg(test)]
@@ -581,9 +596,105 @@ mod tests {
             c,
             &ByName,
             ExtractOptions { max_y, min_y: None }
-        ));
+        )
+        .is_some());
         g.names = i.names;
         g
+    }
+
+    #[test]
+    fn reading_from_the_top_gives_the_same_as_reading_everything() {
+        let names = [
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:water",
+            "minecraft:rail",
+            "minecraft:redstone_wire",
+            "minecraft:glass",
+        ];
+        // Each cell of the chunk picks its own block, mostly air, so that columns end in
+        // different sections, some of them nowhere.
+        let whole: Vec<_> = (0..6i8)
+            .map(|y| {
+                let mut s = section(y, &names, &[]);
+                let cells = (0..4096u32)
+                    .map(|i| {
+                        let r = (i + 4096 * y as u32 + 1).wrapping_mul(2_654_435_761) >> 16;
+                        if r.is_multiple_of(23) {
+                            (r / 23 % 6) as u16
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                s.blocks = Paletted::new(s.blocks.palette, Some(cells));
+                s
+            })
+            .collect();
+        let all = chunk(whole);
+        let want = run(&all);
+        for upper in 1..6 {
+            let mut g = Gbuffer::new(RegionPos { x: -1, z: 1 });
+            let mut names = Interner::new();
+            let mut part = chunk(Vec::new());
+            let opts = ExtractOptions::default();
+            for s in all.sections.iter().rev().take(upper) {
+                part.sections.push(claudius_world::Section {
+                    y: s.y,
+                    blocks: Paletted::new(s.blocks.palette.clone(), s.blocks.indices().cloned()),
+                    biomes: Paletted::new(s.biomes.palette.clone(), None),
+                    block_light: None,
+                    sky_light: None,
+                });
+            }
+            assert!(extract_chunk(&mut g, &mut names, &part, &ByName, opts).is_some());
+            assert!(extract_chunk(&mut g, &mut names, &all, &ByName, opts).is_some());
+            g.names = names.names;
+            let named = |g: &Gbuffer, ids: &[u16]| -> Vec<String> {
+                ids.iter().map(|&i| g.name(i).to_string()).collect()
+            };
+            assert_eq!(named(&g, &g.block), named(&want, &want.block));
+            assert_eq!(named(&g, &g.floor_block), named(&want, &want.floor_block));
+            assert_eq!(named(&g, &g.overlay), named(&want, &want.overlay));
+            assert_eq!(named(&g, &g.under), named(&want, &want.under));
+            assert_eq!(named(&g, &g.wet_floor), named(&want, &want.wet_floor));
+            assert_eq!(g.height, want.height);
+            assert_eq!(g.floor_height, want.floor_height);
+            assert_eq!(g.water_depth, want.water_depth);
+            assert_eq!(g.wet_depth, want.wet_depth);
+            assert_eq!(g.biome, want.biome);
+            assert_eq!(g.sky_light, want.sky_light);
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_finished_only_when_every_column_has_ground() {
+        let finished = |palette: &[&str], layers: &[(usize, usize)]| {
+            let mut g = Gbuffer::new(RegionPos { x: -1, z: 1 });
+            let c = chunk(vec![section(0, palette, layers)]);
+            extract_chunk(
+                &mut g,
+                &mut Interner::new(),
+                &c,
+                &ByName,
+                ExtractOptions::default(),
+            )
+        };
+        let names = [
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:water",
+            "minecraft:rail",
+        ];
+        assert_eq!(finished(&names, &[(3, 1)]), Some(true));
+        assert_eq!(finished(&names, &[]), Some(false), "nothing but air");
+        assert_eq!(finished(&names, &[(3, 2)]), Some(false), "no sea floor yet");
+        assert_eq!(
+            finished(&names, &[(3, 3)]),
+            Some(false),
+            "no ground below the rail yet"
+        );
+        assert_eq!(finished(&names, &[(3, 3), (1, 1)]), Some(true));
     }
 
     #[test]
@@ -879,7 +990,8 @@ mod tests {
                 max_y: None,
                 min_y: None
             }
-        ));
+        )
+        .is_some());
         let idx = 16 * REGION_BLOCKS + 31 * 16;
         assert_eq!(g.biome[idx], 7);
         assert_eq!(g.biome[0], 0); // no data outside the chunk
@@ -891,7 +1003,7 @@ mod tests {
         c.x = 5;
         let mut g = Gbuffer::new(RegionPos { x: -1, z: 1 });
         let mut i = Interner::new();
-        assert!(!extract_chunk(
+        assert!(extract_chunk(
             &mut g,
             &mut i,
             &c,
@@ -900,6 +1012,7 @@ mod tests {
                 max_y: None,
                 min_y: None
             }
-        ));
+        )
+        .is_none());
     }
 }

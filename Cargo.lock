@@ -3422,6 +3422,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3627,6 +3636,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3741,11 +3759,12 @@ dependencies = [
 
 [[package]]
 name = "mub-cli"
-version = "0.10.35"
+version = "0.10.36"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "mimalloc",
  "mub-archive",
  "mub-core",
  "mub-replay",
@@ -3786,12 +3805,13 @@ dependencies = [
 
 [[package]]
 name = "mub-gui"
-version = "0.10.35"
+version = "0.10.36"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
  "image",
+ "mimalloc",
  "mub-archive",
  "mub-core",
  "mub-replay",

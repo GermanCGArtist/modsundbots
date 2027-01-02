@@ -50,4 +50,19 @@ pub trait ChunkSource: Send + Sync {
         }
         Ok(errors)
     }
+
+    /// Like [`ChunkSource::for_each_chunk`], for looking at chunks from above. A source may hand
+    /// over only the upper sections of a chunk first, with `last` = false: `f` returns whether it
+    /// has seen enough, and otherwise gets the same chunk again with more sections. With `last` =
+    /// true the chunk is complete.
+    fn for_each_chunk_from_top(
+        &self,
+        dimension: &str,
+        region: RegionPos,
+        f: &mut dyn FnMut(&ChunkColumn, bool) -> bool,
+    ) -> Result<u32> {
+        self.for_each_chunk(dimension, region, &mut |c| {
+            f(&c, true);
+        })
+    }
 }

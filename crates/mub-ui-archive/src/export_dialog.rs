@@ -503,16 +503,21 @@ impl ArchiveViewState {
                     blocked = Some("Choose video, images or web view.".to_string());
                 } else if s.out.trim().is_empty() {
                     blocked = Some("Choose a folder.".to_string());
+                } else if dialog.finding_area {
+                    // The area fields do not hold the real area yet.
+                    blocked = Some("Looking for the busiest area...".to_string());
                 }
+                // The estimate only informs: the export can start before it is there.
                 match dialog.estimate.as_ref().filter(|(for_, _)| for_ == s) {
                     None => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(label("Measuring the size of the export...", palette));
+                            ui.label(label("Measuring the size (you can start without it)...", palette));
                         });
-                        blocked.get_or_insert_default();
                     }
-                    Some((_, Err(e))) => blocked = Some(e.clone()),
+                    Some((_, Err(e))) => {
+                        ui.label(RichText::new(e).color(palette.warn));
+                    }
                     Some((_, Ok(e))) => {
                         ui.label(format!(
                             "{} day(s), {} x {} pixels",
@@ -560,7 +565,7 @@ impl ArchiveViewState {
                 }
 
                 ui.add_space(6.0);
-                if let Some(why) = blocked.as_deref().filter(|w| !w.is_empty()) {
+                if let Some(why) = blocked.as_deref() {
                     ui.label(RichText::new(why).color(palette.warn));
                 }
                 ui.add_enabled_ui(blocked.is_none(), |ui| {

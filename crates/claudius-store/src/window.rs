@@ -1,9 +1,13 @@
 //! A Y window of a stored day: what a layer or range view needs, and a content key for it.
 
-use crate::source::{Blobs, StoreSource};
+use crate::source::{column_of, Blobs, StoreSource};
 use claudius_core::{ChunkPos, Error, RegionPos};
-use claudius_world::{ChunkColumn, ChunkSource, DimensionInfo, RegionScan};
+use claudius_world::{ChunkColumn, ChunkSource, DimensionInfo, RegionScan, Section};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// `(section Y, section id)` pairs of one chunk.
+type SectionIds = Vec<(i8, u32)>;
 
 /// Sections `lo..=hi` (section Y) of a day. Other sections are neither read nor decoded.
 pub struct Window<'a> {
@@ -11,6 +15,10 @@ pub struct Window<'a> {
     lo: i32,
     hi: i32,
 }
+
+/// Sections of a chunk read at first when looking from above; the next steps take twice as many
+/// each. Most chunks show their ground within these.
+const FIRST_SECTIONS: usize = 3;
 
 fn fail(e: impl std::fmt::Display) -> Error {
     Error::World(format!("block store: {e}"))
@@ -83,6 +91,42 @@ impl Window<'_> {
             .map(|&(y, id)| Ok((y, self.src.section_blob(id)?)))
             .collect()
     }
+
+    /// The chunks of a region (index in the region) with their `(section Y, section id)` inside
+    /// the window.
+    fn region_sections(
+        &self,
+        dimension: &str,
+        region: RegionPos,
+    ) -> anyhow::Result<Vec<(usize, SectionIds)>> {
+        let Some(id) = self.src.region_id(dimension, region)? else {
+            return Ok(Vec::new());
+        };
+        let cols = self.src.region_data(id)?;
+        self.src.shared.prefetch_columns(&cols)?;
+        cols.iter()
+            .enumerate()
+            .filter(|(_, &col)| col != 0)
+            .map(|(i, &col)| {
+                let list = self.src.column(col)?;
+                let wanted = list.iter().filter(|(y, _)| self.holds(*y)).copied();
+                Ok((i, wanted.collect()))
+            })
+            .collect()
+    }
+
+    fn decode(
+        &self,
+        list: &[(i8, u32)],
+        blobs: &HashMap<u32, Vec<u8>>,
+    ) -> anyhow::Result<Vec<Section>> {
+        let found = list
+            .iter()
+            .map(|(y, id)| Some((*y, blobs.get(id)?.as_slice())))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| anyhow::anyhow!("a section is missing"))?;
+        self.src.sections(found.into_iter())
+    }
 }
 
 impl ChunkSource for Window<'_> {
@@ -125,55 +169,59 @@ impl ChunkSource for Window<'_> {
         region: RegionPos,
         f: &mut dyn FnMut(ChunkColumn),
     ) -> claudius_core::Result<u32> {
-        let Some(id) = self.src.region_id(dimension, region).map_err(fail)? else {
-            return Ok(0);
-        };
-        let cols = self.src.region_data(id).map_err(fail)?;
-        self.src.shared.prefetch_columns(&cols).map_err(fail)?;
-
-        let mut chunk_sections: Vec<(usize, Vec<(i8, u32)>)> = Vec::with_capacity(1024);
-        let mut needed_sections: Vec<u32> = Vec::new();
-        for (i, &col) in cols.iter().enumerate() {
-            if col == 0 {
-                continue;
-            }
-            let list = self.src.column(col).map_err(fail)?;
-            let mut wanted = Vec::new();
-            for &(y, sec_id) in list.iter() {
-                if self.holds(y) {
-                    wanted.push((y, sec_id));
-                    needed_sections.push(sec_id);
-                }
-            }
-            chunk_sections.push((i, wanted));
-        }
-
-        let section_map = self
-            .src
-            .shared
-            .load_sections_batch(&needed_sections)
-            .map_err(fail)?;
-
+        let chunks = self.region_sections(dimension, region).map_err(fail)?;
+        let ids: Vec<u32> = chunks.iter().flat_map(|c| &c.1).map(|s| s.1).collect();
+        let blobs = self.src.shared.load_sections_batch(&ids).map_err(fail)?;
         let mut errors = 0;
-        for (i, wanted) in chunk_sections {
-            let mut blobs = Vec::with_capacity(wanted.len());
-            let mut missing_blob = false;
-            for (y, sec_id) in wanted {
-                if let Some(blob) = section_map.get(&sec_id) {
-                    blobs.push((y, blob.clone()));
-                } else {
-                    missing_blob = true;
-                    break;
-                }
-            }
-            if missing_blob {
-                errors += 1;
-                continue;
-            }
-            match self.src.chunk(region.chunk_at(i), blobs) {
-                Ok(c) => f(c),
+        for (i, list) in chunks {
+            match self.decode(&list, &blobs) {
+                Ok(sections) => f(column_of(region.chunk_at(i), sections)),
                 Err(_) => errors += 1,
             }
+        }
+        Ok(errors)
+    }
+
+    fn for_each_chunk_from_top(
+        &self,
+        dimension: &str,
+        region: RegionPos,
+        f: &mut dyn FnMut(&ChunkColumn, bool) -> bool,
+    ) -> claudius_core::Result<u32> {
+        // Chunks still looked at: what was decoded of them, and the sections below that.
+        let mut open: Vec<(ChunkColumn, SectionIds)> = self
+            .region_sections(dimension, region)
+            .map_err(fail)?
+            .into_iter()
+            .map(|(i, mut list)| {
+                list.sort_unstable_by_key(|s| s.0);
+                (column_of(region.chunk_at(i), Vec::new()), list)
+            })
+            .collect();
+        let mut errors = 0;
+        let mut take = FIRST_SECTIONS;
+        while !open.is_empty() {
+            // The lists ascend, so the next sections down are at their ends.
+            let cut = |list: &[(i8, u32)]| list.len().saturating_sub(take);
+            let ids: Vec<u32> = open
+                .iter()
+                .flat_map(|(_, list)| &list[cut(list)..])
+                .map(|s| s.1)
+                .collect();
+            let blobs = self.src.shared.load_sections_batch(&ids).map_err(fail)?;
+            open.retain_mut(|(chunk, list)| {
+                let next = list.split_off(cut(list));
+                match self.decode(&next, &blobs) {
+                    Ok(sections) => chunk.sections.extend(sections),
+                    Err(_) => {
+                        errors += 1;
+                        return false;
+                    }
+                }
+                let last = list.is_empty();
+                !f(chunk, last) && !last
+            });
+            take *= 2;
         }
         Ok(errors)
     }
@@ -186,7 +234,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::fs;
 
-    fn minimal_nbt_chunk(block_name: &str) -> Vec<u8> {
+    fn minimal_nbt_chunk(block_name: &str, sections: u8) -> Vec<u8> {
         let mut b = Vec::new();
         let push_str = |buf: &mut Vec<u8>, s: &str| {
             buf.extend((s.len() as u16).to_be_bytes());
@@ -212,34 +260,36 @@ mod tests {
         b.push(9);
         push_str(&mut b, "sections");
         b.push(10);
-        b.extend(1i32.to_be_bytes());
-        b.push(1);
-        push_str(&mut b, "Y");
-        b.push(0);
-        b.push(10);
-        push_str(&mut b, "block_states");
-        b.push(9);
-        push_str(&mut b, "palette");
-        b.push(10);
-        b.extend(1i32.to_be_bytes());
-        push_named_str(&mut b, "Name", block_name);
-        b.push(0);
-        b.push(0);
-        b.push(10);
-        push_str(&mut b, "biomes");
-        b.push(9);
-        push_str(&mut b, "palette");
-        b.push(8);
-        b.extend(1i32.to_be_bytes());
-        push_str(&mut b, "minecraft:plains");
-        b.push(0);
-        b.push(0);
+        b.extend(i32::from(sections).to_be_bytes());
+        for y in 0..sections {
+            b.push(1);
+            push_str(&mut b, "Y");
+            b.push(y);
+            b.push(10);
+            push_str(&mut b, "block_states");
+            b.push(9);
+            push_str(&mut b, "palette");
+            b.push(10);
+            b.extend(1i32.to_be_bytes());
+            push_named_str(&mut b, "Name", block_name);
+            b.push(0);
+            b.push(0);
+            b.push(10);
+            push_str(&mut b, "biomes");
+            b.push(9);
+            push_str(&mut b, "palette");
+            b.push(8);
+            b.extend(1i32.to_be_bytes());
+            push_str(&mut b, "minecraft:plains");
+            b.push(0);
+            b.push(0);
+        }
         b.push(0);
         b
     }
 
-    fn minimal_region_bytes(block_name: &str) -> Vec<u8> {
-        let nbt = minimal_nbt_chunk(block_name);
+    fn minimal_region_bytes(block_name: &str, sections: u8) -> Vec<u8> {
+        let nbt = minimal_nbt_chunk(block_name, sections);
         let payload_len = 1usize + nbt.len();
         let total_rec = 4usize + payload_len;
         let sectors = total_rec.div_ceil(4096);
@@ -269,7 +319,7 @@ mod tests {
         fs::write(world.join("level.dat"), b"test").unwrap();
         fs::write(
             world.join("region/r.0.0.mca"),
-            minimal_region_bytes("minecraft:stone"),
+            minimal_region_bytes("minecraft:stone", 11),
         )
         .unwrap();
 
@@ -294,7 +344,7 @@ mod tests {
         .unwrap();
         fs::write(
             world.join("region/r.0.0.mca"),
-            minimal_region_bytes("minecraft:granite"),
+            minimal_region_bytes("minecraft:granite", 11),
         )
         .unwrap();
         soho::backup_snapshot(
@@ -361,6 +411,36 @@ mod tests {
             batched.get(&(0, 0)).map(String::as_str),
             Some(direct.sections[0].blocks.get(0).name.as_str())
         );
+
+        // From the top: the same chunk with more and more sections, until it is complete ...
+        let mut steps = Vec::new();
+        let errors = s1
+            .window(-64, 319)
+            .for_each_chunk_from_top(OVERWORLD, reg, &mut |c, last| {
+                let mut ys: Vec<i8> = c.sections.iter().map(|s| s.y).collect();
+                ys.sort_unstable();
+                steps.push((ys, last));
+                false
+            })
+            .unwrap();
+        assert_eq!(errors, 0);
+        assert_eq!(
+            steps,
+            [
+                ((8..11).collect(), false),
+                ((2..11).collect(), false),
+                ((0..11).collect::<Vec<i8>>(), true)
+            ]
+        );
+        // ... or has shown enough. The window still limits what is read.
+        let mut steps = Vec::new();
+        s1.window(0, 79)
+            .for_each_chunk_from_top(OVERWORLD, reg, &mut |c, last| {
+                steps.push((c.sections.iter().map(|s| s.y).collect::<Vec<_>>(), last));
+                true
+            })
+            .unwrap();
+        assert_eq!(steps, [(vec![2, 3, 4], false)]);
 
         let _ = fs::remove_dir_all(&dir);
     }

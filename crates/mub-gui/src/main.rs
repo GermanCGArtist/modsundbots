@@ -3,6 +3,10 @@
 mod app;
 mod views;
 
+// Windows' own allocator makes many threads wait on each other while map chunks are decoded.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub(crate) use mub_ui as widgets;
 
 use crate::app::MubApp;

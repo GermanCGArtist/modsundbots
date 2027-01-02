@@ -2,6 +2,7 @@
 
 use anyhow::{ensure, Context, Result};
 use claudius_world::{ChunkColumn, Paletted};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub const CELLS: usize = 4096;
@@ -98,6 +99,31 @@ pub fn reduce(chunk: &ChunkColumn) -> Vec<RawSection> {
     }
     out.sort_by_key(|s| s.y);
     out
+}
+
+/// Largest section or column accepted, uncompressed.
+const RAW_LIMIT: usize = 1 << 16;
+
+/// Decompress a small blob and read it with `f`. The decompressor and its buffer are kept per
+/// thread: a region has thousands of sections, and setting both up for each one costs more than
+/// the work itself and makes threads wait on each other in the allocator.
+pub fn unpacked<T>(blob: &[u8], f: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    type Tools = (zstd::bulk::Decompressor<'static>, Vec<u8>);
+    thread_local! {
+        static TOOLS: RefCell<Option<Tools>> = const { RefCell::new(None) };
+    }
+    TOOLS.with_borrow_mut(|tools| {
+        let (zstd, buf) = match tools {
+            Some(t) => t,
+            None => tools.insert((
+                zstd::bulk::Decompressor::new()?,
+                Vec::with_capacity(RAW_LIMIT),
+            )),
+        };
+        buf.clear();
+        zstd.decompress_to_buffer(blob, buf)?;
+        f(buf)
+    })
 }
 
 fn bits_for(n: usize) -> u32 {

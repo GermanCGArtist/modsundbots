@@ -1,6 +1,10 @@
 mod commands;
 mod mcp;
 
+// Windows' own allocator makes many threads wait on each other while map chunks are decoded.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use mub_archive::SohoBackupMode;

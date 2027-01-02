@@ -21,6 +21,7 @@ mub-ui-wall = { path = "../mub-ui-wall" }
 mub-archive = { path = "../mub-archive" }
 mub-replay = { path = "../mub-replay" }
 eframe.workspace = true
+mimalloc.workspace = true
 egui.workspace = true
 tokio.workspace = true
 chrono.workspace = true
